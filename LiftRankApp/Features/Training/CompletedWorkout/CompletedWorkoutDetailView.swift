@@ -849,7 +849,20 @@ private struct WorkoutSharingEditor: View {
     @State private var message = ""
     @State private var busy = false
     @State private var needsReload = true
-    @State private var editing = false
+    @State private var readID: UUID?
+    @State private var saving = false
+
+    private var expanded: Binding<Bool> {
+        Binding(get: { readID != nil }, set: { open in
+            guard !saving, open != (readID != nil) else { return }
+            readID = open ? UUID() : nil
+            baseline = nil
+            selection = nil
+            message = ""
+            needsReload = true
+            busy = open
+        })
+    }
 
     private var current: Bool {
         appState.canPresentRemoteData && !appState.isDemoMode && appState.currentProfile.id == ownerID
@@ -859,7 +872,7 @@ private struct WorkoutSharingEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            DisclosureGroup("Workout sharing", isExpanded: $editing) {
+            DisclosureGroup("Workout sharing", isExpanded: expanded) {
                 VStack(alignment: .leading, spacing: 10) {
                     if let baseline {
                         Text("Last confirmed audience · \(baseline.audience.label)").font(.subheadline.bold())
@@ -893,22 +906,24 @@ private struct WorkoutSharingEditor: View {
                     if busy { ProgressView() }
                     if !message.isEmpty { Text(message) }
                     if needsReload && !busy {
-                        Button("Reload saved audience") { Task { await load() } }
+                        Button("Reload saved audience") { readID = UUID() }
                     }
                 }.textFieldStyle(.roundedBorder).font(.subheadline).disabled(busy).padding(.top, 8)
             }
         }
         .padding(14).liftSurface()
-        .task(id: editing) { if editing && baseline == nil { await load() } }
+        .task(id: readID) { [readID] in
+            if let readID { await load(readID) }
+        }
     }
 
-    private func load() async {
-        guard current, !busy else { return }
+    private func load(_ request: UUID) async {
+        guard current, request == readID, !saving else { return }
         busy = true
-        defer { busy = false }
+        defer { if request == readID { busy = false } }
         do {
             let rows = try await appState.serviceContainer.workoutSync.ownWorkoutShares(workoutIDs: [workoutID], ownerID: ownerID)
-            guard current, !Task.isCancelled else { return }
+            guard current, request == readID, !Task.isCancelled else { return }
             guard let saved = rows[workoutID] else { throw WorkoutSharingError.invalidResponse }
             if baseline == nil {
                 selection = saved.audience == .private ? nil : saved.audience
@@ -921,6 +936,7 @@ private struct WorkoutSharingEditor: View {
             baseline = saved
             needsReload = false
         } catch {
+            guard current, request == readID, !Task.isCancelled else { return }
             needsReload = true
             message = "Sharing unavailable. Check workout sync and reload."
         }
@@ -928,8 +944,9 @@ private struct WorkoutSharingEditor: View {
 
     private func save() async {
         guard current, !busy, !needsReload, let baseline, let selection else { return }
+        saving = true
         busy = true
-        defer { busy = false }
+        defer { saving = false; busy = false }
         do {
             let result = try await appState.serviceContainer.workoutSync.setWorkoutSharing(
                 audience: selection, title: title, detail: detail, baseline: baseline, ownerID: ownerID

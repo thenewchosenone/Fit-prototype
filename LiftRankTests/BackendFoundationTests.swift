@@ -12,6 +12,7 @@ private final class TestSessionAuthenticationService: AuthenticationService {
     var restoredSession: AccountSession?
     var signInSession: AccountSession
     var restoreRequest: (() async throws -> AccountSession?)?
+    var signOutRequest: (() async throws -> Void)?
     private(set) var signOutCount = 0
 
     init(session: AccountSession) {
@@ -28,7 +29,10 @@ private final class TestSessionAuthenticationService: AuthenticationService {
     func requestPasswordReset(email: String) async throws {}
     func signInWithApple(identityToken: String, nonce: String) async throws -> AccountSession { signInSession }
     func signInDemo() async throws -> UserProfile { MockData.demoProfile }
-    func signOut() async throws { signOutCount += 1 }
+    func signOut() async throws {
+        signOutCount += 1
+        try await signOutRequest?()
+    }
 }
 
 @MainActor
@@ -3095,6 +3099,53 @@ final class BackendFoundationTests: XCTestCase {
         XCTAssertEqual(authentication.signOutCount, 0)
         try await store.signOut()
         XCTAssertEqual(authentication.signOutCount, 1)
+    }
+
+    func testLocalSignOutClearsAccountAfterRemoteRevocationFailure() async throws {
+        let requests = WorkoutSyncMockURLProtocol.state
+        requests.reset()
+        defer { requests.reset() }
+        requests.enqueueHTTPResponses([(400, Data(#"{"error_code":"session_not_found","msg":"Session expired"}"#.utf8))])
+        let id = session.userID
+        let client = try makeLocalSupabaseClient(authenticatedUserID: id)
+        let url = try XCTUnwrap(URL(string: "https://workout-sync.test"))
+        let authentication = SupabaseAuthenticationService(client: client, serverURL: url) { _ in
+            let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+            return (try JSONSerialization.data(withJSONObject: ["id": id.uuidString]), response)
+        }
+        let state = makeState(authentication: authentication, onboardingCompleted: true)
+        await state.restoreAccount()
+        XCTAssertTrue(state.isAuthenticated)
+        await state.signOutAccount()
+        XCTAssertEqual(requests.requests.last?.url?.path, "/auth/v1/logout")
+        XCTAssertNil(client.auth.currentSession)
+        XCTAssertNil(state.accountSession)
+        XCTAssertEqual(state.accountStatus, .signedOut)
+        XCTAssertTrue(state.accountMessage?.contains("on this device") == true)
+    }
+
+    func testSignOutFailureWithSessionRetainsAccount() async {
+        let authentication = TestSessionAuthenticationService(session: session)
+        authentication.signOutRequest = { throw LiftRankServiceError.server("Still signed in") }
+        let state = makeState(authentication: authentication, onboardingCompleted: true)
+        await state.restoreAccount()
+        await state.signOutAccount()
+        XCTAssertEqual(state.accountSession, session)
+        XCTAssertTrue(state.isAuthenticated)
+    }
+
+    func testLateLocalSignOutCannotClearReplacementSession() async throws {
+        let authentication = TestSessionAuthenticationService(session: session)
+        let store = SessionStore(status: .authenticated, session: session, authenticationService: authentication)
+        authentication.signOutRequest = {
+            store.updateSession(nil)
+            store.updateSession(self.session)
+            throw LocalSignOutCompleted()
+        }
+        let shouldClear = try await store.signOut()
+        XCTAssertFalse(shouldClear)
+        XCTAssertEqual(store.session, session)
+        XCTAssertNil(store.message)
     }
 
     func testDeferredAccountDeletionPreservesSessionDraftAndPushRegistration() async throws {

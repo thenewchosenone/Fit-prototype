@@ -193,7 +193,7 @@ final class CompeteTests: XCTestCase {
 final class WorkoutSharingServiceTests: XCTestCase {
     private let ownerID = UUID()
     private let workoutID = UUID()
-    private let shareID = UUID()
+    private let shareID = UUID(uuidString: "ABCDEF12-3456-4789-ABCD-ABCDEF123456")!
 
     func testMissingRecordHasKnownPrivateBaselineButMalformedAndDuplicateRowsFail() async throws {
         let valid = shareRow()
@@ -245,6 +245,7 @@ final class WorkoutSharingServiceTests: XCTestCase {
         let body = try jsonBody(requests[1])
         let expected = try XCTUnwrap(body["expected"] as? [String: Any])
         XCTAssertEqual(Set(expected.keys), ["id", "title", "detail", "audience", "removed_at"])
+        XCTAssertEqual(expected["id"] as? String, "abcdef12-3456-4789-abcd-abcdef123456")
         XCTAssertEqual(expected["removed_at"] as? String, prior["removed_at"] as? String)
         XCTAssertEqual(body["share_title"] as? String, "Updated workout")
         XCTAssertEqual(requests[1].value(forHTTPHeaderField: "Authorization"), "Bearer offline-sharing-owner")

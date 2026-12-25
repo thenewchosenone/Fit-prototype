@@ -782,7 +782,8 @@ final class AppState: ObservableObject {
             AppleIdentityStore.clear()
             return
         }
-        try? await sessionStore.signOut()
+        // A revoked Apple credential still requires cleanup on error, but never for a replacement session.
+        guard (try? await sessionStore.signOut()) != false else { return }
         AppleIdentityStore.clear()
         sessionStore.clearRemoteAccountState()
         accountSocialStore.clear()
@@ -917,9 +918,11 @@ final class AppState: ObservableObject {
         notificationDestinationLoading = false
         friendActivityShareError = nil
         let wasDemoMode = isDemoMode
+        let generation = sessionStore.accountGeneration
         if isAuthenticated, !wasDemoMode { await notificationStore.revokeCurrentDevice() }
+        guard generation == sessionStore.accountGeneration else { return }
         do {
-            try await sessionStore.signOut()
+            guard try await sessionStore.signOut() else { return }
         } catch {
             accountMessage = userMessage(error)
             return

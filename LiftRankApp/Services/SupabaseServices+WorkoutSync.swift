@@ -543,7 +543,7 @@ private struct SaveWorkoutShareParameters: Encodable {
         try fields.encode(detail, forKey: .detail)
         if let expected {
             var previous = fields.nestedContainer(keyedBy: ExpectedKeys.self, forKey: .expected)
-            try previous.encode(expected.id, forKey: .id)
+            try previous.encode(expected.id.uuidString.lowercased(), forKey: .id)
             try previous.encode(expected.audience, forKey: .audience)
             try previous.encode(expected.title, forKey: .title)
             try previous.encode(expected.detail, forKey: .detail)

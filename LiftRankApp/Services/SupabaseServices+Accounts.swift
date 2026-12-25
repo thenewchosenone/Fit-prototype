@@ -134,7 +134,11 @@ final class SupabaseAuthenticationService: AuthenticationService {
 
     func signOut() async throws {
         do { try await client.auth.signOut() }
-        catch { throw SupabaseServiceErrorMapper.map(error) }
+        catch {
+            // Supabase removes the local session before attempting remote revocation.
+            guard client.auth.currentSession != nil else { throw LocalSignOutCompleted() }
+            throw SupabaseServiceErrorMapper.map(error)
+        }
     }
 
     private func accountSession(_ session: Session) -> AccountSession {

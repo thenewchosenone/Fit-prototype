@@ -1,6 +1,8 @@
 import Combine
 import Foundation
 
+struct LocalSignOutCompleted: Error {}
+
 @MainActor
 final class SessionStore: ObservableObject {
     @Published private(set) var status: AccountStatus
@@ -162,10 +164,21 @@ final class SessionStore: ObservableObject {
     }
 #endif
 
-    func signOut() async throws {
+    @discardableResult
+    func signOut() async throws -> Bool {
         guard let authenticationService else { throw LiftRankServiceError.configurationMissing }
         accountGeneration &+= 1
-        try await authenticationService.signOut()
+        let generation = accountGeneration
+        do {
+            try await authenticationService.signOut()
+        } catch is LocalSignOutCompleted {
+            guard generation == accountGeneration else { return false }
+            message = "Signed out on this device. Sign-out on other devices could not be confirmed."
+        } catch {
+            guard generation == accountGeneration else { return false }
+            throw error
+        }
+        return generation == accountGeneration
     }
 
     @discardableResult
