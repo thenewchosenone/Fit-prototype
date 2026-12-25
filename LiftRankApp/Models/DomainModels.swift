@@ -121,12 +121,14 @@ enum CompetitiveMovement: String, Codable, CaseIterable, Identifiable {
 enum LiftEvidenceStatus: String, Codable, CaseIterable, Identifiable {
     case selfReported = "self_reported"
     case videoBacked = "video_backed"
+    case unavailable
     var id: String { rawValue }
 
     var displayName: String {
         switch self {
         case .selfReported: "Self-reported"
         case .videoBacked: "Video-backed"
+        case .unavailable: "Status unavailable"
         }
     }
 }
@@ -136,6 +138,7 @@ enum LiftModerationStatus: String, Codable, CaseIterable, Identifiable {
     case underReview = "under_review"
     case replacementRequested = "replacement_requested"
     case rejected
+    case unavailable
     var id: String { rawValue }
 
     var displayName: String {
@@ -144,6 +147,7 @@ enum LiftModerationStatus: String, Codable, CaseIterable, Identifiable {
         case .underReview: "Under review"
         case .replacementRequested: "Replacement video requested"
         case .rejected: "Rejected"
+        case .unavailable: "Status unavailable"
         }
     }
 }

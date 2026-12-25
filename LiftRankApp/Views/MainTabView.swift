@@ -45,15 +45,11 @@ struct MainTabView: View {
 
     @ViewBuilder
     private var meTabContent: some View {
-        MeHubContentView()
+        ProfileView(profile: appState.currentProfile, surface: .personal, showsDismissButton: false)
         .navigationDestination(for: MeRoute.self) { route in
             switch route {
             case .publicProfile:
-                ProfileView(profile: appState.currentProfile, surface: .public, viewerID: UUID(), showsDismissButton: false)
-            case .personalProfile(let section):
-                ProfileView(profile: appState.currentProfile, surface: .personal, initialSection: section)
-            case .awards:
-                AwardsView()
+                ProfileView(profile: appState.currentProfile, surface: .public, showsDismissButton: false)
             case .gyms:
                 GymDirectoryView()
             }
@@ -65,6 +61,8 @@ struct MainTabView: View {
         switch destination {
         case .friendRequests:
             NavigationStack { FriendRequestsView().environmentObject(appState) }
+        case .compete(let route):
+            NavigationStack { CompeteView(route: route, showsClose: true).environmentObject(appState) }
         case .submitLift:
             SubmitLiftView().environmentObject(appState).presentationDetents([.large])
         case .leaderboardFilters:
@@ -82,9 +80,9 @@ struct MainTabView: View {
                 .environmentObject(appState)
                 .presentationDetents([.large])
         case .reportLift(let lift):
-            ReportLiftView(lift: lift).environmentObject(appState).presentationDetents([.medium])
+            ReportLiftView(lift: lift).environmentObject(appState).presentationDetents([.large])
         case .reportProfile(let profile):
-            ReportProfileView(profile: profile).environmentObject(appState).presentationDetents([.medium])
+            ReportProfileView(profile: profile).environmentObject(appState).presentationDetents([.large])
         case .profile(let profile):
             NavigationStack {
                 ProfileView(profile: profile, isCurrentUser: profile.id == appState.currentProfile.id)

@@ -2,6 +2,126 @@ import XCTest
 @testable import LiftRank
 
 final class WorkoutPresentationFormattingTests: XCTestCase {
+    func testWaistLocalizedValuesAndCivilDatesRoundTripWithoutChangingTenths() throws {
+        for identifier in ["en_US", "fr_FR", "ar_EG"] {
+            let locale = Locale(identifier: identifier)
+            let displayed = Decimal(string: "81.5")!.formatted(.number.precision(.fractionLength(1)).locale(locale))
+            XCTAssertEqual(WaistMeasurement.tenths(from: displayed, locale: locale), 815, identifier)
+        }
+        XCTAssertEqual(WaistMeasurement.tenths(from: "٨١٫٥", locale: Locale(identifier: "ar_EG")), 815)
+        XCTAssertNil(WaistMeasurement.tenths(from: "81,55", locale: Locale(identifier: "fr_FR")))
+        XCTAssertNil(WaistMeasurement.tenths(from: "300.1", locale: Locale(identifier: "en_US")))
+        XCTAssertNil(WaistMeasurement.tenths(from: "81x", locale: Locale(identifier: "en_US")))
+        for zoneName in ["Pacific/Kiritimati", "America/New_York", "Pacific/Honolulu"] {
+            let zone = try XCTUnwrap(TimeZone(identifier: zoneName))
+            for day in ["2026-03-08", "2026-11-01", "2026-12-05"] {
+                let date = try XCTUnwrap(WaistMeasurement.date(for: day, timeZone: zone))
+                XCTAssertEqual(WaistMeasurement.day(for: date, timeZone: zone), day)
+            }
+        }
+    }
+
+    @MainActor
+    func testMissingSourceSessionCannotBeUpdatedAndActiveWorkoutCanStillFinish() throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        repository.discardActiveWorkout()
+        repository.addWorkoutPlan(WorkoutPlan(id: UUID(), name: "Source plan", createdAt: .now))
+        let session = try XCTUnwrap(repository.workoutSessions.first)
+        _ = repository.addWorkoutPrescription(WorkoutExercisePrescription(
+            id: UUID(), sessionID: session.id, exerciseID: "barbell_bench_press",
+            exerciseName: "Barbell Bench Press", bodyPart: "Chest", equipment: "Barbell",
+            sets: 1, reps: "5", restSeconds: 90, order: 0, notes: ""
+        ))
+        let week = try XCTUnwrap(repository.workoutWeeks.first { $0.id == session.weekID })
+        let active = try XCTUnwrap(repository.startWorkout(
+            session: session, planID: week.planID, gymID: nil, bodyweight: nil, unit: .pounds
+        ))
+        var set = try XCTUnwrap(repository.workoutSetLogs.first { $0.workoutID == active.id })
+        set.weight = 100
+        set.reps = 5
+        repository.updateWorkoutSetLog(set)
+        _ = repository.applyWorkoutSetCompletion(logID: set.id, isComplete: true, source: .manual)
+        let logs = repository.workoutSetLogs.filter { $0.workoutID == active.id }
+        let snapshots = repository.activeWorkout?.exercises
+        repository.workoutSessions.removeAll { $0.id == session.id }
+        repository.workoutPrescriptions.removeAll { $0.sessionID == session.id }
+        XCTAssertFalse(repository.updateSourcePlanFromActiveWorkout())
+        XCTAssertEqual(repository.activeWorkout?.exercises, snapshots)
+        XCTAssertEqual(repository.workoutSetLogs.filter { $0.workoutID == active.id }, logs)
+        XCTAssertFalse(repository.workoutPrescriptions.contains { $0.sessionID == session.id })
+        XCTAssertNotNil(repository.finishActiveWorkout(effort: 3, notes: "", at: .now))
+        XCTAssertTrue(repository.completedWorkouts.contains { $0.id == active.id })
+    }
+
+    func testAwardProgressDistinguishesNearThresholdValuesFromUnlockedTargets() {
+        for unit in [UnitSystem.kilograms, .pounds] {
+            let near = MeasurementFormatting.awardWeightProgress(
+                currentKilograms: 9_999.999999, targetKilograms: 10_000, unit: unit
+            )
+            XCTAssertTrue(near.contains("remaining"))
+            XCTAssertTrue(near.contains("<0.01"))
+            XCTAssertFalse(MeasurementFormatting.awardWeightProgress(
+                currentKilograms: 10_000, targetKilograms: 10_000, unit: unit
+            ).contains("remaining"))
+        }
+        XCTAssertTrue(MeasurementFormatting.awardMetricProgress(current: 0.9999, target: 1, unit: "hrs")
+            .contains("<0.01 hrs remaining"))
+        XCTAssertEqual(MeasurementFormatting.awardWeightProgress(
+            currentKilograms: 110, targetKilograms: 100, unit: .kilograms
+        ), "110 kg / 100 kg")
+    }
+
+    func testAwardDisplayPreservesStoredIdentityAndExplainsEvidenceAndSingles() {
+        func award(_ title: String) -> Achievement {
+            Achievement(id: UUID(), title: title, description: "Original description", symbolName: "medal")
+        }
+        for title in ["First Verified Lift", "Five Verified Lifts", "25 Verified Lifts"] {
+            let original = award(title)
+            let display = MeasurementFormatting.awardDisplay(for: original, unit: .pounds)
+            XCTAssertEqual(display.id, original.id)
+            XCTAssertEqual(original.title, title)
+            XCTAssertTrue(display.title.contains("Evidence-marked"))
+            XCTAssertTrue(display.description.contains("Review approval and ranking eligibility are tracked separately"))
+        }
+        let submitted = MeasurementFormatting.awardDisplay(for: award("First Lift Logged"), unit: .pounds)
+        XCTAssertEqual(submitted.title, "First Lift Submitted")
+        XCTAssertTrue(submitted.description.contains("Public sharing and ranking approval are not required"))
+        for title in ["225 Bench", "1.25x Bodyweight Bench", "1,000 lb Total"] {
+            let display = MeasurementFormatting.awardDisplay(for: award(title), unit: .pounds)
+            XCTAssertTrue(display.description.lowercased().contains("single"))
+            XCTAssertTrue(display.description.contains("Estimated 1RMs do not count")
+                          || display.description.contains("estimated 1RMs do not count"))
+        }
+    }
+
+    func testAwardTargetsProvideTheSmallestSufficientEnteredHundredth() {
+        let bench = RankingCalculator.poundsToKilograms(135)
+        XCTAssertEqual(MeasurementFormatting.awardMinimumWeight(kilograms: bench, unit: .pounds), 135)
+        XCTAssertEqual(MeasurementFormatting.awardMinimumWeight(kilograms: bench, unit: .kilograms), 61.24)
+        XCTAssertLessThan(MeasurementFormatting.normalizeToKilograms(61.23, unit: .kilograms), bench)
+        XCTAssertGreaterThanOrEqual(MeasurementFormatting.normalizeToKilograms(61.24, unit: .kilograms), bench)
+        for target in [bench, 100, 10_000, 1_000_000] {
+            for unit in [UnitSystem.pounds, .kilograms] {
+                let minimum = MeasurementFormatting.awardMinimumWeight(kilograms: target, unit: unit)
+                XCTAssertGreaterThanOrEqual(MeasurementFormatting.normalizeToKilograms(minimum, unit: unit), target)
+                XCTAssertLessThan(MeasurementFormatting.normalizeToKilograms(minimum - 0.01, unit: unit), target)
+                XCTAssertTrue(MeasurementFormatting.awardWeightProgress(
+                    currentKilograms: target.nextDown, targetKilograms: target, unit: unit
+                ).contains("remaining"))
+                for current in [target, target.nextUp] {
+                    XCTAssertFalse(MeasurementFormatting.awardWeightProgress(
+                        currentKilograms: current, targetKilograms: target, unit: unit
+                    ).contains("remaining"))
+                }
+            }
+        }
+        XCTAssertTrue(MeasurementFormatting.awardWeightProgress(
+            currentKilograms: 60, targetKilograms: bench, unit: .kilograms
+        ).contains("Log at least 61.24 kg"))
+        let award = Achievement(id: UUID(), title: "135 Bench", description: "", symbolName: "medal")
+        XCTAssertEqual(MeasurementFormatting.awardDisplay(for: award, unit: .kilograms).title, "135 lb Bench")
+    }
+
     func testShortClockTextFromTimeInterval() {
         XCTAssertEqual(MeasurementFormatting.shortClockText(125.5), "2:05")
         XCTAssertEqual(MeasurementFormatting.shortClockText(-20), "0:00")

@@ -3,79 +3,64 @@ import UIKit
 
 @MainActor
 extension AppState {
-    func updateBodyweight(_ entry: BodyweightEntry) {
-        Haptics.light()
-        guard let actual = entry.actual, actual > 0 else { return }
-        var profile = currentProfile
-        var updatedEntries = repository.bodyweightEntries
-        if let index = updatedEntries.firstIndex(where: { $0.id == entry.id }) {
-            updatedEntries[index] = entry
-        } else {
-            updatedEntries.append(entry)
+    func saveBodyweight(_ entry: BodyweightEntry, original: BodyweightEntry?, ownerID: UUID) async throws {
+        guard currentProfile.id == ownerID else { throw LiftRankServiceError.sessionExpired }
+        guard let actual = entry.actual, actual.isFinite, actual > 0 else {
+            throw LiftRankServiceError.invalidInput("Enter a valid measurement.")
         }
-        profile.bodyweightPounds = ProfileDataAuthority.latestLoggedBodyweight(
-            profilePounds: profile.bodyweightPounds,
-            entries: updatedEntries
-        )
+        Haptics.light()
         guard isAuthenticated, !isDemoMode else {
             trainingProgressStore.updateBodyweight(entry)
-            profileStore.saveProfile(profile)
-            repository.persistWorkoutSnapshotWithoutBlockingUI()
+            setLocalBodyweight(fromHistoryUsing: currentProfile.bodyweightPounds)
             return
         }
-        let userID = profile.id
-        Task {
-            do {
-                guard accountSession?.userID == userID,
-                      repository.currentProfile.id == userID else { return }
-                try await profileStore.saveBodyweightEntry(entry)
-                guard accountSession?.userID == userID,
-                      repository.currentProfile.id == userID else { return }
-                trainingProgressStore.updateBodyweight(entry)
-                profileStore.saveProfile(profile)
-                repository.persistWorkoutSnapshotWithoutBlockingUI()
-            } catch {
-                guard accountSession?.userID == userID else { return }
-                accountMessage = userMessage(error)
-            }
+        guard accountSession?.userID == ownerID else { throw LiftRankServiceError.sessionExpired }
+        do {
+            try await profileStore.saveBodyweightEntry(entry, original: original, ownerID: ownerID)
+        } catch let error as BodyweightCheckInConflict {
+            await synchronizeAuthenticatedBodyweightEntries(for: ownerID)
+            throw error
         }
+        guard accountSession?.userID == ownerID, currentProfile.id == ownerID else { return }
+        bodyweightHistoryRequestID = nil
+        pendingBodyweightRefreshOwnerID = ownerID
+        await retryPendingBodyweightRefresh(for: ownerID)
     }
 
-    func deleteBodyweight(_ entry: BodyweightEntry) {
+    func deleteBodyweight(_ entry: BodyweightEntry, ownerID: UUID) async throws {
+        guard currentProfile.id == ownerID else { throw LiftRankServiceError.sessionExpired }
         Haptics.warning()
-        let userID = currentProfile.id
         guard isAuthenticated, !isDemoMode else {
-            removeBodyweightLocally(entry, userID: userID)
+            trainingProgressStore.deleteBodyweight(id: entry.id)
+            setLocalBodyweight(fromHistoryUsing: 0)
             return
         }
-        Task {
-            do {
-                guard accountSession?.userID == userID,
-                      repository.currentProfile.id == userID else { return }
-                try await profileStore.deleteBodyweightEntry(id: entry.id)
-                guard accountSession?.userID == userID,
-                      repository.currentProfile.id == userID else { return }
-                removeBodyweightLocally(entry, userID: userID)
-            } catch {
-                guard accountSession?.userID == userID else { return }
-                accountMessage = userMessage(error)
-            }
+        guard accountSession?.userID == ownerID else { throw LiftRankServiceError.sessionExpired }
+        do {
+            try await profileStore.deleteBodyweightEntry(id: entry.id, ownerID: ownerID)
+        } catch let error as BodyweightCheckInConflict {
+            await synchronizeAuthenticatedBodyweightEntries(for: ownerID)
+            throw error
         }
+        guard accountSession?.userID == ownerID, currentProfile.id == ownerID else { return }
+        bodyweightHistoryRequestID = nil
+        pendingBodyweightRefreshOwnerID = ownerID
+        trainingProgressStore.deleteBodyweight(id: entry.id)
+        repository.persistWorkoutSnapshotWithoutBlockingUI()
+        await retryPendingBodyweightRefresh(for: ownerID)
     }
 
-    private func removeBodyweightLocally(_ entry: BodyweightEntry, userID: UUID) {
-        guard repository.currentProfile.id == userID else { return }
-        trainingProgressStore.deleteBodyweight(id: entry.id)
+    private func setLocalBodyweight(fromHistoryUsing fallback: Double) {
         var profile = currentProfile
         profile.bodyweightPounds = ProfileDataAuthority.latestLoggedBodyweight(
-            profilePounds: 0,
-            entries: repository.bodyweightEntries
+            profilePounds: fallback, entries: repository.bodyweightEntries
         )
         profileStore.saveProfile(profile)
         repository.persistWorkoutSnapshotWithoutBlockingUI()
     }
 
-    func saveProfilePhoto(_ image: UIImage) async {
+    @discardableResult
+    func saveProfilePhoto(_ image: UIImage) async -> Bool {
         do {
             profilePhotoMutation += 1
             let mutation = profilePhotoMutation
@@ -87,13 +72,13 @@ extension AppState {
             repository.persistWorkoutSnapshotWithoutBlockingUI()
             guard isAuthenticated, !isDemoMode else {
                 Haptics.success()
-                return
+                return true
             }
             guard let avatarPath = profile.avatarPath,
                   let fileURLs = profilePhotoStore.fileURLs(for: avatarPath) else {
                 accountMessage = "Lift Rivals couldn't prepare that profile photo for upload."
                 Haptics.warning()
-                return
+                return false
             }
             Task {
                 do {
@@ -134,8 +119,10 @@ extension AppState {
                 }
             }
             Haptics.success()
+            return true
         } catch {
             accountMessage = "Lift Rivals couldn't save that profile photo."
+            return false
         }
     }
 

@@ -112,7 +112,7 @@ enum LeaderboardSelector: String, Identifiable {
         case .repetitions: return "Rep count"
         case .age: return "Age"
         case .timeRange: return "Time range"
-        case .verification: return "Verification"
+        case .verification: return "Lift evidence"
         }
     }
 }
@@ -125,11 +125,46 @@ struct LeaderboardTabBar: View {
     var body: some View {
         Group {
             if dynamicTypeSize.isAccessibilitySize {
-                VStack(spacing: 8) {
+                Menu {
                     ForEach(types) { type in
-                        tabButton(type)
+                        Button {
+                            Haptics.light()
+                            selection = type
+                        } label: {
+                            if selection == type {
+                                Label(type.rawValue, systemImage: "checkmark")
+                            } else {
+                                Text(type.rawValue)
+                            }
+                        }
+                        .accessibilityIdentifier(rankingIdentifier(type))
+                        .accessibilityAddTraits(selection == type ? .isSelected : [])
                     }
+                } label: {
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Ranking category")
+                                .font(.caption2)
+                                .foregroundStyle(Color.liftMuted)
+                            Text(selection.rawValue)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color.liftText)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color.liftAccentText)
+                            .accessibilityHidden(true)
+                    }
+                    .padding(10)
+                    .frame(minHeight: LiftDesign.minimumTouchTarget)
+                    .liftSurface(radius: 10, raised: true)
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Ranking category")
+                .accessibilityValue(selection.rawValue)
+                .accessibilityIdentifier("leaderboard.ranking.category")
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
             } else {
@@ -168,8 +203,12 @@ struct LeaderboardTabBar: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityIdentifier("leaderboard.ranking.\(type.rawValue.lowercased().replacingOccurrences(of: " ", with: "-"))")
+        .accessibilityIdentifier(rankingIdentifier(type))
         .accessibilityAddTraits(selection == type ? .isSelected : [])
+    }
+
+    private func rankingIdentifier(_ type: RankingType) -> String {
+        "leaderboard.ranking.\(type.rawValue.lowercased().replacingOccurrences(of: " ", with: "-"))"
     }
 }
 
@@ -277,7 +316,10 @@ struct CompactLeaderboardRow: View {
         .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 14 : 10)
         .frame(minHeight: dynamicTypeSize.isAccessibilitySize ? 120 : 68)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(isCurrentUser ? Color.liftBlue.opacity(0.09) : Color.clear)
+        .background(isCurrentUser ? Color.liftAccentText.opacity(0.10) : Color.clear)
+        .overlay(alignment: .leading) {
+            if isCurrentUser { Rectangle().fill(Color.liftControlTint).frame(width: 3) }
+        }
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Rank \(entry.rank), \(entry.profile.displayName), at \(entry.profile.username), \(isCurrentUser ? "you, " : "")\(entry.lift.resolvedEvidenceStatus.displayName), \(valueText), \(detailText), \(movementAccessibility(movement))")
@@ -321,12 +363,13 @@ struct CompactLeaderboardRow: View {
                 Text(detailText)
                     .font(.caption2)
                     .foregroundStyle(Color.liftMuted)
-                    .lineLimit(2)
+                    .lineLimit(4)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             Text(valueText)
-                .font(.subheadline.weight(.semibold))
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(isCurrentUser ? Color.liftAccentText : Color.liftText)
                 .monospacedDigit()
                 .frame(width: 76, alignment: .trailing)
                 .lineLimit(1)
@@ -363,7 +406,8 @@ struct CompactLeaderboardRow: View {
 
             HStack(alignment: .firstTextBaseline, spacing: 12) {
                 Text(valueText)
-                    .font(.headline.weight(.semibold))
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(isCurrentUser ? Color.liftAccentText : Color.liftText)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
                 if showsMovement, movement != .unavailable {
@@ -408,7 +452,8 @@ struct CompactLeaderboardRow: View {
 
     private var detailText: String {
         if let breakdown = entry.powerliftingBreakdown, !isExerciseLeaderboard {
-            return "S \(formatted(breakdown.squatKilograms)) · B \(formatted(breakdown.benchKilograms)) · D \(formatted(breakdown.deadliftKilograms))"
+            let complete = breakdown.squatKilograms != nil && breakdown.benchKilograms != nil && breakdown.deadliftKilograms != nil
+            return "\(complete ? "Complete total" : "Partial total") · Squat \(formatted(breakdown.squatKilograms)) · Bench \(formatted(breakdown.benchKilograms)) · Deadlift \(formatted(breakdown.deadliftKilograms))"
         }
         if rankingType == .total || rankingType == .relativeTotal {
             return "@\(entry.profile.username) · \(formattedBodyweight) BW"
@@ -439,6 +484,7 @@ struct LeaderboardOptionSheet: View {
     let options: [LeaderboardOption]
     let selectedID: String
     var isSearchable = false
+    var focusesSearchOnOpen = true
     var searchPrompt = "Search options"
     var emptyTitle = "No options found"
     var emptyMessage = "Try another search."
@@ -486,6 +532,7 @@ struct LeaderboardOptionSheet: View {
                 )
                 .searchFocused($isSearchFocused)
                 .task {
+                    guard focusesSearchOnOpen else { return }
                     await Task.yield()
                     isSearchFocused = true
                 }
@@ -556,8 +603,10 @@ struct LeaderboardOptionSheet: View {
                                     HStack(spacing: 12) {
                                         if option.exerciseCatalogID == nil, let symbol = option.symbol {
                                             Image(systemName: symbol)
+                                                .font(.system(size: 18, weight: .semibold))
                                                 .foregroundStyle(Color.liftAccentText)
                                                 .frame(width: 24)
+                                                .accessibilityHidden(true)
                                         }
                                         VStack(alignment: .leading, spacing: 3) {
                                             Text(option.title)

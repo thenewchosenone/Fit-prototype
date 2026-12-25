@@ -106,7 +106,7 @@ struct AppServiceContainer {
         )
         return AppServiceContainer(
             features: .focusedProduction,
-            authentication: SupabaseAuthenticationService(client: client),
+            authentication: SupabaseAuthenticationService(client: client, serverURL: configuration.url),
             profile: SupabaseProfileService(client: client),
             locations: SupabaseLocationService(client: client),
             gyms: SupabaseGymService(client: client),
@@ -116,7 +116,7 @@ struct AppServiceContainer {
             social: SupabaseSocialService(client: client),
             forum: SupabaseForumService(client: client),
             verification: SupabaseVerificationService(client: client), media: SupabaseMediaUploadService(client: client), notifications: SupabaseNotificationService(client: client),
-            workoutSync: SupabaseWorkoutSyncService(client: client), analytics: SupabaseAnalyticsService(client: client), legalAcceptances: SupabaseLegalAcceptanceService(client: client), accountDeletion: SupabaseAccountDeletionService(client: client)
+            workoutSync: SupabaseWorkoutSyncService(client: client), analytics: SupabaseAnalyticsService(client: client), legalAcceptances: SupabaseLegalAcceptanceService(client: client), accountDeletion: SupabaseAccountDeletionService(client: client, serverURL: configuration.url)
         )
     }
 
@@ -162,6 +162,7 @@ final class UnavailableLaunchService: LiftService, LeaderboardService, SocialSer
     func communities() async throws -> [ForumCommunity] { throw error }
     func joinedCommunityIDs() async throws -> [UUID] { throw error }
     func communityMembershipStatuses() async throws -> [UUID: String] { throw error }
+    func watchedPosts(limit: Int, offset: Int, viewerID: UUID) async throws -> [ForumPost] { throw error }
     func posts(communityID: UUID?, limit: Int, offset: Int) async throws -> [ForumPost] { throw error }
     func thread(postID: UUID) async throws -> ForumThread? { throw error }
     func join(communityID: UUID, requestNote: String) async throws -> String { throw error }
@@ -178,26 +179,27 @@ final class UnavailableLaunchService: LiftService, LeaderboardService, SocialSer
     func watch(postID: UUID, watched: Bool) async throws { throw error }
     func report(targetType: String, targetID: UUID, communityID: UUID?, reason: String, note: String) async throws { throw error }
     func reports() async throws -> [ForumReport] { throw error }
+    func isAdministrator() async throws -> Bool { throw error }
     func moderate(postID: UUID, action: String, reason: String) async throws { throw error }
     func pendingSubmissions() async throws -> [LiftSubmission] { throw error }
     func updateVerification(for lift: LiftSubmission, status: VerificationStatus, note: String?) async throws -> LiftSubmission { throw error }
     func moderate(liftID: UUID, decision: LiftModeratorDecision, note: String) async throws -> LiftSubmission { throw error }
-    func upload(localURL: URL?) async throws -> URL? { throw error }
-    func uploadLiftVideo(localURL: URL, liftID: UUID, progress: @escaping @Sendable (Double) -> Void) async throws -> LiftMediaAsset { throw error }
+    func uploadLiftVideo(localURL: URL, liftID: UUID, ownerID: UUID, progress: @escaping @Sendable (Double) -> Void) async throws -> LiftMediaAsset { throw error }
     func signedPlaybackURL(assetID: UUID) async throws -> URL { throw error }
-    func notifications() async throws -> [NotificationItem] { throw error }
-    func markRead(notificationID: UUID) async throws { throw error }
+    func notifications(ownerID: UUID) async throws -> [NotificationItem] { throw error }
+    func markRead(notificationID: UUID, ownerID: UUID) async throws { throw error }
     func registerDevice(_ registration: PushDeviceRegistration) async throws { throw error }
-    func revokeDevice(deviceID: String) async throws { throw error }
-    func plans() async throws -> [WorkoutPlanDocument] { throw error }
+    func revokeDevice(deviceID: String, ownerID: UUID) async throws { throw error }
+    func plans(ownerID: UUID) async throws -> [WorkoutPlanDocument] { throw error }
     func savePlan(_ document: WorkoutPlanDocument, expectedRevision: Int) async throws -> WorkoutSyncResult { throw error }
-    func deletePlan(id: UUID) async throws { throw error }
-    func completedWorkouts(since: Date?) async throws -> [CompletedWorkoutSnapshot] { throw error }
+    func deletePlan(id: UUID, ownerID: UUID) async throws -> Bool { throw error }
+    func workoutPlanDeletionIDs(ownerID: UUID) async throws -> Set<UUID> { throw error }
+    func completedWorkouts(since: Date?, ownerID: UUID) async throws -> [CompletedWorkoutSnapshot] { throw error }
     func uploadCompletedWorkout(_ snapshot: CompletedWorkoutSnapshot) async throws { throw error }
     func track(_ event: AnalyticsEventRecord) async {}
     func acceptances() async throws -> [LegalAcceptanceRecord] { throw error }
     func accept(documents: [LegalDocument]) async throws { throw error }
-    func deleteAccount() async throws { throw error }
+    func deleteAccount(ownerID: UUID, appleAuthorizationCode: String?) async throws { throw error }
 }
 
 /// Keeps an unconfigured build from exposing local profile, gym, or exercise
@@ -216,7 +218,7 @@ final class UnavailableAccountDataService: ProfileService, GymService, GymMember
     func saveStrengthGoalTargets(_ targets: [String: Double]) async throws { throw error }
     func saveTrainingGoals(_ goalIDs: [String]) async throws { throw error }
     func changeUsername(currentUsername: String, newUsername: String) async throws -> String { throw error }
-    func profileCard(userID: UUID) async throws -> PublicProfileCard { throw error }
+    func profileCard(userID: UUID, viewerID: UUID?) async throws -> PublicProfileCard { throw error }
     func sharedWorkoutStats(userID: UUID) async throws -> SharedWorkoutStats? { throw error }
     func recordFriendWorkoutStart(workoutID: UUID, ownerID: UUID) async throws { throw error }
     func recordFriendTopLift(liftID: UUID) async throws { throw error }
@@ -224,9 +226,9 @@ final class UnavailableAccountDataService: ProfileService, GymService, GymMember
     func uploadProfileAvatar(avatarPath: String, fullImageURL: URL, thumbnailURL: URL) async throws -> String { throw error }
     func downloadProfileAvatar(avatarPath: String) async throws -> ProfileAvatarDownload? { throw error }
     func removeProfileAvatar(avatarPath: String?) async throws { throw error }
-    func synchronizeBodyweightEntries(_ localEntries: [BodyweightEntry]) async throws -> [BodyweightEntry] { throw error }
-    func saveBodyweightEntry(_ entry: BodyweightEntry) async throws { throw error }
-    func deleteBodyweightEntry(id: UUID) async throws { throw error }
+    func fetchBodyweightHistory(ownerID: UUID) async throws -> BodyweightHistorySnapshot { throw error }
+    func saveBodyweightEntry(_ entry: BodyweightEntry, original: BodyweightEntry?, ownerID: UUID) async throws { throw error }
+    func deleteBodyweightEntry(id: UUID, ownerID: UUID) async throws { throw error }
 
     func gyms() async throws -> [Gym] { throw error }
     func memberships() async throws -> [GymMembershipRecord] { throw error }

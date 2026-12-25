@@ -237,6 +237,12 @@ struct WorkoutProgramTemplate: Identifiable, Codable, Hashable {
             $0 != .linear && ($0 != .percentage || !requiredTrainingMaxExerciseIDs.isEmpty)
         }
     }
+
+    func acceptsProgression(_ method: WorkoutProgressionMethod, trainingMaxKilograms: [String: Double]) -> Bool {
+        availableProgressionMethods.contains(method) &&
+            trainingMaxKilograms.values.allSatisfy { $0.isFinite && $0 >= 0 } &&
+            (method != .percentage || requiredTrainingMaxExerciseIDs.allSatisfy { (trainingMaxKilograms[$0] ?? 0) > 0 })
+    }
 }
 
 struct WorkoutPlanProgressionSettings: Identifiable, Codable, Hashable {
@@ -367,6 +373,13 @@ enum MachineLoadType: String, Codable, CaseIterable, Identifiable {
     case other = "Other"
 
     var id: String { rawValue }
+
+    static func applies(to equipment: String, trackingType: String) -> Bool {
+        ExerciseTrackingKind(trackingType).requiresWeight &&
+            (equipment.localizedCaseInsensitiveContains("machine") ||
+             equipment.localizedCaseInsensitiveContains("cable") ||
+             ["leg press", "leg curl", "hack squat", "leg extension"].contains(equipment.lowercased()))
+    }
 }
 
 struct ActiveWorkoutState: Identifiable, Codable, Hashable {
@@ -393,6 +406,14 @@ struct ActiveWorkoutState: Identifiable, Codable, Hashable {
         let effectiveEnd = pausedAt ?? date
         return max(0, effectiveEnd.timeIntervalSince(startedAt) - accumulatedPausedTime)
     }
+
+    func historyCompletionDate(at date: Date) -> Date? {
+        guard let historyDate else { return nil }
+        let time = Calendar.current.dateComponents([.hour, .minute, .second], from: date)
+        return Calendar.current.date(
+            bySettingHour: time.hour ?? 12, minute: time.minute ?? 0, second: time.second ?? 0, of: historyDate
+        )
+    }
 }
 
 enum WorkoutSetCompletionSource: String, Codable, Hashable {
@@ -415,6 +436,8 @@ struct WorkoutSetLog: Identifiable, Codable, Hashable {
     var completionSource: WorkoutSetCompletionSource? = nil
     var hasTriggeredRestTimer = false
     var suppressAutoCompletion = false
+    // Preserve the web snapshot. Later privacy overrides are authoritative on the server.
+    var isPrivate: Bool? = nil
 
     var volume: Double {
         guard isComplete else { return 0 }
@@ -448,6 +471,25 @@ struct CompletedWorkout: Identifiable, Codable, Hashable {
 
     var completedWorkingSets: [WorkoutSetLog] {
         sets.filter { $0.isComplete && !$0.isWarmup }
+    }
+
+    static func lastRecordedMachineSetup(
+        for exerciseID: String,
+        planID: UUID?,
+        before cutoff: Date,
+        history: [CompletedWorkout]
+    ) -> (type: MachineLoadType, date: Date)? {
+        history.lazy.filter { $0.sourcePlanID == planID && $0.completedAt < cutoff }
+            .compactMap { workout -> (type: MachineLoadType, date: Date)? in
+                for exercise in workout.exercises where exercise.exerciseID == exerciseID {
+                    if let type = exercise.machineLoadType,
+                       workout.sets.contains(where: { $0.prescriptionID == exercise.id && $0.isComplete && !$0.isWarmup }) {
+                        return (type, workout.completedAt)
+                    }
+                }
+                return nil
+            }
+            .max { $0.date < $1.date }
     }
 
     func totalVolume(in unit: UnitSystem, catalog: [TrainingExerciseCatalogItem]) -> Double {
@@ -658,6 +700,8 @@ struct WorkoutPRCandidate: Identifiable, Codable, Hashable {
 }
 
 struct PendingWorkoutPRSubmission: Identifiable, Codable, Hashable {
+    var canRetry: Bool { state == .pending || state == .failed }
+
     var id: UUID
     var candidate: WorkoutPRCandidate
     var localVideoURL: URL?
@@ -666,6 +710,7 @@ struct PendingWorkoutPRSubmission: Identifiable, Codable, Hashable {
     var lastError: String?
     var submissionID: UUID?
     var updatedAt: Date
+    var reservedSubmissionID: UUID? = nil
 }
 
 struct WorkoutPreferences: Codable, Hashable {

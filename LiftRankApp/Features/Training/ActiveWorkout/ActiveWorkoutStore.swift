@@ -35,6 +35,7 @@ private struct ActiveWorkoutDisplayStateSignature: Equatable {
         let trackingType: String?
         let order: Int
         let targetSets: Int
+        let machineLoadType: MachineLoadType?
     }
 
     let workoutID: UUID?
@@ -59,6 +60,8 @@ private struct ActiveWorkoutSummarySignature: Equatable {
 }
 
 private struct PreviousWorkoutSetLookupSignature: Equatable {
+    let activeWorkoutID: UUID?
+    let historyCutoff: Date?
     let exerciseID: String
     let machineLoadType: MachineLoadType?
     let setNumbers: [Int]
@@ -95,7 +98,7 @@ final class ActiveWorkoutStore {
     private var cachedPreviousWorkoutSetLookupSignature: PreviousWorkoutSetLookupSignature?
     private var cachedPreviousWorkoutSetLookup: [Int: WorkoutSetLog]?
     private var cachedPRCandidatesSignature: ActiveWorkoutPRCandidatesSignature?
-    private var cachedPRCandidates: [WorkoutPRCandidate]?
+    private var cachedPRCandidates: (values: [WorkoutPRCandidate], at: Date, nextBenchmarkAt: Date?)?
     private var cachedSetLogIndexSignature: ActiveWorkoutSetLogIndexSignature?
     private var cachedSetLogIndex: ActiveWorkoutSetLogIndex?
 
@@ -142,7 +145,8 @@ final class ActiveWorkoutStore {
                     exerciseName: $0.exerciseName,
                     trackingType: $0.trackingType,
                     order: $0.order,
-                    targetSets: $0.targetSets
+                    targetSets: $0.targetSets,
+                    machineLoadType: $0.machineLoadType
                 )
             },
             workoutSetLogsRevision: repository.workoutSetLogsRevision
@@ -301,29 +305,34 @@ final class ActiveWorkoutStore {
         repository.deleteWorkoutSetLog(log)
     }
 
-    func prCandidates(existingLifts: [LiftSubmission], liftsRevision: Int) -> [WorkoutPRCandidate] {
+    func prCandidates(existingLifts: [LiftSubmission], liftsRevision: Int, at date: Date? = nil) -> [WorkoutPRCandidate] {
         guard let workout else { return [] }
+        let referenceDate = date ?? now()
+        let completionDate = workout.historyCompletionDate(at: referenceDate) ?? max(referenceDate, workout.startedAt)
         let signature = ActiveWorkoutPRCandidatesSignature(
             workoutID: workout.id,
             workoutSetLogsRevision: repository.workoutSetLogsRevision,
             completedWorkoutsRevision: repository.completedWorkoutsRevision,
             liftsRevision: liftsRevision
         )
-        if let cachedPRCandidates, cachedPRCandidatesSignature == signature {
-            return cachedPRCandidates
+        if let cachedPRCandidates, cachedPRCandidatesSignature == signature,
+           completionDate >= cachedPRCandidates.at,
+           cachedPRCandidates.nextBenchmarkAt.map({ completionDate <= $0 }) ?? true {
+            return cachedPRCandidates.values
         }
         let sets = activeSetLogIndex(for: workout.id).allLogs
-        let candidates = WorkoutPRDetector.candidates(
+        let evaluation = WorkoutPRDetector.evaluateCandidates(
             workoutID: workout.id,
             exercises: workout.exercises,
             sets: sets,
             existingLifts: existingLifts,
             completedWorkouts: repository.completedWorkouts,
-            excludingCompletedWorkoutID: nil
+            excludingCompletedWorkoutID: nil,
+            before: completionDate
         )
-        cachedPRCandidates = candidates
+        cachedPRCandidates = (evaluation.candidates, completionDate, evaluation.nextBenchmarkAt)
         cachedPRCandidatesSignature = signature
-        return candidates
+        return evaluation.candidates
     }
 
     var completedWorkingSets: [WorkoutSetLog] {
@@ -341,11 +350,25 @@ final class ActiveWorkoutStore {
         )
     }
 
+    func lastRecordedMachineSetup(for exerciseID: String) -> (type: MachineLoadType, date: Date)? {
+        guard let workout else { return nil }
+        return CompletedWorkout.lastRecordedMachineSetup(
+            for: exerciseID,
+            planID: workout.sourcePlanID,
+            before: workout.historyCompletionDate(at: workout.startedAt) ?? workout.startedAt,
+            history: repository.completedWorkouts
+        )
+    }
+
     func previousSetLogsBySetNumber(for exercise: WorkoutExerciseSnapshot, setNumbers: [Int]) -> [Int: WorkoutSetLog] {
         let neededSetNumbers = Array(Set(setNumbers)).sorted()
         guard !neededSetNumbers.isEmpty else { return [:] }
 
+        let activeWorkout = workout
+        let historyCutoff = activeWorkout.map { $0.historyCompletionDate(at: $0.startedAt) ?? $0.startedAt }
         let signature = PreviousWorkoutSetLookupSignature(
+            activeWorkoutID: activeWorkout?.id,
+            historyCutoff: historyCutoff,
             exerciseID: exercise.exerciseID,
             machineLoadType: exercise.machineLoadType,
             setNumbers: neededSetNumbers,
@@ -358,6 +381,8 @@ final class ActiveWorkoutStore {
 
         let previousWorkout = repository.completedWorkouts
             .compactMap { workout -> (CompletedWorkout, WorkoutExerciseSnapshot, [WorkoutSetLog])? in
+                if workout.id == activeWorkout?.id { return nil }
+                if let historyCutoff, workout.completedAt >= historyCutoff { return nil }
                 guard let previousExercise = workout.exercises.first(where: {
                     $0.exerciseID == exercise.exerciseID && $0.machineLoadType == exercise.machineLoadType
                 }) else {
@@ -436,7 +461,7 @@ final class ActiveWorkoutStore {
         repository.setRestTimeForActiveWorkoutExercise(exerciseID, seconds: seconds)
     }
 
-    func setMachineLoadType(for exerciseID: UUID, type: MachineLoadType) {
+    func setMachineLoadType(for exerciseID: UUID, type: MachineLoadType?) {
         repository.setMachineLoadTypeForActiveWorkoutExercise(exerciseID, type: type)
     }
 
@@ -461,9 +486,9 @@ final class ActiveWorkoutStore {
     }
 
     @discardableResult
-    func finish(effort: Int, notes: String) -> CompletedWorkout? {
+    func finish(effort: Int, notes: String, at date: Date? = nil) -> CompletedWorkout? {
         guard finishReadiness != .unavailable, finishReadiness != .empty else { return nil }
-        guard let completed = repository.finishActiveWorkout(effort: effort, notes: notes, at: now()) else {
+        guard let completed = repository.finishActiveWorkout(effort: effort, notes: notes, at: date ?? now()) else {
             return nil
         }
         repository.scheduleWorkoutSnapshotPersistence()
@@ -500,7 +525,7 @@ final class ActiveWorkoutStore {
             id: workout.id,
             sessionID: workout.sourceSessionID ?? workout.id,
             workoutName: workout.name,
-            completedExercises: displayState.completedExercises,
+            completedExercises: Set(logs.map(\.prescriptionID)).count,
             totalExercises: workout.exercises.count,
             totalSets: displayState.completedWorkingSets,
             totalVolume: displayState.totalVolume,
@@ -552,6 +577,7 @@ final class ActiveWorkoutStore {
         updated.completionSource = isComplete ? source : nil
         updated.hasTriggeredRestTimer = isComplete
         repository.updateWorkoutSetLog(updated)
+        defer { repository.persistWorkoutSnapshot() }
         let progress = displayState
         if !progress.exercises.isEmpty && progress.completedExercises == progress.exercises.count {
             updateRestTimer(endsAt: nil, exerciseID: nil)

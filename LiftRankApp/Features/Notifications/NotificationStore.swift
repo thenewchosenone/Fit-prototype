@@ -13,6 +13,13 @@ final class NotificationStore: ObservableObject {
     private var cachedUnreadCount: Int?
     private var cachedSortedNotificationsRevision: Int?
     private var cachedSortedNotifications: [NotificationItem]?
+    private var presentationGeneration = UUID()
+    private var refreshRequestID: UUID?
+    @Published private var isPresentationSuspended = false
+    @Published private(set) var isRefreshing = false
+    @Published private(set) var isMarkingRead = false
+    @Published private(set) var loadError: String?
+    @Published private(set) var markReadError: String?
 
     init(
         repository: any NotificationRepository,
@@ -30,15 +37,32 @@ final class NotificationStore: ObservableObject {
 
     func updateService(_ notificationService: any NotificationService) {
         self.notificationService = notificationService
+        clearPresentation()
     }
 
     func refreshProductionData() async {
-        let userID = repository.currentProfile.id
         resetAccountScopedCacheIfNeeded()
-        guard let notificationService else { return }
-        guard let notifications = try? await notificationService.notifications() else { return }
-        guard repository.currentProfile.id == userID else { return }
-        replaceNotifications(notifications)
+        guard !isPresentationSuspended, let notificationService else { return }
+        let ownerID = cachedUserID
+        let generation = presentationGeneration
+        let requestID = UUID()
+        refreshRequestID = requestID
+        isRefreshing = true
+        defer {
+            if refreshRequestID == requestID {
+                refreshRequestID = nil
+                isRefreshing = false
+            }
+        }
+        do {
+            let notifications = try await notificationService.notifications(ownerID: ownerID)
+            guard isCurrent(ownerID: ownerID, generation: generation), refreshRequestID == requestID else { return }
+            loadError = nil
+            replaceNotifications(notifications)
+        } catch {
+            guard isCurrent(ownerID: ownerID, generation: generation), refreshRequestID == requestID else { return }
+            loadError = "Couldn’t refresh notifications."
+        }
     }
 
     static func pushEnvironment(signingEnvironment: String?) -> String? {
@@ -64,11 +88,26 @@ final class NotificationStore: ObservableObject {
 
     func revokeCurrentDevice() async {
         guard let notificationService else { return }
-        try? await notificationService.revokeDevice(deviceID: deviceID)
+        let ownerID = repository.currentProfile.id
+        try? await notificationService.revokeDevice(deviceID: deviceID, ownerID: ownerID)
     }
 
-    var notifications: [NotificationItem] { repository.notifications }
+    var readyGeneration: UUID? {
+        guard !isPresentationSuspended, cachedUserID == repository.currentProfile.id else { return nil }
+        return presentationGeneration
+    }
+
+    func currentNotification(id: UUID, generation: UUID?) -> NotificationItem? {
+        guard let generation, readyGeneration == generation else { return nil }
+        return repository.notifications.first { $0.id == id }
+    }
+
+    var notifications: [NotificationItem] {
+        guard readyGeneration != nil else { return [] }
+        return repository.notifications
+    }
     var sortedNotifications: [NotificationItem] {
+        guard readyGeneration != nil else { return [] }
         let revision = repository.notificationsRevision
         if let cachedSortedNotifications, cachedSortedNotificationsRevision == revision {
             return cachedSortedNotifications
@@ -79,6 +118,7 @@ final class NotificationStore: ObservableObject {
         return sorted
     }
     var unreadCount: Int {
+        guard readyGeneration != nil else { return 0 }
         let revision = repository.notificationsRevision
         if let cachedUnreadCount, cachedUnreadCountRevision == revision {
             return cachedUnreadCount
@@ -90,51 +130,65 @@ final class NotificationStore: ObservableObject {
     }
 
     func replaceNotifications(_ notifications: [NotificationItem]) {
+        guard !isPresentationSuspended else { return }
+        resetAccountScopedCacheIfNeeded()
         repository.notifications = notifications.filter(isEnabled)
     }
 
     func clear() {
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
-        repository.notifications = []
-        cachedUserID = repository.currentProfile.id
-        clearNotificationCaches()
+        clearPresentation()
     }
 
-    func markRead(_ notificationID: UUID) {
-        resetAccountScopedCacheIfNeeded()
-        guard let index = repository.notifications.firstIndex(where: { $0.id == notificationID }) else { return }
-        repository.notifications[index].isRead = true
-        guard let notificationService else { return }
-        let userID = repository.currentProfile.id
-        Task {
-            guard repository.currentProfile.id == userID else { return }
-            try? await notificationService.markRead(notificationID: notificationID)
-        }
+    func suspendPresentation(retainingLocalItems: Bool = false) {
+        isPresentationSuspended = true
+        clearPresentation(retainingLocalItems: retainingLocalItems)
     }
 
-    func markAllRead() {
-        resetAccountScopedCacheIfNeeded()
-        let unreadNotifications = repository.notifications.filter { !$0.isRead }
-        guard !unreadNotifications.isEmpty else { return }
-        repository.notifications = repository.notifications.map { notification in
-            var notification = notification
-            notification.isRead = true
-            return notification
+    func resumePresentation() {
+        isPresentationSuspended = false
+    }
+
+    func markRead(_ notificationID: UUID, generation: UUID?) async {
+        guard currentNotification(id: notificationID, generation: generation)?.isRead == false else { return }
+        await markRead([notificationID], generation: generation)
+    }
+
+    func markAllRead(generation: UUID?) async {
+        await markRead(notifications.filter { !$0.isRead }.map(\.id), generation: generation)
+    }
+
+    private func markRead(_ notificationIDs: [UUID], generation: UUID?) async {
+        guard let generation, readyGeneration == generation,
+              !isMarkingRead, !notificationIDs.isEmpty else { return }
+        guard let service = notificationService else {
+            markReadError = "Couldn’t mark notifications as read. Try again."
+            return
         }
-        guard let notificationService else { return }
-        let notificationIDs = unreadNotifications.map(\.id)
-        let userID = repository.currentProfile.id
-        Task {
-            for notificationID in notificationIDs {
-                guard repository.currentProfile.id == userID else { return }
-                try? await notificationService.markRead(notificationID: notificationID)
+        let ownerID = cachedUserID
+        isMarkingRead = true
+        markReadError = nil
+        defer {
+            if presentationGeneration == generation { isMarkingRead = false }
+        }
+        for id in notificationIDs {
+            guard isCurrent(ownerID: ownerID, generation: generation) else { return }
+            guard currentNotification(id: id, generation: generation)?.isRead == false else { continue }
+            do {
+                try await service.markRead(notificationID: id, ownerID: ownerID)
+            } catch {
+                guard isCurrent(ownerID: ownerID, generation: generation) else { return }
+                markReadError = "Couldn’t mark notifications as read. Try again."
+                return
+            }
+            guard isCurrent(ownerID: ownerID, generation: generation) else { return }
+            // A fetch started before this acknowledgement may still contain the unread row.
+            refreshRequestID = nil
+            isRefreshing = false
+            if let index = repository.notifications.firstIndex(where: { $0.id == id }) {
+                repository.notifications[index].isRead = true
             }
         }
-    }
-
-    func open(_ notification: NotificationItem) -> NotificationRoute {
-        markRead(notification.id)
-        return route(for: notification.destination)
     }
 
     func route(for destination: NotificationDestination) -> NotificationRoute {
@@ -177,9 +231,23 @@ final class NotificationStore: ObservableObject {
 
     private func resetAccountScopedCacheIfNeeded() {
         guard cachedUserID != repository.currentProfile.id else { return }
+        clearPresentation()
+    }
+
+    private func isCurrent(ownerID: UUID, generation: UUID) -> Bool {
+        !isPresentationSuspended && presentationGeneration == generation && repository.currentProfile.id == ownerID
+    }
+
+    private func clearPresentation(retainingLocalItems: Bool = false) {
         cachedUserID = repository.currentProfile.id
+        presentationGeneration = UUID()
+        refreshRequestID = nil
+        isRefreshing = false
+        isMarkingRead = false
+        loadError = nil
+        markReadError = nil
         clearNotificationCaches()
-        repository.notifications = []
+        if !retainingLocalItems { repository.notifications = [] }
     }
 
     private func clearNotificationCaches() {

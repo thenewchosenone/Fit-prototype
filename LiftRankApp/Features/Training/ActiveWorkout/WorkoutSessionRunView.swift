@@ -20,6 +20,7 @@ private enum WorkoutSessionSheet: Identifiable {
 
 struct WorkoutSessionRunView: View {
     @EnvironmentObject private var appState: AppState
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.dismiss) private var dismiss
     @State private var presentedSheet: WorkoutSessionSheet?
     @State private var showingCancelConfirmation = false
@@ -46,6 +47,9 @@ struct WorkoutSessionRunView: View {
             AppBackground {
                 if let workout {
                     let displayState = appState.activeWorkoutDisplayState
+                    let nextExercise = displayState.exercises.first {
+                        displayState.progressByExerciseID[$0.id]?.isComplete == false
+                    }
                     VStack(spacing: 0) {
                         activeHeader(workout, displayState: displayState)
                         List {
@@ -70,7 +74,8 @@ struct WorkoutSessionRunView: View {
                                         NavigationLink(value: exercise.id) {
                                             exerciseCard(
                                                 exercise,
-                                                progress: progress
+                                                progress: progress,
+                                                isNextExercise: exercise.id == nextExercise?.id
                                             )
                                         }
                                         .buttonStyle(.plain)
@@ -179,8 +184,8 @@ struct WorkoutSessionRunView: View {
                         selectedVideoItems: $reviewVideoItems,
                         videoURLsBySetID: $reviewVideoURLs,
                         onDone: { dismiss() }
-                    ) { effort, notes, videos, selectedSetIDs in
-                        guard let completed = appState.finishActiveWorkout(effort: effort, notes: notes) else { return false }
+                    ) { effort, notes, videos, selectedSetIDs, saveDate in
+                        guard let completed = appState.finishActiveWorkout(effort: effort, notes: notes, at: saveDate) else { return false }
                         dismissAfterSummary = true
                         Task {
                             await appState.submitVideoBackedPRs(for: completed, videoURLsBySetID: videos, selectedSetIDs: selectedSetIDs)
@@ -310,7 +315,11 @@ struct WorkoutSessionRunView: View {
                     Button { presentedSheet = .addExercise } label: {
                         Label("Add Exercise", systemImage: "plus")
                     }
-                    if workout.sourceSessionID != nil {
+                    if let sessionID = workout.sourceSessionID,
+                       let session = appState.workoutSessions.first(where: { $0.id == sessionID }),
+                       let week = appState.workoutWeeks.first(where: { $0.id == session.weekID }),
+                       appState.workoutPlans.contains(where: { $0.id == week.planID }),
+                       workout.sourcePlanID == nil || workout.sourcePlanID == week.planID {
                         Button {
                             _ = appState.updateSourcePlanFromActiveWorkout()
                         } label: {
@@ -342,24 +351,49 @@ struct WorkoutSessionRunView: View {
             if let endsAt = workout.restTimerEndsAt,
                let exerciseID = workout.restTimerExerciseID,
                let exercise = workout.exercises.first(where: { $0.id == exerciseID }) {
-                HStack {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        Label("Rest · \(MeasurementFormatting.shortClockText(seconds: max(0, Int(endsAt.timeIntervalSince(context.date).rounded(.up)))))", systemImage: "timer")
-                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    let remaining = max(0, Int(endsAt.timeIntervalSince(context.date).rounded(.up)))
+                    if remaining > 0 {
+                        (dynamicTypeSize.isAccessibilitySize
+                         ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                         : AnyLayout(HStackLayout(spacing: 12))) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Label("Rest · \(MeasurementFormatting.shortClockText(seconds: remaining))", systemImage: "timer")
+                                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(Color.liftAccentText)
+                                    .accessibilityLabel("Rest remaining")
+                                    .accessibilityValue("\(remaining) seconds")
+                                Text(exercise.exerciseName)
+                                    .font(.caption)
+                                    .foregroundStyle(Color.liftMuted)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            HStack(spacing: 12) {
+                                Button("+30s") {
+                                    guard let currentEnd = appState.activeWorkout?.restTimerEndsAt,
+                                          appState.activeWorkout?.restTimerExerciseID == exercise.id,
+                                          currentEnd > .now else { return }
+                                    let extendedEnd = currentEnd.addingTimeInterval(30)
+                                    appState.updateActiveRestTimer(endsAt: extendedEnd, exerciseID: exercise.id)
+                                    SystemWorkoutRestNotificationScheduler.shared.schedule(endsAt: extendedEnd, exerciseName: exercise.exerciseName)
+                                }
+                                .frame(minWidth: LiftDesign.minimumTouchTarget, minHeight: LiftDesign.minimumTouchTarget)
+                                .accessibilityLabel("Add 30 seconds of rest")
+                                Button("End") { appState.updateActiveRestTimer(endsAt: nil, exerciseID: nil) }
+                                    .frame(minWidth: LiftDesign.minimumTouchTarget, minHeight: LiftDesign.minimumTouchTarget)
+                                    .accessibilityLabel("End rest")
+                            }
+                            .buttonStyle(.plain)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.liftAccentText)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
+                        .background(Color.liftAccentText.opacity(0.10))
+                        .clipShape(RoundedRectangle(cornerRadius: LiftDesign.controlRadius, style: .continuous))
+                        .accessibilityElement(children: .contain)
                     }
-                    Text(exercise.exerciseName)
-                        .font(.caption)
-                        .foregroundStyle(Color.liftMuted)
-                        .lineLimit(1)
-                    Spacer()
-                    Button("End") { appState.updateActiveRestTimer(endsAt: nil, exerciseID: nil) }
-                        .font(.caption.weight(.semibold))
-                        .frame(minWidth: 44, minHeight: 44)
                 }
-                .padding(.horizontal, 12)
-                .background(Color.liftBlue.opacity(0.10))
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .accessibilityElement(children: .contain)
             }
 
             if !displayState.exercises.isEmpty {
@@ -367,8 +401,8 @@ struct WorkoutSessionRunView: View {
                 .tint(Color.liftAccentText)
 
             HStack(spacing: 14) {
-                Label("\(displayState.completedExercises)/\(displayState.exercises.count) exercises", systemImage: "dumbbell.fill")
-                Label("\(displayState.completedWorkingSets)/\(displayState.plannedWorkingSets) sets", systemImage: "checkmark.circle.fill")
+                Label("\(displayState.completedExercises)/\(displayState.exercises.count) exercises fully logged", systemImage: "dumbbell.fill")
+                Label("\(displayState.completedWorkingSets)/\(displayState.plannedWorkingSets) set rows logged", systemImage: "checkmark.circle.fill")
                 Spacer()
                 VStack(alignment: .trailing, spacing: 2) {
                     Text("Volume").font(.caption2)
@@ -417,9 +451,12 @@ struct WorkoutSessionRunView: View {
 
     private func exerciseCard(
         _ exercise: WorkoutExerciseSnapshot,
-        progress: ActiveWorkoutExerciseProgress
+        progress: ActiveWorkoutExerciseProgress,
+        isNextExercise: Bool
     ) -> some View {
-        HStack(spacing: 12) {
+        (dynamicTypeSize.isAccessibilitySize
+         ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
+         : AnyLayout(HStackLayout(alignment: .top, spacing: 12))) {
             if isReorderingExercises {
                 VStack(spacing: 6) {
                     Button {
@@ -444,10 +481,17 @@ struct WorkoutSessionRunView: View {
                 }
                 .foregroundStyle(Color.liftAccentText)
             }
+            ExerciseCatalogIcon(exercise: catalogByID[exercise.exerciseID] ?? exercise.fallbackCatalogExercise)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 5) {
                 Text(exercise.exerciseName)
                     .font(LiftTypography.cardTitle)
                     .foregroundStyle(Color.liftText)
+                if isNextExercise && !isReorderingExercises {
+                    Label("Up next", systemImage: "arrow.right.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.liftAccentText)
+                }
                 Text("\(progress.plannedWorkingSets) × \(exercise.targetReps)")
                     .font(.caption)
                     .foregroundStyle(Color.liftMuted)
@@ -474,19 +518,22 @@ struct WorkoutSessionRunView: View {
                 .accessibilityLabel("Rest time, \(activeRestTimeLabel(exercise.restSeconds))")
                 .accessibilityHint("Choose a different rest timer for this exercise")
             }
-            Spacer()
-            VStack(alignment: .trailing, spacing: 5) {
-                Text(progress.isComplete ? "Done" : "\(progress.completedWorkingSets)/\(progress.plannedWorkingSets)")
-                    .font(LiftTypography.compactEmphasis)
-                    .foregroundStyle(progress.isComplete ? Color.liftGreen : Color.liftMuted)
-            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Text(progress.isComplete ? "Done" : "\(progress.completedWorkingSets)/\(progress.plannedWorkingSets)")
+                .font(LiftTypography.compactEmphasis)
+                .foregroundStyle(progress.isComplete ? Color.liftGreen : Color.liftMuted)
+                .accessibilityLabel(progress.isComplete ? "Completed" : "\(progress.completedWorkingSets) of \(progress.plannedWorkingSets) sets logged")
         }
         .padding(12)
-        .background(progress.isComplete ? Color.liftGreen.opacity(0.08) : Color.liftCard)
+        .background(
+            progress.isComplete ? Color.liftGreen.opacity(0.08) : (isNextExercise ? Color.liftAccentText.opacity(0.07) : Color.clear)
+        )
+        .background(Color.liftCard)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(progress.isComplete ? Color.liftGreen.opacity(0.28) : Color.liftOverlay, lineWidth: 1)
+                .stroke(progress.isComplete ? Color.liftGreen.opacity(0.28) : (isNextExercise ? Color.liftAccentText.opacity(0.52) : Color.liftOverlay), lineWidth: 1)
+                .allowsHitTesting(false)
         }
         .contentShape(Rectangle())
     }

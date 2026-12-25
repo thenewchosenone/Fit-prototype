@@ -4,20 +4,55 @@ import Supabase
 @MainActor
 final class SupabaseAuthenticationService: AuthenticationService {
     let client: SupabaseClient
+    private let serverURL: URL
+    private let fetch: FunctionsClient.FetchHandler
     var isConfigured: Bool { true }
     var isDemoMode: Bool { false }
 
-    init(client: SupabaseClient) { self.client = client }
+    init(
+        client: SupabaseClient,
+        serverURL: URL,
+        fetch: @escaping FunctionsClient.FetchHandler = { try await URLSession.shared.data(for: $0) }
+    ) {
+        self.client = client
+        self.serverURL = serverURL
+        self.fetch = fetch
+    }
 
     func restoreSession() async throws -> AccountSession? {
-        do { return accountSession(try await client.auth.session) }
-        catch {
-            if let authError = error as? AuthError, authError == .sessionMissing { return nil }
-            let mapped = SupabaseServiceErrorMapper.map(error)
-            let message = String(describing: error).lowercased()
-            if mapped == .sessionExpired || message.contains("missing session") || message.contains("session missing") { return nil }
-            throw mapped
+        let session: Session
+        do {
+            session = try await client.auth.session
+        } catch let error as AuthError where error == .sessionMissing || error.errorCode == .userNotFound
+            || error.errorCode == .sessionNotFound {
+            guard client.auth.currentSession == nil else { throw unverifiedSession }
+            return nil
+        } catch {
+            try Task.checkCancellation()
+            throw unverifiedSession
         }
+
+        let result = try? await client.authUserResponse(serverURL: serverURL, accessToken: session.accessToken, fetch: fetch)
+        try Task.checkCancellation()
+        guard let current = client.auth.currentSession, current.user.id == session.user.id,
+              current.accessToken == session.accessToken else { throw unverifiedSession }
+        guard let (data, response) = result, let response = response as? HTTPURLResponse else { throw unverifiedSession }
+        if [401, 403, 404].contains(response.statusCode), let code = supabaseStructuredErrorCode(in: data),
+           ["session_not_found", "user_not_found"].contains(code) {
+            return nil
+        }
+        guard response.statusCode == 200,
+              let fields = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let id = fields["id"] as? String, UUID(uuidString: id) == session.user.id else { throw unverifiedSession }
+        return accountSession(session)
+    }
+
+    func verifiedViewerID() async throws -> UUID? {
+        try await restoreSession()?.userID
+    }
+
+    private var unverifiedSession: LiftRankServiceError {
+        .server("Couldn’t verify your account. Check your connection and try again.")
     }
 
     func signInAnonymously() async throws -> AccountSession {
@@ -169,6 +204,7 @@ private struct PrivacyDTO: Codable {
     let friendListAudience: String
     let showLiftVideos: Bool?
     let workoutStatsAudience: String?
+    let shareWorkoutComparisons: Bool?
     let shareWorkoutStartsWithFriends: Bool?
     let sharePRsWithFriends: Bool?
     let gymOvertakeAlerts: Bool?
@@ -184,6 +220,7 @@ private struct PrivacyDTO: Codable {
         case friendListAudience = "friend_list_audience"
         case showLiftVideos = "show_lift_videos"
         case workoutStatsAudience = "workout_stats_audience"
+        case shareWorkoutComparisons = "share_workout_comparisons"
         case shareWorkoutStartsWithFriends = "share_workout_starts_with_friends"
         case sharePRsWithFriends = "share_prs_with_friends"
         case gymOvertakeAlerts = "gym_overtake_alerts"
@@ -249,11 +286,11 @@ struct ProfileCardDTO: Codable {
     }
 }
 
-private struct BodyweightRecordDTO: Codable {
+private struct BodyweightRecordDTO: Decodable {
     let id: UUID
     let userID: UUID
     let weight: Double
-    let recordedAt: Date
+    let recordedAt: String
     let notes: String
 
     enum CodingKeys: String, CodingKey {
@@ -263,10 +300,47 @@ private struct BodyweightRecordDTO: Codable {
     }
 }
 
+private struct WaistMeasurementDTO: Codable {
+    let id: UUID
+    let owner_id: UUID
+    let measured_on: String
+    let waist_cm: Decimal
+
+    init(_ measurement: WaistMeasurement) {
+        id = measurement.id
+        owner_id = measurement.ownerID
+        measured_on = measurement.measuredOn
+        waist_cm = measurement.centimeters
+    }
+
+    func measurement(ownerID: UUID) throws -> WaistMeasurement {
+        guard owner_id == ownerID else { throw LiftRankServiceError.sessionExpired }
+        guard let tenths = WaistMeasurement.tenths(from: waist_cm) else {
+            throw LiftRankServiceError.server("A saved waist measurement could not be read.")
+        }
+        let measurement = WaistMeasurement(id: id, ownerID: owner_id, measuredOn: measured_on, tenthsOfCentimeter: tenths)
+        guard measurement.isValid else { throw LiftRankServiceError.server("A saved waist measurement could not be read.") }
+        return measurement
+    }
+}
+
+private struct WaistMeasurementChanges: Encodable {
+    let measured_on: String
+    let waist_cm: Decimal
+}
+
 @MainActor
 final class SupabaseProfileService: ProfileService {
     private let client: SupabaseClient
-    init(client: SupabaseClient) { self.client = client }
+    private let fetch: PostgrestClient.FetchHandler
+
+    init(
+        client: SupabaseClient,
+        fetch: @escaping PostgrestClient.FetchHandler = { try await URLSession.shared.data(for: $0) }
+    ) {
+        self.client = client
+        self.fetch = fetch
+    }
 
     func authenticatedProfile() async throws -> AuthenticatedProfile {
         do {
@@ -281,10 +355,15 @@ final class SupabaseProfileService: ProfileService {
                 }
             }
             guard let userID else { throw LiftRankServiceError.sessionExpired }
-            let profile: ProfileDTO = try await client.from("profiles").select("id,username,display_name,bio,avatar_path,onboarding_completed").eq("id", value: userID).single().execute().value
-            let details: PrivateDetailsDTO = try await client.from("profile_private_details").select().eq("user_id", value: userID).single().execute().value
-            let privacy: PrivacyDTO = try await client.from("profile_privacy").select().eq("user_id", value: userID).single().execute().value
-            return map(profile: profile, details: details, privacy: privacy)
+            let database = try await client.ownerBoundDatabase(ownerID: userID, fetch: fetch)
+            let profile: ProfileDTO = try await database.from("profiles").select("id,username,display_name,bio,avatar_path,onboarding_completed").eq("id", value: userID).single().execute().value
+            let details: PrivateDetailsDTO = try await database.from("profile_private_details").select().eq("user_id", value: userID).single().execute().value
+            let privacy: PrivacyDTO = try await database.from("profile_privacy").select().eq("user_id", value: userID).single().execute().value
+            guard client.auth.currentSession?.user.id == userID,
+                  profile.id == userID, details.userID == userID, privacy.userID == userID else {
+                throw LiftRankServiceError.sessionExpired
+            }
+            return try map(profile: profile, details: details, privacy: privacy)
         } catch { throw SupabaseServiceErrorMapper.map(error) }
     }
 
@@ -293,86 +372,196 @@ final class SupabaseProfileService: ProfileService {
         return userProfile(remote)
     }
 
-    func synchronizeBodyweightEntries(_ localEntries: [BodyweightEntry]) async throws -> [BodyweightEntry] {
+    func fetchBodyweightHistory(ownerID: UUID) async throws -> BodyweightHistorySnapshot {
         do {
-            let userID = try await client.auth.session.user.id
-            let localRecords = localEntries.compactMap { entry -> BodyweightRecordDTO? in
-                guard let weight = entry.actual, weight > 0 else { return nil }
-                return BodyweightRecordDTO(
-                    id: entry.id,
-                    userID: userID,
-                    weight: weight,
-                    recordedAt: entry.targetDate,
-                    notes: entry.notes
-                )
-            }
+            let database = try await client.ownerBoundDatabase(ownerID: ownerID, fetch: fetch)
             let pageSize = 500
             var records: [BodyweightRecordDTO] = []
             var offset = 0
             while true {
-                let page: [BodyweightRecordDTO] = try await client.from("bodyweight_records")
+                let page: [BodyweightRecordDTO] = try await database.from("bodyweight_records")
                     .select()
-                    .eq("user_id", value: userID)
+                    .eq("user_id", value: ownerID)
                     .order("recorded_at", ascending: true)
                     .order("id")
                     .range(from: offset, to: offset + pageSize - 1)
                     .execute()
                     .value
+                guard page.allSatisfy({ $0.userID == ownerID }) else { throw LiftRankServiceError.sessionExpired }
                 records.append(contentsOf: page)
                 guard page.count == pageSize else { break }
                 offset += pageSize
             }
-            let remoteByID = Dictionary(uniqueKeysWithValues: records.map { ($0.id, $0) })
-            let pendingRecords = localRecords.filter { local in
-                guard let remote = remoteByID[local.id] else { return true }
-                return abs(local.weight - remote.weight) > 0.000_1 ||
-                    abs(local.recordedAt.timeIntervalSince(remote.recordedAt)) > 0.001 ||
-                    local.notes != remote.notes
-            }
-            if !pendingRecords.isEmpty {
-                try await client.from("bodyweight_records")
-                    .upsert(pendingRecords, onConflict: "id")
-                    .execute()
-            }
-            var mergedByID = remoteByID
-            for record in localRecords { mergedByID[record.id] = record }
-            let merged = mergedByID.values.sorted {
-                if $0.recordedAt == $1.recordedAt {
-                    return $0.id.uuidString < $1.id.uuidString
-                }
-                return $0.recordedAt < $1.recordedAt
-            }
-            return merged.enumerated().map { index, record in
+            let entries = try records.enumerated().map { index, record in
                 BodyweightEntry(
-                    id: record.id,
-                    week: index + 1,
-                    targetDate: record.recordedAt,
-                    actual: record.weight,
-                    notes: record.notes
+                    id: record.id, week: index + 1, targetDate: try BodyweightTimestamp.parse(record.recordedAt),
+                    actual: record.weight, notes: record.notes
                 )
             }
+            let current: CurrentBodyweightDTO = try await database.from("profile_private_details")
+                .select("bodyweight_lb").eq("user_id", value: ownerID).single().execute().value
+            return BodyweightHistorySnapshot(entries: entries, currentPounds: current.bodyweight_lb)
         } catch { throw SupabaseServiceErrorMapper.map(error) }
     }
 
-    func saveBodyweightEntry(_ entry: BodyweightEntry) async throws {
-        guard let weight = entry.actual, weight > 0 else { return }
+    func saveBodyweightEntry(_ entry: BodyweightEntry, original: BodyweightEntry?, ownerID: UUID) async throws {
+        guard let weight = entry.actual, weight.isFinite, weight > 0 else {
+            throw LiftRankServiceError.invalidInput("Enter a valid measurement.")
+        }
         do {
-            try await client.rpc(
-                "save_bodyweight_checkin",
-                params: SaveBodyweightCheckInParameters(
-                    id: entry.id,
-                    weight: weight,
-                    recordedAt: entry.targetDate,
-                    notes: entry.notes
-                )
-            ).execute()
-        } catch { throw SupabaseServiceErrorMapper.map(error) }
+            let database = try await client.ownerBoundDatabase(ownerID: ownerID, fetch: fetch)
+            if let original {
+                guard original.id == entry.id else { throw LiftRankServiceError.invalidInput("The measurement changed.") }
+                var changes: [String: AnyJSON] = [:]
+                var expected: [String: AnyJSON] = [:]
+                if original.actual != weight {
+                    guard let previous = original.actual, previous.isFinite, previous > 0 else {
+                        throw BodyweightCheckInConflict.unavailable
+                    }
+                    changes["weight"] = .double(weight)
+                    expected["weight"] = .double(previous)
+                }
+                if original.targetDate != entry.targetDate {
+                    changes["recorded_at"] = .string(BodyweightTimestamp.format(entry.targetDate))
+                    expected["recorded_at"] = .string(BodyweightTimestamp.format(original.targetDate))
+                }
+                if original.notes != entry.notes {
+                    changes["notes"] = .string(entry.notes)
+                    expected["notes"] = .string(original.notes)
+                }
+                try await database.rpc(
+                    "patch_own_bodyweight_checkin", params: PatchBodyweightCheckInParameters(
+                        target_record_id: entry.id, changes: changes, expected: expected
+                    )
+                ).execute()
+            } else {
+                try await database.rpc(
+                    "save_bodyweight_checkin", params: SaveBodyweightCheckInParameters(
+                        id: entry.id, weight: weight, recordedAt: BodyweightTimestamp.format(entry.targetDate), notes: entry.notes
+                    )
+                ).execute()
+            }
+        } catch let error as BodyweightCheckInConflict { throw error }
+        catch let error as PostgrestError where error.code == "40001" { throw BodyweightCheckInConflict.changed }
+        catch let error as PostgrestError where error.code == "P0002" { throw BodyweightCheckInConflict.unavailable }
+        catch { throw SupabaseServiceErrorMapper.map(error) }
     }
 
-    func deleteBodyweightEntry(id: UUID) async throws {
+    func deleteBodyweightEntry(id: UUID, ownerID: UUID) async throws {
         do {
-            try await client.rpc("delete_bodyweight_checkin", params: ["p_id": id]).execute()
-        } catch { throw SupabaseServiceErrorMapper.map(error) }
+            let database = try await client.ownerBoundDatabase(ownerID: ownerID, fetch: fetch)
+            try await database.rpc("delete_bodyweight_checkin", params: ["p_id": id]).execute()
+        } catch let error as PostgrestError where error.code == "P0002" { throw BodyweightCheckInConflict.unavailable }
+        catch { throw SupabaseServiceErrorMapper.map(error) }
+    }
+
+    func waistMeasurements(ownerID: UUID) async throws -> [WaistMeasurement] {
+        do {
+            let database = try await client.ownerBoundDatabase(ownerID: ownerID, fetch: fetch)
+            var history: [WaistMeasurement] = []
+            var lastID: UUID?
+            while true {
+                try Task.checkCancellation()
+                let query = database.from("waist_measurements").select().eq("owner_id", value: ownerID)
+                if let lastID { query.gt("id", value: lastID) }
+                let rows: [WaistMeasurementDTO] = try await query.order("id").limit(500).execute().value
+                guard let nextID = rows.last?.id else { return history }
+                if let lastID, nextID.uuidString <= lastID.uuidString {
+                    throw LiftRankServiceError.server("Waist history could not be loaded.")
+                }
+                history.append(contentsOf: try rows.map { try $0.measurement(ownerID: ownerID) })
+                // A server row cap may be smaller than the requested page size.
+                lastID = nextID
+            }
+        } catch is CancellationError { throw CancellationError() }
+        catch { throw SupabaseServiceErrorMapper.map(error) }
+    }
+
+    func saveWaistMeasurement(_ measurement: WaistMeasurement, original: WaistMeasurement?, ownerID: UUID) async throws {
+        guard measurement.ownerID == ownerID,
+              original.map({ $0.ownerID == ownerID && $0.id == measurement.id && $0.isValid }) ?? true else {
+            throw LiftRankServiceError.sessionExpired
+        }
+        guard measurement.isValid else { throw LiftRankServiceError.invalidInput("Enter 1–300 cm with up to one decimal place.") }
+
+        do {
+            let database = try await client.ownerBoundDatabase(ownerID: ownerID, fetch: fetch)
+            let writeError: Error?
+            do {
+                let rows: [WaistMeasurementDTO]
+                if let original {
+                    rows = try await database.from("waist_measurements")
+                        .update(WaistMeasurementChanges(measured_on: measurement.measuredOn, waist_cm: measurement.centimeters))
+                        .eq("owner_id", value: ownerID)
+                        .eq("id", value: original.id)
+                        .eq("measured_on", value: original.measuredOn)
+                        .eq("waist_cm", value: NSDecimalNumber(decimal: original.centimeters).stringValue)
+                        .select().execute().value
+                } else {
+                    rows = try await database.from("waist_measurements")
+                        .insert(WaistMeasurementDTO(measurement)).select().execute().value
+                }
+                if rows.count == 1, try rows[0].measurement(ownerID: ownerID) == measurement { return }
+                writeError = nil
+            } catch {
+                guard shouldCheckWaistWrite(error) else { throw error }
+                writeError = error
+            }
+
+            let saved = try await waistMeasurement(id: measurement.id, ownerID: ownerID, database: database)
+            if saved == measurement { return }
+            if saved != original { throw WaistMeasurementConflict.changed }
+            if (writeError as? PostgrestError)?.code == "23505" { throw WaistMeasurementConflict.dateOccupied }
+            if let writeError { throw writeError }
+            throw WaistMeasurementConflict.changed
+        } catch let error as WaistMeasurementConflict { throw error }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw SupabaseServiceErrorMapper.map(error) }
+    }
+
+    func deleteWaistMeasurement(_ original: WaistMeasurement, ownerID: UUID) async throws {
+        guard original.ownerID == ownerID, original.isValid else { throw LiftRankServiceError.sessionExpired }
+        do {
+            let database = try await client.ownerBoundDatabase(ownerID: ownerID, fetch: fetch)
+            let writeError: Error?
+            do {
+                let rows: [WaistMeasurementDTO] = try await database.from("waist_measurements")
+                    .delete()
+                    .eq("owner_id", value: ownerID)
+                    .eq("id", value: original.id)
+                    .eq("measured_on", value: original.measuredOn)
+                    .eq("waist_cm", value: NSDecimalNumber(decimal: original.centimeters).stringValue)
+                    .select().execute().value
+                if rows.count == 1, try rows[0].measurement(ownerID: ownerID) == original { return }
+                writeError = nil
+            } catch {
+                guard shouldCheckWaistWrite(error) else { throw error }
+                writeError = error
+            }
+
+            let saved = try await waistMeasurement(id: original.id, ownerID: ownerID, database: database)
+            if saved == nil { return }
+            if saved == original, let writeError { throw writeError }
+            throw WaistMeasurementConflict.changed
+        } catch let error as WaistMeasurementConflict { throw error }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw SupabaseServiceErrorMapper.map(error) }
+    }
+
+    private func waistMeasurement(id: UUID, ownerID: UUID, database: PostgrestClient) async throws -> WaistMeasurement? {
+        try Task.checkCancellation()
+        let rows: [WaistMeasurementDTO] = try await database.from("waist_measurements").select()
+            .eq("id", value: id).eq("owner_id", value: ownerID).limit(2).execute().value
+        guard rows.count <= 1, rows.first.map({ $0.id == id }) ?? true else {
+            throw LiftRankServiceError.server("The change could not be confirmed. Check your waist history.")
+        }
+        return try rows.first?.measurement(ownerID: ownerID)
+    }
+
+    private func shouldCheckWaistWrite(_ error: Error) -> Bool {
+        if (error as? PostgrestError)?.code == "23505" { return true }
+        guard let error = error as? URLError else { return false }
+        return error.code == .timedOut || error.code == .networkConnectionLost
     }
 
     func updateProfile(_ profile: UserProfile) async throws -> UserProfile {
@@ -419,7 +608,8 @@ final class SupabaseProfileService: ProfileService {
             } catch {
                 throw LiftRankServiceError.server("Your changes were saved, but the updated profile couldn't be loaded. Retry to refresh it.")
             }
-            guard (saved.privacy.workoutStatsAudience ?? .privateProfile) == (draft.privacy.workoutStatsAudience ?? .privateProfile),
+            guard (saved.privacy.shareWorkoutComparisons ?? false) == (draft.privacy.shareWorkoutComparisons ?? false),
+                  (saved.privacy.workoutStatsAudience ?? .privateProfile) == (draft.privacy.workoutStatsAudience ?? .privateProfile),
                   (saved.privacy.shareWorkoutStartsWithFriends ?? false) == (draft.privacy.shareWorkoutStartsWithFriends ?? false),
                   (saved.privacy.sharePRsWithFriends ?? false) == (draft.privacy.sharePRsWithFriends ?? false) else {
                 throw LiftRankServiceError.server("Training sharing choices were not saved. Update the server before sharing them.")
@@ -473,9 +663,26 @@ final class SupabaseProfileService: ProfileService {
         } catch { throw SupabaseServiceErrorMapper.map(error) }
     }
 
-    func profileCard(userID: UUID) async throws -> PublicProfileCard {
+    func hasPublicProfileLink(userID: UUID, viewerID: UUID) async throws -> Bool {
+        struct PublicID: Decodable { let id: UUID }
         do {
-            let dto: ProfileCardDTO = try await client.rpc("get_profile_card", params: ["target_user_id": userID]).single().execute().value
+            let database = try await client.ownerBoundDatabase(ownerID: viewerID)
+            let rows: [PublicID] = try await database.rpc("get_public_profile_card", params: ["target_user_id": userID])
+                .select("id").execute().value
+            return rows.count == 1 && rows.first?.id == userID
+        } catch { throw SupabaseServiceErrorMapper.map(error) }
+    }
+
+    func profileCard(userID: UUID, viewerID: UUID?) async throws -> PublicProfileCard {
+        do {
+            let dto: ProfileCardDTO
+            if let viewerID {
+                let database = try await client.ownerBoundDatabase(ownerID: viewerID)
+                dto = try await database.rpc("get_profile_card", params: ["target_user_id": userID]).single().execute().value
+            } else {
+                dto = try await client.rpc("get_profile_card", params: ["target_user_id": userID]).single().execute().value
+            }
+            guard dto.id == userID else { throw LiftRankServiceError.permissionDenied }
             return PublicProfileCard(
                 id: dto.id, username: dto.username, displayName: dto.displayName, bio: dto.bio,
                 avatarPath: dto.avatarPath, ageBand: dto.ageBand,
@@ -586,8 +793,19 @@ final class SupabaseProfileService: ProfileService {
         } catch { throw SupabaseServiceErrorMapper.map(error) }
     }
 
-    private func map(profile: ProfileDTO, details: PrivateDetailsDTO, privacy: PrivacyDTO) -> AuthenticatedProfile {
-        AuthenticatedProfile(
+    private func map(profile: ProfileDTO, details: PrivateDetailsDTO, privacy: PrivacyDTO) throws -> AuthenticatedProfile {
+        guard let profileAudience = PrivacyAudience(rawValue: privacy.profileAudience),
+              let ageBandAudience = PrivacyAudience(rawValue: privacy.ageBandAudience),
+              let divisionAudience = PrivacyAudience(rawValue: privacy.divisionAudience),
+              let bodyweightAudience = PrivacyAudience(rawValue: privacy.bodyweightAudience),
+              let locationAudience = PrivacyAudience(rawValue: privacy.locationAudience),
+              let gymAudience = PrivacyAudience(rawValue: privacy.gymAudience),
+              let friendListAudience = PrivacyAudience(rawValue: privacy.friendListAudience),
+              let showLiftVideos = privacy.showLiftVideos,
+              privacy.workoutStatsAudience == nil || privacy.workoutStatsAudience.flatMap(PrivacyAudience.init(rawValue:)) != nil else {
+            throw LiftRankServiceError.server("Your privacy settings could not be loaded. Update the app or try again.")
+        }
+        return AuthenticatedProfile(
             id: profile.id, username: profile.username, displayName: profile.displayName,
             bio: profile.bio, avatarPath: profile.avatarPath,
             onboardingCompleted: profile.onboardingCompleted,
@@ -599,15 +817,16 @@ final class SupabaseProfileService: ProfileService {
             yearsExperience: details.yearsExperience,
             experienceLevel: details.experienceLevel.flatMap { value in ExperienceLevel.allCases.first { $0.rawValue.lowercased() == value } },
             privacy: ProfilePrivacySettings(
-                profileAudience: PrivacyAudience(rawValue: privacy.profileAudience) ?? .publicProfile,
-                ageBandAudience: PrivacyAudience(rawValue: privacy.ageBandAudience) ?? .publicProfile,
-                divisionAudience: PrivacyAudience(rawValue: privacy.divisionAudience) ?? .publicProfile,
-                bodyweightAudience: PrivacyAudience(rawValue: privacy.bodyweightAudience) ?? .privateProfile,
-                locationAudience: PrivacyAudience(rawValue: privacy.locationAudience) ?? .privateProfile,
-                gymAudience: PrivacyAudience(rawValue: privacy.gymAudience) ?? .publicProfile,
-                friendListAudience: PrivacyAudience(rawValue: privacy.friendListAudience) ?? .friends,
-                showLiftVideos: privacy.showLiftVideos ?? true,
+                profileAudience: profileAudience,
+                ageBandAudience: ageBandAudience,
+                divisionAudience: divisionAudience,
+                bodyweightAudience: bodyweightAudience,
+                locationAudience: locationAudience,
+                gymAudience: gymAudience,
+                friendListAudience: friendListAudience,
+                showLiftVideos: showLiftVideos,
                 workoutStatsAudience: privacy.workoutStatsAudience.flatMap(PrivacyAudience.init(rawValue:)) ?? .privateProfile,
+                shareWorkoutComparisons: privacy.shareWorkoutComparisons ?? false,
                 shareWorkoutStartsWithFriends: privacy.shareWorkoutStartsWithFriends ?? false,
                 sharePRsWithFriends: privacy.sharePRsWithFriends ?? false,
                 gymOvertakeAlerts: privacy.gymOvertakeAlerts
@@ -626,10 +845,42 @@ final class SupabaseProfileService: ProfileService {
     }
 }
 
+private struct CurrentBodyweightDTO: Decodable {
+    let bodyweight_lb: Double?
+}
+
+private struct PatchBodyweightCheckInParameters: Encodable {
+    let target_record_id: UUID
+    let changes: [String: AnyJSON]
+    let expected: [String: AnyJSON]
+}
+
+private enum BodyweightTimestamp {
+    // PostgreSQL compares expected dates at microsecond precision. Preserve the wire fraction
+    // separately from ISO 8601 formatter APIs that round fractional seconds to milliseconds.
+    static func parse(_ timestamp: String) throws -> Date {
+        guard let dot = timestamp.firstIndex(of: ".") else { return try Date.ISO8601FormatStyle().parse(timestamp) }
+        let start = timestamp.index(after: dot)
+        let end = timestamp[start...].firstIndex { !$0.isNumber } ?? timestamp.endIndex
+        let seconds = try Date.ISO8601FormatStyle().parse(String(timestamp[..<dot]) + timestamp[end...])
+        guard let fraction = Double("0." + timestamp[start..<end]) else {
+            throw LiftRankServiceError.server("A measurement date could not be read.")
+        }
+        return seconds.addingTimeInterval(fraction)
+    }
+
+    static func format(_ date: Date) -> String {
+        let micros = Int64((date.timeIntervalSince1970 * 1_000_000).rounded())
+        let fraction = (micros % 1_000_000 + 1_000_000) % 1_000_000
+        let seconds = Date(timeIntervalSince1970: Double((micros - fraction) / 1_000_000))
+        return String(Date.ISO8601FormatStyle().format(seconds).dropLast()) + String(format: ".%06lldZ", fraction)
+    }
+}
+
 private struct SaveBodyweightCheckInParameters: Encodable {
     let id: UUID
     let weight: Double
-    let recordedAt: Date
+    let recordedAt: String
     let notes: String
 
     enum CodingKeys: String, CodingKey {
@@ -667,6 +918,7 @@ struct SaveProfileParameters: Encodable {
     let completeOnboarding: Bool
     let newBodyweightAudience: String
     let newShowLiftVideos: Bool
+    let newShareWorkoutComparisons: Bool
     let newWorkoutStatsAudience: String
     let newShareWorkoutStartsWithFriends: Bool
     let newSharePRsWithFriends: Bool
@@ -687,6 +939,7 @@ struct SaveProfileParameters: Encodable {
         case newGymAudience = "new_gym_audience", newFriendListAudience = "new_friend_list_audience"
         case completeOnboarding = "complete_onboarding"
         case newBodyweightAudience = "new_bodyweight_audience", newShowLiftVideos = "new_show_lift_videos"
+        case newShareWorkoutComparisons = "new_share_workout_comparisons"
         case newWorkoutStatsAudience = "new_workout_stats_audience"
         case newShareWorkoutStartsWithFriends = "new_share_workout_starts_with_friends"
         case newSharePRsWithFriends = "new_share_prs_with_friends"
@@ -716,6 +969,7 @@ struct SaveProfileParameters: Encodable {
         completeOnboarding = draft.completesOnboarding
         newBodyweightAudience = draft.privacy.bodyweightAudience.rawValue
         newShowLiftVideos = draft.privacy.showLiftVideos
+        newShareWorkoutComparisons = draft.privacy.shareWorkoutComparisons ?? false
         newWorkoutStatsAudience = (draft.privacy.workoutStatsAudience ?? .privateProfile).rawValue
         newShareWorkoutStartsWithFriends = draft.privacy.shareWorkoutStartsWithFriends ?? false
         newSharePRsWithFriends = draft.privacy.sharePRsWithFriends ?? false

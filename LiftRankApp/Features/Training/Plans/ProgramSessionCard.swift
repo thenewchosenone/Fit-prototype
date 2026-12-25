@@ -107,9 +107,9 @@ struct ProgramSessionCard: View {
                             }
                         }
                     }
-                    Button("Repeat today", systemImage: "arrow.clockwise", action: onStart)
-                        .disabled(appState.activeWorkout != nil || prescriptions.isEmpty)
-                    Text("Starts a new attempt using this plan’s exercises. Saved attempts stay unchanged.")
+                    Button("Start again…", systemImage: "arrow.clockwise", action: onStart)
+                        .disabled(appState.activeWorkout != nil)
+                    Text("Choose the current plan or repeat the exercises and sets you last logged.")
                         .font(.caption).foregroundStyle(Color.liftMuted)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
@@ -144,18 +144,20 @@ struct ProgramSessionCard: View {
                     Button {
                         withAnimation(reduceMotion ? nil : .snappy) { showsExercises.toggle() }
                     } label: {
-                        HStack {
-                            Text("Workout: \(prescriptions.count) exercises · \(prescriptions.reduce(0) { $0 + $1.sets }) sets")
+                        (dynamicTypeSize.isAccessibilitySize
+                         ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+                         : AnyLayout(HStackLayout())) {
+                            Text("\(prescriptions.count) exercises · \(prescriptions.reduce(0) { $0 + $1.sets }) sets")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(Color.liftText)
-                            Spacer()
-                            Text(showsExercises ? "Hide" : "Show")
-                                .font(LiftTypography.compactEmphasis)
-                                .foregroundStyle(Color.liftAccentText)
-                            Image(systemName: showsExercises ? "chevron.up" : "chevron.down")
-                                .font(LiftTypography.compactEmphasis)
-                                .foregroundStyle(Color.liftMuted)
+                            if !dynamicTypeSize.isAccessibilitySize { Spacer() }
+                            HStack {
+                                Text(showsExercises ? "Hide" : "Show").foregroundStyle(Color.liftAccentText)
+                                Image(systemName: showsExercises ? "chevron.up" : "chevron.down").foregroundStyle(Color.liftMuted)
+                            }
+                            .font(LiftTypography.compactEmphasis)
                         }
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -166,15 +168,18 @@ struct ProgramSessionCard: View {
                 if showsExercises {
                     VStack(spacing: 0) {
                         ForEach(Array(prescriptions.enumerated()), id: \.element.id) { index, prescription in
-                            HStack(spacing: 12) {
+                            (dynamicTypeSize.isAccessibilitySize
+                             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                             : AnyLayout(HStackLayout(spacing: 8))) {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(prescription.exerciseName)
                                         .font(.subheadline.weight(.semibold))
-                                        .lineLimit(1)
+                                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                                        .fixedSize(horizontal: false, vertical: true)
                                     Text("\(prescription.sets) × \(prescription.reps) • \(prescription.bodyPart)")
                                         .font(.caption)
                                         .foregroundStyle(Color.liftMuted)
-                                        .lineLimit(1)
+                                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                                     if let kilograms = prescription.targetLoadKilograms {
                                         Text("Suggested weight: \(MeasurementFormatting.convert(kilograms, from: .kilograms, to: appState.currentProfile.preferredUnit).formatted(.number.precision(.fractionLength(0...1)))) \(appState.currentProfile.preferredUnit.shortLabel)")
                                             .font(.caption2).foregroundStyle(Color.liftAccentText)
@@ -187,45 +192,49 @@ struct ProgramSessionCard: View {
                                             .foregroundStyle(Color.liftAccentText)
                                     }
                                 }
-                                Spacer()
-                                Button {
-                                    editingPrescription = prescription
-                                } label: {
-                                    Image(systemName: "pencil")
-                                        .foregroundStyle(Color.liftAccentText)
-                                        .frame(width: 40, height: 40)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Edit \(prescription.exerciseName) prescription")
-                                Menu {
-                                    if index > 0 {
-                                        Menu("Superset with \(prescriptions[index - 1].exerciseName)") {
-                                            ForEach([30, 45, 60, 90, 120], id: \.self) { seconds in
-                                                Button("Rest \(seconds) seconds between rounds") {
-                                                    _ = appState.setWorkoutSuperset(
-                                                        sessionID: session.id,
-                                                        exerciseIDs: [prescriptions[index - 1].id, prescription.id],
-                                                        restSeconds: seconds
-                                                    )
+                                if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 0) }
+                                HStack(spacing: 8) {
+                                    Button {
+                                        editingPrescription = prescription
+                                    } label: {
+                                        Image(systemName: "pencil")
+                                            .foregroundStyle(Color.liftAccentText)
+                                            .frame(width: 44, height: 44)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Edit \(prescription.exerciseName) prescription")
+                                    Menu {
+                                        if index > 0 {
+                                            Menu("Superset with \(prescriptions[index - 1].exerciseName)") {
+                                                ForEach([30, 45, 60, 90, 120], id: \.self) { seconds in
+                                                    Button("Rest \(seconds) seconds between rounds") {
+                                                        _ = appState.setWorkoutSuperset(
+                                                            sessionID: session.id,
+                                                            exerciseIDs: [prescriptions[index - 1].id, prescription.id],
+                                                            restSeconds: seconds
+                                                        )
+                                                    }
                                                 }
                                             }
                                         }
-                                    }
-                                    if prescription.supersetGroup != nil {
-                                        Button("Remove superset", role: .destructive) {
-                                            appState.removeWorkoutSuperset(sessionID: session.id, exerciseID: prescription.id)
+                                        if prescription.supersetGroup != nil {
+                                            Button("Remove superset", role: .destructive) {
+                                                appState.removeWorkoutSuperset(sessionID: session.id, exerciseID: prescription.id)
+                                            }
                                         }
+                                    } label: {
+                                        Image(systemName: "arrow.trianglehead.2.clockwise.rotate.90")
+                                            .foregroundStyle(Color.liftAccentText)
+                                            .frame(width: 44, height: 44)
                                     }
-                                } label: {
-                                    Image(systemName: "arrow.trianglehead.2.clockwise.rotate.90")
-                                        .foregroundStyle(Color.liftAccentText)
-                                        .frame(width: 40, height: 40)
+                                    .disabled(!appState.canEditWorkoutSession(session))
+                                    .accessibilityLabel("Superset options for \(prescription.exerciseName)")
+                                    .accessibilityHint("Available for unstarted workouts")
                                 }
-                                .disabled(!appState.canEditWorkoutSession(session))
-                                .accessibilityLabel("Superset options for \(prescription.exerciseName)")
-                                .accessibilityHint("Available for unstarted workouts")
+                                .font(.system(size: 20, weight: .medium))
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.vertical, 7)
                             .frame(minHeight: 66)
 
@@ -440,11 +449,14 @@ private struct WorkoutPrescriptionEditorView: View {
                             .keyboardType(.decimalPad)
                         Button("Add equipment substitution") { showingSubstitutionPicker = true }
                             .sheet(isPresented: $showingSubstitutionPicker) {
+                                let options = availableExercises.filter {
+                                    $0.id != prescription.exerciseID && !substitutionIDs.contains($0.id) && MockData.canSelectExercise($0.id)
+                                }
                                 ProgressExercisePickerSheet(
-                                    options: availableExercises.filter { $0.id != prescription.exerciseID && !substitutionIDs.contains($0.id) },
+                                    options: options,
                                     selectedID: nil,
                                     title: "Choose substitution",
-                                    preferredIDs: Set(availableExercises.filter { $0.bodyPart == prescription.bodyPart && $0.equipment != prescription.equipment }.map(\.id))
+                                    preferredIDs: Set(options.filter { $0.bodyPart == prescription.bodyPart && $0.equipment != prescription.equipment }.map(\.id))
                                 ) { substitutionIDs.append($0) }
                             }
                         ForEach(substitutionIDs, id: \.self) { exerciseID in

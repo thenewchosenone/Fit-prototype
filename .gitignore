@@ -9,6 +9,7 @@ test-results/
 .DS_Store
 tmp/
 .env*
+*.p8
 !.env.example
 supabase/.temp/
 xcuserdata/

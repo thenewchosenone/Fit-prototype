@@ -3,6 +3,7 @@ import SwiftUI
 struct ReportLiftView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
+    @FocusState private var isNoteFocused: Bool
     let lift: LiftSubmission
     @State private var reason: LiftReportReason?
     @State private var note = ""
@@ -22,33 +23,25 @@ struct ReportLiftView: View {
                         }
                     }
                     Section("Details · Optional") {
-                        TextField("Add details", text: $note, axis: .vertical).lineLimit(3...5)
+                        TextField("Add details", text: $note, axis: .vertical)
+                            .lineLimit(3...5)
+                            .focused($isNoteFocused)
                     }
-                    if let errorMessage {
-                        Text(errorMessage)
-                            .font(.caption)
-                            .foregroundStyle(Color.liftRed)
-                    }
-                    Button(isSubmitting ? "Submitting…" : "Submit Report") {
-                        guard let reason else { return }
-                        isSubmitting = true
-                        errorMessage = nil
-                        Task {
-                            if await appState.competitionStore.report(lift, reason: reason, note: note) {
-                                Haptics.warning()
-                                reportSubmitted = true
-                            } else {
-                                errorMessage = "The report could not be submitted. Try again."
-                                isSubmitting = false
-                            }
-                        }
-                    }
-                    .accessibilityIdentifier("report.submit")
-                    .disabled(isSubmitting || reason == nil)
                 }
                 .scrollContentBackground(.hidden)
+                .scrollDismissesKeyboard(.interactively)
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    ReportSubmitFooter(
+                        isSubmitting: isSubmitting,
+                        hasReason: reason != nil,
+                        errorMessage: errorMessage,
+                        identifier: "report.submit",
+                        submit: submitReport
+                    )
+                }
             }
             .navigationTitle("Report Lift")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
@@ -61,11 +54,28 @@ struct ReportLiftView: View {
             }
         }
     }
+
+    private func submitReport() {
+        guard let reason, !isSubmitting else { return }
+        isNoteFocused = false
+        isSubmitting = true
+        errorMessage = nil
+        Task {
+            if await appState.competitionStore.report(lift, reason: reason, note: note) {
+                Haptics.warning()
+                reportSubmitted = true
+            } else {
+                errorMessage = "The report could not be submitted. Try again."
+                isSubmitting = false
+            }
+        }
+    }
 }
 
 struct ReportProfileView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
+    @FocusState private var isNoteFocused: Bool
     let profile: UserProfile
     @State private var reason: ProfileReportReason?
     @State private var note = ""
@@ -89,33 +99,25 @@ struct ReportProfileView: View {
                         }
                     }
                     Section("Details · Optional") {
-                        TextField("Add details", text: $note, axis: .vertical).lineLimit(3...5)
+                        TextField("Add details", text: $note, axis: .vertical)
+                            .lineLimit(3...5)
+                            .focused($isNoteFocused)
                     }
-                    if let errorMessage {
-                        Text(errorMessage)
-                            .font(.caption)
-                            .foregroundStyle(Color.liftRed)
-                    }
-                    Button(isSubmitting ? "Submitting..." : "Submit Report") {
-                        guard let reason else { return }
-                        isSubmitting = true
-                        errorMessage = nil
-                        Task {
-                            if await appState.reportProfile(profile.id, reason: reason, note: note) {
-                                Haptics.warning()
-                                reportSubmitted = true
-                            } else {
-                                errorMessage = "The report could not be submitted. Try again."
-                                isSubmitting = false
-                            }
-                        }
-                    }
-                    .accessibilityIdentifier("profileReport.submit")
-                    .disabled(isSubmitting || reason == nil)
                 }
                 .scrollContentBackground(.hidden)
+                .scrollDismissesKeyboard(.interactively)
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    ReportSubmitFooter(
+                        isSubmitting: isSubmitting,
+                        hasReason: reason != nil,
+                        errorMessage: errorMessage,
+                        identifier: "profileReport.submit",
+                        submit: submitReport
+                    )
+                }
             }
             .navigationTitle("Report Athlete")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
@@ -127,5 +129,50 @@ struct ReportProfileView: View {
                 Text("Thanks. The report was sent for review.")
             }
         }
+    }
+
+    private func submitReport() {
+        guard let reason, !isSubmitting else { return }
+        isNoteFocused = false
+        isSubmitting = true
+        errorMessage = nil
+        Task {
+            if await appState.reportProfile(profile.id, reason: reason, note: note) {
+                Haptics.warning()
+                reportSubmitted = true
+            } else {
+                errorMessage = "The report could not be submitted. Try again."
+                isSubmitting = false
+            }
+        }
+    }
+}
+
+private struct ReportSubmitFooter: View {
+    let isSubmitting: Bool
+    let hasReason: Bool
+    let errorMessage: String?
+    let identifier: String
+    let submit: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(Color.liftRed)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Button(action: submit) {
+                Text(isSubmitting ? "Submitting…" : "Submit Report")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(LiftCompactProminentButtonStyle())
+            .accessibilityIdentifier(identifier)
+            .disabled(isSubmitting || !hasReason)
+        }
+        .padding(.horizontal, LiftDesign.screenHorizontalPadding)
+        .padding(.vertical, 8)
+        .background(Color.liftBackground)
     }
 }

@@ -91,6 +91,25 @@ struct PlateauInsight: Identifiable, Hashable {
     var latestPerformance: PlateauPerformance { performances[0] }
 }
 
+enum ExerciseHistorySetupFilter: Hashable {
+    case all
+    case setup(MachineLoadType?)
+
+    var title: String {
+        switch self {
+        case .all: return "All setups"
+        case .setup(let type): return type?.rawValue ?? "Setup not recorded"
+        }
+    }
+
+    func includes(_ type: MachineLoadType?) -> Bool {
+        switch self {
+        case .all: return true
+        case .setup(let selected): return selected == type
+        }
+    }
+}
+
 struct ExerciseHistoryEntry: Identifiable, Hashable {
     var id: UUID { workout.id }
     var workout: CompletedWorkout

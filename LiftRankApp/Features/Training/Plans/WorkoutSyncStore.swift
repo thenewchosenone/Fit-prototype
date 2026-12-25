@@ -20,6 +20,7 @@ final class WorkoutSyncStore: ObservableObject {
     private var lastPassiveHistorySyncAt: Date?
     private var lastPassivePlanSyncAt: Date?
     private var historySyncInFlight = false
+    private var historySyncWaiters: [CheckedContinuation<Void, Never>] = []
     private var planSyncInFlight = false
     private var planSyncRequested = false
     @Published private(set) var planSyncState: WorkoutHistorySyncState = .local
@@ -54,6 +55,27 @@ final class WorkoutSyncStore: ObservableObject {
         if persist { repository.persistWorkoutSnapshotWithoutBlockingUI() }
     }
 
+    func prepareForPRSharing(workoutID: UUID, ownerID: UUID) async -> Bool {
+        func pending() -> Bool {
+            pendingCompletedWorkoutUploads.contains { $0.ownerID == ownerID && $0.id == workoutID }
+        }
+        guard repository.currentProfile.id == ownerID, syncedUserID == ownerID else { return false }
+        if pending(), historySyncInFlight {
+            await withCheckedContinuation { historySyncWaiters.append($0) }
+        }
+        guard !Task.isCancelled, repository.currentProfile.id == ownerID, syncedUserID == ownerID else { return false }
+        // A sync already in progress can have captured its upload list before this save.
+        if pending() {
+            if historySyncInFlight {
+                // Another waiter started the follow-up for this batch.
+                await withCheckedContinuation { historySyncWaiters.append($0) }
+            } else {
+                await synchronizeCompletedWorkoutHistory()
+            }
+        }
+        return !Task.isCancelled && repository.currentProfile.id == ownerID && !pending()
+    }
+
     func synchronizeCompletedWorkoutHistory(force: Bool = true) async {
         resetAccountScopedDataIfNeeded()
         let userID = repository.currentProfile.id
@@ -70,16 +92,31 @@ final class WorkoutSyncStore: ObservableObject {
         var syncFailed = false
         defer {
             historySyncInFlight = false
+            historySyncWaiters.forEach { $0.resume() }
+            historySyncWaiters.removeAll()
             if repository.currentProfile.id == userID, !force {
                 lastPassiveHistorySyncAt = .now
             }
+        }
+
+        var remotelyDeletedIDs: Set<UUID> = []
+        do {
+            let deletedIDs = try await service.completedWorkoutDeletionIDs(ownerID: userID)
+            guard repository.currentProfile.id == userID else { return }
+            remotelyDeletedIDs.formUnion(deletedIDs)
+            applyConfirmedWorkoutDeletions(deletedIDs)
+        } catch {
+            guard repository.currentProfile.id == userID else { return }
+            historySyncState = .needsAttention
+            repository.persistWorkoutSnapshotWithoutBlockingUI()
+            return
         }
 
         let deletedIDs = repository.deletedCompletedWorkoutIDs
         for deletedID in deletedIDs {
             guard repository.currentProfile.id == userID else { return }
             do {
-                try await service.deleteCompletedWorkout(id: deletedID)
+                try await service.deleteCompletedWorkout(id: deletedID, ownerID: userID)
                 guard repository.currentProfile.id == userID else { return }
                 repository.deletedCompletedWorkoutIDs.remove(deletedID)
             } catch {
@@ -104,15 +141,26 @@ final class WorkoutSyncStore: ObservableObject {
             }
         }
 
-        guard let remote = try? await service.completedWorkouts(since: nil) else {
+        guard let remote = try? await service.completedWorkouts(since: nil, ownerID: userID) else {
             guard repository.currentProfile.id == userID else { return }
             historySyncState = .needsAttention
             repository.persistWorkoutSnapshotWithoutBlockingUI()
             return
         }
         guard repository.currentProfile.id == userID else { return }
+        do {
+            let deletedIDs = try await service.completedWorkoutDeletionIDs(ownerID: userID)
+            guard repository.currentProfile.id == userID else { return }
+            remotelyDeletedIDs.formUnion(deletedIDs)
+            applyConfirmedWorkoutDeletions(deletedIDs)
+        } catch {
+            guard repository.currentProfile.id == userID else { return }
+            historySyncState = .needsAttention
+            repository.persistWorkoutSnapshotWithoutBlockingUI()
+            return
+        }
         unreadableRemoteWorkoutCount = 0
-        let deletedWorkoutIDs = repository.deletedCompletedWorkoutIDs
+        let deletedWorkoutIDs = repository.deletedCompletedWorkoutIDs.union(remotelyDeletedIDs)
         let pendingUploadIDs = Set(repository.pendingCompletedWorkoutUploads.map(\.id))
         var workoutIndexesByID = Dictionary(
             uniqueKeysWithValues: repository.completedWorkouts.enumerated().map { ($0.element.id, $0.offset) }
@@ -144,12 +192,21 @@ final class WorkoutSyncStore: ObservableObject {
         repository.persistWorkoutSnapshotWithoutBlockingUI()
     }
 
-    func synchronizeDeletedCompletedWorkout(id: UUID) async {
+    private func applyConfirmedWorkoutDeletions(_ ids: Set<UUID>) {
+        for workout in repository.completedWorkouts where ids.contains(workout.id) {
+            repository.deleteCompletedWorkout(workout)
+        }
+        repository.pendingCompletedWorkoutUploads.removeAll { ids.contains($0.id) }
+        repository.deletedCompletedWorkoutIDs.subtract(ids)
+        repository.rebuildWorkoutHistoryDerivedState()
+    }
+
+    func synchronizeDeletedCompletedWorkout(id: UUID, ownerID userID: UUID) async {
+        guard repository.currentProfile.id == userID else { return }
         resetAccountScopedDataIfNeeded()
-        let userID = repository.currentProfile.id
         guard repository.deletedCompletedWorkoutIDs.contains(id) else { return }
         do {
-            try await service.deleteCompletedWorkout(id: id)
+            try await service.deleteCompletedWorkout(id: id, ownerID: userID)
             guard repository.currentProfile.id == userID else { return }
             repository.deletedCompletedWorkoutIDs.remove(id)
         } catch {
@@ -175,7 +232,8 @@ final class WorkoutSyncStore: ObservableObject {
         var syncFailed = false
         defer {
             if repository.currentProfile.id == userID {
-                planSyncState = syncFailed ? .needsAttention : .synced
+                if syncFailed { planSyncState = .needsAttention }
+                else { planSyncState = repository.pendingRemoteWorkoutPlanDeletions.isEmpty ? .synced : .local }
             }
             if planSyncRequested {
                 planSyncRequested = false
@@ -190,16 +248,17 @@ final class WorkoutSyncStore: ObservableObject {
         for planID in repository.pendingRemoteWorkoutPlanDeletions {
             guard repository.currentProfile.id == userID else { return }
             do {
-                try await service.deletePlan(id: planID)
+                let confirmed = try await service.deletePlan(id: planID, ownerID: userID)
                 guard repository.currentProfile.id == userID else { return }
-                repository.pendingRemoteWorkoutPlanDeletions.remove(planID)
+                // An absent row can still be created by an earlier request that timed out.
+                if confirmed { repository.pendingRemoteWorkoutPlanDeletions.remove(planID) }
             } catch {
                 syncFailed = true
                 guard repository.currentProfile.id == userID else { return }
             }
         }
         guard repository.currentProfile.id == userID else { return }
-        guard var remoteByID = try? await service.plans().reduce(
+        guard var remoteByID = try? await service.plans(ownerID: userID).reduce(
             into: [UUID: WorkoutPlanDocument](),
             { result, document in
                 if document.ownerID == userID {
@@ -211,9 +270,24 @@ final class WorkoutSyncStore: ObservableObject {
             return
         }
         guard repository.currentProfile.id == userID else { return }
+        let deletedPlanIDs: Set<UUID>
+        do {
+            // Fetch markers after the documents so a concurrent deletion wins over a stale page.
+            deletedPlanIDs = try await service.workoutPlanDeletionIDs(ownerID: userID)
+            guard repository.currentProfile.id == userID, !Task.isCancelled else { return }
+        } catch {
+            syncFailed = true
+            return
+        }
         let localOnlyPlanIDs = Set([PersonalWorkoutPlanCatalog.planID])
+        for id in deletedPlanIDs.subtracting(localOnlyPlanIDs) {
+            remoteByID[id] = nil
+            do { try applyConfirmedPlanDeletion(id, ownerID: userID, deletedPlanIDs: deletedPlanIDs) }
+            catch { syncFailed = true }
+        }
 
         for plan in repository.workoutPlans where !localOnlyPlanIDs.contains(plan.id)
+            && !deletedPlanIDs.contains(plan.id)
             && !repository.pendingRemoteWorkoutPlanDeletions.contains(plan.id) {
             guard var payload = payload(planID: plan.id) else { continue }
             let originalPayload = payload.canonicalized
@@ -272,6 +346,7 @@ final class WorkoutSyncStore: ObservableObject {
             do {
                 let result = try await service.savePlan(document, expectedRevision: expectedRevision)
                 guard repository.currentProfile.id == userID else { return }
+                guard !repository.pendingRemoteWorkoutPlanDeletions.contains(plan.id) else { continue }
                 if !apply(result, sentPayload: payload) { syncFailed = true }
                 switch result {
                 case .saved(let saved):
@@ -288,7 +363,8 @@ final class WorkoutSyncStore: ObservableObject {
         }
 
         for document in remoteByID.values
-        where !repository.pendingRemoteWorkoutPlanDeletions.contains(document.id)
+        where !deletedPlanIDs.contains(document.id)
+            && !repository.pendingRemoteWorkoutPlanDeletions.contains(document.id)
             && !repository.workoutPlans.contains(where: { $0.id == document.id }) {
             guard let payload = try? decoder.decode(WorkoutPlanSyncPayload.self, from: document.payload),
                   payload.plan.id == document.id else { syncFailed = true; continue }
@@ -305,6 +381,35 @@ final class WorkoutSyncStore: ObservableObject {
         }
         if repository.workoutPlans.filter(\.isActive).count > 1 { syncFailed = true }
         repository.persistWorkoutSnapshotWithoutBlockingUI()
+    }
+
+    private func applyConfirmedPlanDeletion(_ id: UUID, ownerID: UUID, deletedPlanIDs: Set<UUID>) throws {
+        if let local = payload(planID: id) {
+            let baseline = repository.workoutPlanLastSyncedPayloads[id].flatMap {
+                try? decoder.decode(WorkoutPlanSyncPayload.self, from: $0).canonicalized
+            }
+            if local.canonicalized != baseline {
+                let revision = repository.workoutPlanSyncRevisions[id] ?? 0
+                let document = WorkoutPlanDocument(
+                    id: id, ownerID: ownerID, revision: revision, name: local.plan.name,
+                    payload: try encoder.encode(local), updatedAt: .now
+                )
+                let copy = try document.conflictCopy(expectedRevision: revision)
+                let copyPayload = try decoder.decode(WorkoutPlanSyncPayload.self, from: copy.payload)
+                if deletedPlanIDs.contains(copy.id) ||
+                    repository.pendingRemoteWorkoutPlanDeletions.contains(copy.id) ||
+                    payload(planID: copy.id).map({ $0.canonicalized != copyPayload.canonicalized }) == true {
+                    // Preserve both edits if a previously recovered copy itself changed.
+                    apply(local.canonicalized.conflictCopy(documentID: UUID()), replacing: nil)
+                } else if payload(planID: copy.id) == nil {
+                    apply(copyPayload, replacing: nil)
+                }
+            }
+            removePlan(id)
+        }
+        repository.workoutPlanSyncRevisions[id] = nil
+        repository.workoutPlanLastSyncedPayloads[id] = nil
+        repository.pendingRemoteWorkoutPlanDeletions.remove(id)
     }
 
     private func isLocallyUsed(_ payload: WorkoutPlanSyncPayload) -> Bool {
@@ -334,7 +439,7 @@ final class WorkoutSyncStore: ObservableObject {
             $0.count > 1 && $0.contains { $0.name.hasSuffix(" (Conflict copy)") }
         }
         guard !duplicates.isEmpty else { return }
-        let history = try await service.completedWorkouts(since: nil)
+        let history = try await service.completedWorkouts(since: nil, ownerID: userID)
         guard repository.currentProfile.id == userID else { return }
         let workouts = try history.filter { $0.ownerID == userID }.map {
             try decoder.decode(CompletedWorkout.self, from: $0.payload)
@@ -406,25 +511,20 @@ final class WorkoutSyncStore: ObservableObject {
         repository.persistWorkoutSnapshotWithoutBlockingUI()
     }
 
-    func forgetPlan(_ planID: UUID) {
+    func forgetPlan(_ planID: UUID, pendingRemoteDeletion: Bool = false) {
         repository.workoutPlanSyncRevisions[planID] = nil
         repository.workoutPlanLastSyncedPayloads[planID] = nil
+        if pendingRemoteDeletion { repository.pendingRemoteWorkoutPlanDeletions.insert(planID) }
         repository.persistWorkoutSnapshotWithoutBlockingUI()
     }
 
-    func deleteRemotePlan(_ planID: UUID) async {
-        let userID = repository.currentProfile.id
+    func deleteRemotePlan(_ planID: UUID, ownerID userID: UUID) async {
+        guard repository.currentProfile.id == userID else { return }
+        resetAccountScopedDataIfNeeded()
         repository.pendingRemoteWorkoutPlanDeletions.insert(planID)
         repository.persistWorkoutSnapshot()
-        do {
-            try await service.deletePlan(id: planID)
-            guard repository.currentProfile.id == userID else { return }
-            repository.pendingRemoteWorkoutPlanDeletions.remove(planID)
-        } catch {
-            guard repository.currentProfile.id == userID else { return }
-            planSyncState = .needsAttention
-        }
-        repository.persistWorkoutSnapshot()
+        // The plan sync gate lets an active save finish before the deletion is sent.
+        await synchronizeWorkoutPlans()
     }
 
     func payload(planID: UUID) -> WorkoutPlanSyncPayload? {

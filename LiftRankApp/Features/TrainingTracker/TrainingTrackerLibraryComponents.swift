@@ -16,7 +16,7 @@ struct ExerciseLibraryFilterSheet: View {
         _draft = State(initialValue: applied.wrappedValue)
     }
 
-    private var equipmentOptions: [String] { Set(exercises.map(\.equipment)).sorted() }
+    private var equipmentOptions: [String] { Set(exercises.filter { MockData.canSelectExercise($0.id) }.map(\.equipmentGroup)).sorted() }
     private var trackingOptions: [String] { Set(exercises.map(\.trackingType)).sorted() }
     private var resultCount: Int {
         appState.exerciseLibraryPresentation(query: searchText, filters: draft).results.count
@@ -418,6 +418,7 @@ struct ProgramChoiceChip: View {
 }
 
 struct ProgramAddExercisePickerView: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
     let session: WorkoutSession
@@ -430,7 +431,7 @@ struct ProgramAddExercisePickerView: View {
     private let bodyPartFilters = ["All", "Chest", "Back", "Shoulders", "Arms", "Legs", "Glutes", "Core"]
 
     private var equipmentFilters: [String] {
-        ["All"] + Array(Set(appState.trainingExerciseLibrary.map(\.equipment))).sorted()
+        ["All"] + Array(Set(appState.trainingExerciseLibrary.filter { MockData.canSelectExercise($0.id) }.map(\.equipmentGroup))).sorted()
     }
 
     private var existingExerciseIDs: Set<String> {
@@ -441,7 +442,7 @@ struct ProgramAddExercisePickerView: View {
         let currentExistingExerciseIDs = existingExerciseIDs
         return appState.searchExercises(query: searchText)
             .filter { selectedBodyPart == "All" || matchesBodyPart($0.exercise, filter: selectedBodyPart) }
-            .filter { selectedEquipment == "All" || $0.exercise.equipment == selectedEquipment }
+            .filter { selectedEquipment == "All" || $0.exercise.equipmentGroup == selectedEquipment }
             .sorted { lhs, rhs in
                 let lhsExists = currentExistingExerciseIDs.contains(lhs.exercise.id)
                 let rhsExists = currentExistingExerciseIDs.contains(rhs.exercise.id)
@@ -546,8 +547,11 @@ struct ProgramAddExercisePickerView: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(Color.liftMuted)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Clear exercise search")
             }
         }
         .padding(.horizontal, 13)
@@ -607,7 +611,10 @@ struct ProgramAddExercisePickerView: View {
         let isExisting = existingExerciseIDs.contains(exercise.id)
         let isSelected = selectedExerciseIDs.contains(exercise.id)
 
-        return HStack(spacing: 12) {
+        return HStack(spacing: 10) {
+            if !dynamicTypeSize.isAccessibilitySize {
+                ExerciseCatalogIcon(exercise: exercise).accessibilityHidden(true)
+            }
             VStack(alignment: .leading, spacing: 4) {
                 Text(exercise.name)
                     .font(LiftTypography.rowEmphasis)

@@ -1,7 +1,7 @@
 import Foundation
 
 enum WorkoutProgramCatalog {
-    static let templates: [WorkoutProgramTemplate] = [
+    private static let originalTemplates: [WorkoutProgramTemplate] = [
         fullBodyFoundation,
         threeMonthFoundationShape,
         bodybuildingUpperLower,
@@ -24,15 +24,104 @@ enum WorkoutProgramCatalog {
         bodyweightHome
     ]
 
-    static func template(id: String) -> WorkoutProgramTemplate? {
-        templates.first { $0.id == id } ?? [true, false].flatMap { strength in
-            (2...6).map { adaptiveTemplate(strength: strength, days: $0) }
-        }.first { $0.id == id }
+    private static let originalVariants = originalTemplates.flatMap { template in
+        guard template.id.hasPrefix("adaptive_") else { return [template] }
+        return (2...6).map { adaptiveTemplate(strength: template.id.hasPrefix("adaptive_strength_"), days: $0) }
+    }
+    private static let currentByID = Dictionary(uniqueKeysWithValues: originalVariants.map { ($0.id, updatedTemplate($0)) })
+
+    static let templates = originalTemplates.compactMap { currentByID[$0.id] }
+
+    static func template(id: String, version: Int? = nil) -> WorkoutProgramTemplate? {
+        if version == nil || version == currentByID[id]?.version { return currentByID[id] }
+        return originalVariants.first { $0.id == id && $0.version == version }
     }
 
     static func scheduleVariants(for template: WorkoutProgramTemplate) -> [WorkoutProgramTemplate] {
         guard template.id.hasPrefix("adaptive_strength_") || template.id.hasPrefix("adaptive_hypertrophy_") else { return [template] }
-        return (2...6).map { adaptiveTemplate(strength: template.id.hasPrefix("adaptive_strength_"), days: $0) }
+        let prefix = template.id.hasPrefix("adaptive_strength_") ? "adaptive_strength_" : "adaptive_hypertrophy_"
+        return (2...6).compactMap { self.template(id: "\(prefix)\($0)d_12") }
+    }
+
+    static let selectableExerciseIDs = Set(MockData.selectableTrainingExercises.map(\.id))
+
+    static func canEnroll(_ template: WorkoutProgramTemplate) -> Bool {
+        guard template == currentByID[template.id],
+              template.version == 1 || MockData.updatedTrainingWritesEnabled else { return false }
+        return template.sessions.enumerated().allSatisfy { sessionIndex, session in
+            session.exercises.enumerated().allSatisfy { exerciseIndex, base in
+                [1, 6].allSatisfy { week in
+                    let exercise = effectiveTemplateExercise(
+                        base, templateID: template.id, templateVersion: template.version,
+                        sessionIndex: sessionIndex, exerciseIndex: exerciseIndex, week: week
+                    )
+                    return selectableExerciseIDs.contains(exercise.exerciseID) && MockData.canSelectExercise(exercise.exerciseID)
+                }
+            }
+        }
+    }
+
+    private static let transformationID = "bodybuilding_transformation_intermediate_advanced_12"
+    private static let updatedMovementIDs = [
+        "cable_kickback": "cable_glute_kickback",
+        "cable_crossover": "cable_fly",
+        "cable_wide_grip_pulldown": "lat_pulldown",
+        "cable_bayesian_curl": "incline_db_curl",
+        "machine_smith_lunge": "machine_smith_reverse_lunge",
+        "machine_neutral_grip_pulldown": "repdb_v_bar_lat_pulldown",
+        "machine_front_lat_pulldown": "repdb_v_bar_lat_pulldown",
+        "machine_t_bar_row": "barbell_t_bar_row",
+        "cable_single_arm_fly": "cable_fly",
+        "cable_cross_body_triceps_extension": "cable_triceps_pressdown_single",
+        "cable_straight_bar_pushdown": "triceps_pressdown",
+        "cable_pullover": "cable_straight_arm_pulldown",
+        "cable_squat": "bodyweight_squat",
+        "cable_lunge": "bodyweight_reverse_lunge",
+        "cable_romanian_deadlift": "cable_pull_through",
+        "farmers_carry": "db_farmer_carry",
+        "dumbbell_glute_bridge": "dumbbell_hip_thrust",
+        "machine_incline_chest_press": "machine_smith_incline_press",
+        "machine_plate_loaded_pec_fly": "machine_vertical_chest_fly",
+        "cable_low_to_high_fly": "pec_deck",
+        "cable_low_row": "repdb_one_arm_seated_cable_row",
+        "cable_shoulder_press": "repdb_seated_smith_machine_shoulder_press",
+        "dumbbell_walking_lunge": "dumbbell_reverse_lunge"
+    ]
+    private static let retiredSubstitutions: Set<String> = [
+        "band_hip_abduction", "cable_hip_abduction", "cable_hip_adduction", "machine_nordic_curl", "machine_sissy_squat"
+    ]
+
+    private static func updatedTemplate(_ source: WorkoutProgramTemplate) -> WorkoutProgramTemplate {
+        let usesChangedMovement = source.sessions.flatMap(\.exercises).contains { item in
+            updatedMovementIDs[item.exerciseID] != nil || item.substitutionExerciseIDs.contains { updatedMovementIDs[$0] != nil }
+        }
+        guard usesChangedMovement || source.id == transformationID else { return source }
+        var template = source
+        template.version = 2
+        if template.id == "cables_only_foundation_12" {
+            template.name = "Cables + Bodyweight"
+            template.summary = "Four days of cable training with bodyweight squats and reverse lunges. No free weights required."
+        }
+        if template.id == transformationID {
+            template.summary = "Five weekly sessions with upper, lower, pull, push and leg days. Exercise variations change in week 6."
+        }
+        for index in template.sessions.indices {
+            template.sessions[index].exercises = source.sessions[index].exercises.map { item in
+                var updated = item
+                if template.id == "dumbbells_only_12", item.exerciseID == "dumbbell_glute_bridge" {
+                    updated.exerciseID = "dumbbell_deadlift"
+                } else {
+                    updated.exerciseID = updatedMovementIDs[item.exerciseID] ?? item.exerciseID
+                }
+                var seen = Set([updated.exerciseID])
+                updated.substitutionExerciseIDs = item.exerciseID == "machine_hip_adductor" ? [] : item.substitutionExerciseIDs
+                    .filter { !retiredSubstitutions.contains($0) }
+                    .map { updatedMovementIDs[$0] ?? $0 }
+                    .filter { seen.insert($0).inserted }
+                return updated
+            }
+        }
+        return template
     }
 
     private static func adaptiveTemplate(strength: Bool, days: Int) -> WorkoutProgramTemplate {
@@ -198,6 +287,7 @@ enum WorkoutProgramCatalog {
     static func effectiveTemplateExercise(
         _ template: WorkoutProgramExerciseTemplate,
         templateID: String,
+        templateVersion: Int,
         sessionIndex: Int,
         exerciseIndex: Int,
         week: Int
@@ -222,32 +312,73 @@ enum WorkoutProgramCatalog {
             }
             return adjusted
         }
+        var adjusted = template
         if templateID == "three_month_foundation_shape_12" {
-            var adjusted = template
             let month = min(2, max(0, (week - 1) / 4))
             if let prescription = threeMonthPrescription(sessionIndex: sessionIndex, exerciseIndex: exerciseIndex, month: month) {
                 adjusted.sets = prescription.sets
                 adjusted.reps = prescription.reps
             }
-            return adjusted
+            if templateVersion == 2 && week >= 5 {
+                adjusted.reps = switch template.exerciseID {
+                case "bodyweight_bird_dog": week < 9 ? "8/side" : "10/side"
+                case "machine_hip_abductor": "15-20"
+                case "cable_glute_kickback": "12-15/leg"
+                case "cable_pallof_press": week < 9 ? "10/side" : "10-15/side"
+                case "machine_abdominal_crunch": "10-15"
+                case "bodyweight_dead_bug": week < 9 ? "6-8/side" : "8/side"
+                default: adjusted.reps
+                }
+            }
         }
-        guard templateID == "bodybuilding_transformation_intermediate_advanced_12", week >= 6 else { return template }
 
-        let rotations = [
-            ["incline_db_press", "pec_deck", "cable_wide_grip_pulldown", "cable_lateral_raise", "machine_smith_row", "overhead_triceps_extension", "cable_bayesian_curl"],
-            ["lying_leg_curl", "machine_smith_lunge", "machine_back_extension", "leg_extension", "machine_smith_calf_raise", "machine_abdominal_crunch"],
-            ["cable_wide_grip_pulldown", "machine_t_bar_row", "cable_rear_delt_fly", "machine_smith_shrug", "cable_rope_hammer_curl", "dumbbell_concentration_curl"],
-            ["machine_chest_press", "db_shoulder_press", "cable_single_arm_fly", "cable_lateral_raise", "dumbbell_skull_crusher", "cable_straight_bar_pushdown", "bodyweight_dead_bug"],
-            ["hack_squat", "seated_leg_curl", "bulgarian_split_squat", "leg_extension", "machine_hip_adductor", "machine_hip_abductor", "machine_standing_calf_raise"]
-        ]
-        guard rotations.indices.contains(sessionIndex), rotations[sessionIndex].indices.contains(exerciseIndex) else { return template }
-        var rotated = template
-        rotated.exerciseID = rotations[sessionIndex][exerciseIndex]
-        return rotated
+        if templateID == transformationID, week >= 6, let rotation = rotationID(
+            version: templateVersion, sessionIndex: sessionIndex, exerciseIndex: exerciseIndex
+        ) {
+            adjusted.exerciseID = rotation
+            if templateVersion == 2, rotation != template.exerciseID {
+                adjusted.substitutionExerciseIDs = [template.exerciseID == "pull_up" ? "repdb_v_bar_lat_pulldown" : template.exerciseID]
+            }
+        }
+        if templateVersion == 2, !adjusted.reps.contains("/") {
+            switch adjusted.exerciseID {
+            case "machine_smith_reverse_lunge", "bodyweight_reverse_lunge", "dumbbell_reverse_lunge", "bulgarian_split_squat", "cable_glute_kickback":
+                adjusted.reps += "/leg"
+            case "dumbbell_concentration_curl", "cable_triceps_pressdown_single", "single_arm_db_row", "cable_lateral_raise":
+                adjusted.reps += "/arm"
+            case "bodyweight_dead_bug":
+                adjusted.reps += "/side"
+            default:
+                break
+            }
+        }
+        return adjusted
+    }
+
+    private static let legacyRotations = [
+        ["incline_db_press", "pec_deck", "cable_wide_grip_pulldown", "cable_lateral_raise", "machine_smith_row", "overhead_triceps_extension", "cable_bayesian_curl"],
+        ["lying_leg_curl", "machine_smith_lunge", "machine_back_extension", "leg_extension", "machine_smith_calf_raise", "machine_abdominal_crunch"],
+        ["cable_wide_grip_pulldown", "machine_t_bar_row", "cable_rear_delt_fly", "machine_smith_shrug", "cable_rope_hammer_curl", "dumbbell_concentration_curl"],
+        ["machine_chest_press", "db_shoulder_press", "cable_single_arm_fly", "cable_lateral_raise", "dumbbell_skull_crusher", "cable_straight_bar_pushdown", "bodyweight_dead_bug"],
+        ["hack_squat", "seated_leg_curl", "bulgarian_split_squat", "leg_extension", "machine_hip_adductor", "machine_hip_abductor", "machine_standing_calf_raise"]
+    ]
+    private static let updatedPullRotation = [
+        "lat_pulldown", "barbell_t_bar_row", "seated_cable_row", "cable_rear_delt_fly",
+        "machine_smith_shrug", "cable_rope_hammer_curl", "dumbbell_concentration_curl"
+    ]
+
+    private static func rotationID(version: Int, sessionIndex: Int, exerciseIndex: Int) -> String? {
+        guard legacyRotations.indices.contains(sessionIndex) else { return nil }
+        let rotations = version == 2 && sessionIndex == 2 ? updatedPullRotation : legacyRotations[sessionIndex]
+        guard rotations.indices.contains(exerciseIndex) else { return nil }
+        let id = rotations[exerciseIndex]
+        guard version == 2 else { return id }
+        return id == "cable_bayesian_curl" ? "cable_biceps_curl" : updatedMovementIDs[id] ?? id
     }
 
     static func workingSetCount(
         for templateID: String,
+        templateVersion: Int = 1,
         baseSets: Int,
         sessionIndex: Int,
         exerciseIndex: Int,
@@ -255,7 +386,7 @@ enum WorkoutProgramCatalog {
     ) -> Int {
         if templateID == "three_month_foundation_shape_12" { return baseSets }
         if templateID == "beginner_linear_strength_12", ![4, 8, 12].contains(week) { return baseSets }
-        guard templateID == "bodybuilding_transformation_intermediate_advanced_12" else {
+        guard templateID == transformationID else {
             if (9...11).contains(week) {
                 return max(1, Int((Double(baseSets) * volumeMultiplier(for: week)).rounded(.down)))
             }
@@ -267,9 +398,9 @@ enum WorkoutProgramCatalog {
         let progressionSets = [
             [3, 2, 3, 2, 2, 2, 2],
             [2, 3, 3, 2, 2, 2],
-            [2, 3, 2, 2, 3, 2],
+            templateVersion == 2 ? [2, 3, 2, 2, 2, 3, 2] : [2, 3, 2, 2, 3, 2],
             [3, 2, 2, 2, 3, 2, 2],
-            [3, 2, 2, 2, 2, 3]
+            templateVersion == 2 ? [3, 2, 2, 2, 2, 2, 3] : [3, 2, 2, 2, 2, 3]
         ]
         guard progressionSets.indices.contains(sessionIndex), progressionSets[sessionIndex].indices.contains(exerciseIndex) else {
             return max(1, Int((Double(baseSets) * volumeMultiplier(for: week)).rounded()))

@@ -32,6 +32,50 @@ enum RankingCalculator {
         }
     }()
 
+    static func rivalLiftComparisons(ownID: UUID, rivalID: UUID, lifts: [LiftSubmission]) -> [RivalLiftComparison] {
+        struct Setup: Hashable {
+            let exerciseID: String
+            let equipment: EquipmentType
+            let variation: String
+            let weightPerHand: Bool?
+
+            init(_ lift: LiftSubmission) {
+                exerciseID = RivalLiftComparison.exerciseKey(lift.exerciseID)
+                equipment = lift.equipmentType
+                variation = lift.variation.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                weightPerHand = lift.weightPerHand
+            }
+        }
+        guard ownID != rivalID else { return [] }
+        var ownBest: [Setup: LiftSubmission] = [:]
+        var rivalBest: [Setup: LiftSubmission] = [:]
+        for lift in lifts where !lift.hasUnavailableStatus && lift.visibility == .publicLift && lift.resolvedModerationStatus == .clear {
+            guard lift.userID == ownID || lift.userID == rivalID,
+                  (1...10).contains(lift.repetitions),
+                  lift.normalizedWeightKilograms.isFinite, lift.normalizedWeightKilograms > 0 else { continue }
+            let key = Setup(lift)
+            let previous = lift.userID == ownID ? ownBest[key] : rivalBest[key]
+            let value = RivalLiftComparison.oneRepMaxKilograms(lift)
+            guard value.isFinite, kilogramsToPounds(value).isFinite else { continue }
+            if let previous {
+                let previousValue = RivalLiftComparison.oneRepMaxKilograms(previous)
+                guard value > previousValue || (value == previousValue &&
+                    (lift.performedAt > previous.performedAt ||
+                     (lift.performedAt == previous.performedAt && lift.id.uuidString < previous.id.uuidString))) else { continue }
+            }
+            if lift.userID == ownID { ownBest[key] = lift }
+            else if lift.userID == rivalID { rivalBest[key] = lift }
+        }
+        return ownBest.compactMap { key, own in
+            rivalBest[key].map { RivalLiftComparison(ownLift: own, rivalLift: $0) }
+        }.sorted {
+            if $0.ownLift.exerciseName != $1.ownLift.exerciseName {
+                return $0.ownLift.exerciseName.localizedStandardCompare($1.ownLift.exerciseName) == .orderedAscending
+            }
+            return $0.id.uuidString < $1.id.uuidString
+        }
+    }
+
     static func epleyOneRepMax(weight: Double, repetitions: Int) -> Double {
         guard repetitions > 1 else { return weight }
         return weight * (1.0 + Double(repetitions) / 30.0)
@@ -122,7 +166,7 @@ enum RankingCalculator {
 
     static func strengthPerformances(fromSubmissions submissions: [LiftSubmission]) -> [StrengthLiftPerformance] {
         var bestEstimatedMaxByExercise: [String: Double] = [:]
-        for lift in submissions where (1...10).contains(lift.repetitions) && lift.resolvedModerationStatus != .rejected {
+        for lift in submissions where !lift.hasUnavailableStatus && (1...10).contains(lift.repetitions) && lift.resolvedModerationStatus != .rejected {
             guard let exerciseID = strengthTierExerciseIDs.first(where: { matchesExerciseID(lift, exerciseID: $0) }) else { continue }
             let estimatedMaxKilograms = poundsToKilograms(lift.estimatedOneRepMax)
             guard estimatedMaxKilograms > 0 else { continue }
@@ -180,14 +224,15 @@ enum RankingCalculator {
 
     static func bestLift(exerciseID: String, submissions: [LiftSubmission]) -> LiftSubmission? {
         submissions
-            .filter { matchesExerciseID($0, exerciseID: exerciseID) }
+            .filter { !$0.hasUnavailableStatus && matchesExerciseID($0, exerciseID: exerciseID) }
             .max { $0.estimatedOneRepMax < $1.estimatedOneRepMax }
     }
 
     static func bestSubmittedLift(exerciseID: String, repetitions: Int? = nil, submissions: [LiftSubmission]) -> LiftSubmission? {
         submissions
             .filter { lift in
-                matchesExerciseID(lift, exerciseID: exerciseID) && (repetitions == nil || lift.repetitions == repetitions)
+                !lift.hasUnavailableStatus && matchesExerciseID(lift, exerciseID: exerciseID)
+                    && (repetitions == nil || lift.repetitions == repetitions)
             }
             .max { $0.normalizedWeightKilograms < $1.normalizedWeightKilograms }
     }
@@ -206,7 +251,7 @@ enum RankingCalculator {
     ) -> [String: Double] {
         let trackedExerciseIDs = strengthTierExerciseIDs
         var bestByExercise: [String: Double] = [:]
-        for lift in lifts where lift.repetitions == 1 && lift.resolvedModerationStatus != .rejected {
+        for lift in lifts where !lift.hasUnavailableStatus && lift.repetitions == 1 && lift.resolvedModerationStatus != .rejected {
             guard let exerciseID = trackedExerciseIDs.first(where: { matchesExerciseID(lift, exerciseID: $0) }) else { continue }
             bestByExercise[exerciseID] = max(bestByExercise[exerciseID] ?? 0, lift.normalizedWeightKilograms)
         }
@@ -261,7 +306,7 @@ enum RankingCalculator {
         exerciseID: String? = nil
     ) -> [LeaderboardEntry] {
         let eligibleLifts = lifts.filter { lift in
-            guard lift.visibility == .publicLift,
+            guard !lift.hasUnavailableStatus, lift.visibility == .publicLift,
                   lift.repetitions == 1,
                   lift.isActualOneRepMax,
                   lift.resolvedModerationStatus == .clear else { return false }
@@ -352,7 +397,7 @@ enum RankingCalculator {
             return relativeTotal(total: total, bodyweight: lift.bodyweightAtLift)
         case .mostImproved:
             let earlier = allLifts
-                .filter { $0.exerciseID == lift.exerciseID && $0.performedAt < lift.performedAt }
+                .filter { !$0.hasUnavailableStatus && $0.exerciseID == lift.exerciseID && $0.performedAt < lift.performedAt }
                 .map(\.normalizedWeightKilograms)
                 .max() ?? lift.normalizedWeightKilograms
             return progressPercentage(currentPersonalRecord: lift.normalizedWeightKilograms, previousPersonalRecord: earlier)

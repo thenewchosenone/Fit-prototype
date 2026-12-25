@@ -10,24 +10,41 @@ enum MuscleWorkloadFilter: String, CaseIterable, Identifiable {
 
 extension TrainingTrackerView {
     var muscleProgress: some View {
-        let referenceDate = selectedVolumeWeek.referenceDate
-        let weeks = appState.weeklyWorkingSetsByMuscle(referenceDate: referenceDate)
+        let weeks = appState.weeklyWorkingSetsByMuscle()
         return VStack(alignment: .leading, spacing: 18) {
-            if let week = weeks.last {
+            if let week = weeks.first(where: { $0.weekStart == selectedVolumeWeek }) ?? weeks.last {
+                let referenceDate = week.weekStart
+                let planned = appState.plannedMuscleWorkload(in: DateInterval(start: week.weekStart, end: week.weekEnd))
+                Text("Muscle workload").font(LiftTypography.cardTitle)
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: dynamicTypeSize.isAccessibilitySize ? 2 : 4)) {
+                    ForEach(Array(weeks.enumerated()), id: \.element.weekStart) { index, item in
+                        let selected = item.weekStart == referenceDate
+                        Button {
+                            selectedVolumeWeek = item.weekStart
+                        } label: {
+                            Text(item.weekStart.formatted(.dateTime.month(.abbreviated).day()))
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity, minHeight: LiftDesign.minimumTouchTarget)
+                                .background(selected ? Color.liftAccentText.opacity(0.15) : Color.liftScrim, in: RoundedRectangle(cornerRadius: 9))
+                        }
+                        .foregroundStyle(selected ? Color.liftAccentText : Color.liftText)
+                        .accessibilityLabel("Week of \(item.weekStart.formatted(date: .abbreviated, time: .omitted))")
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .accessibilityIdentifier("tracker.muscle.week.\(weeks.count - index - 1)")
+                    }
+                }
                 if week.hasHistory {
                     muscleWorkloadList(week: week, weeks: weeks)
-                    muscleVolumeDetails(referenceDate: referenceDate)
                 } else {
                     VStack(alignment: .leading, spacing: 10) {
-                        musclePeriodHeader
                         Text("No working sets logged for this week")
                             .font(LiftTypography.rowEmphasis)
                         Text("Muscle workload uses completed workouts. Earlier weeks stay unknown until history is available.")
                             .font(.caption)
                             .foregroundStyle(Color.liftMuted)
-                        Button(selectedVolumeWeek == .lastWeek ? "View this week" : "Start a workout") {
-                            if selectedVolumeWeek == .lastWeek {
-                                selectedVolumeWeek = .thisWeek
+                        Button(week.weekEnd <= .now ? "View this week" : "Start a workout") {
+                            if week.weekEnd <= .now {
+                                selectedVolumeWeek = nil
                             } else {
                                 withAnimation(reduceMotion ? nil : .snappy) { segment = .today }
                             }
@@ -39,6 +56,19 @@ extension TrainingTrackerView {
                     .padding(18)
                     .liftSurface(radius: 20)
                 }
+                if !planned.isEmpty {
+                    LiftCard {
+                        DisclosureGroup("Planned primary sets") {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text(appState.selectedWorkoutPlan?.name ?? "Scheduled plan")
+                                    .font(.caption).foregroundStyle(Color.liftMuted)
+                                PlannedMuscleWorkloadRows(workload: planned, secondary: week.secondaryCounts)
+                            }
+                            .padding(.top, 8)
+                        }
+                    }
+                }
+                if week.hasHistory { muscleVolumeDetails(referenceDate: referenceDate) }
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Muscle progress is temporarily unavailable")
@@ -61,35 +91,10 @@ extension TrainingTrackerView {
         }
     }
 
-    private var musclePeriodHeader: some View {
-        let layout = dynamicTypeSize >= .xxxLarge
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
-            : AnyLayout(HStackLayout(spacing: 8))
-        return layout {
-            Text("Muscle workload")
-                .font(LiftTypography.cardTitle)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Menu {
-                Picker("Muscle period", selection: $selectedVolumeWeek) {
-                    ForEach(VolumeWeekSelection.allCases) { week in
-                        Text(week.rawValue).tag(week)
-                    }
-                }
-            } label: {
-                Label(selectedVolumeWeek.rawValue, systemImage: "chevron.up.chevron.down")
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(minHeight: LiftDesign.minimumTouchTarget)
-            }
-            .accessibilityLabel("Muscle period")
-            .accessibilityIdentifier("tracker.muscle.period")
-            .accessibilityValue(selectedVolumeWeek.rawValue)
-        }
-    }
-
     @ViewBuilder
     private func muscleAttention(referenceDate: Date) -> some View {
         let insights = appState.trainingProgressStore.muscleAttentionInsights(
-            referenceDate: referenceDate, includeReferenceWeek: selectedVolumeWeek == .lastWeek,
+            referenceDate: referenceDate, includeReferenceWeek: !Calendar.current.isDate(referenceDate, equalTo: .now, toGranularity: .weekOfYear),
             trainingFocus: appState.currentProfile.trainingFocus
         )
         if let first = insights.first {
@@ -148,13 +153,12 @@ extension TrainingTrackerView {
             return $0.displayName < $1.displayName
         }
         let peak = max(1, weeks.flatMap { $0.counts.values }.max() ?? 0)
-        let comparison = appState.trainingProgressStore.completedMuscleSetComparison(weeks: weeks)
+        let comparison = appState.trainingProgressStore.completedMuscleSetComparison(weeks: weeks.filter { $0.weekStart <= week.weekStart })
         let rowLayout = dynamicTypeSize >= .xxxLarge
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
             : AnyLayout(HStackLayout(spacing: 8))
         return VStack(alignment: .leading, spacing: 16) {
-            musclePeriodHeader
-            Text("\(week.weekStart.formatted(.dateTime.month(.abbreviated).day()))–\(week.weekEnd.addingTimeInterval(-1).formatted(.dateTime.month(.abbreviated).day())) · \(selectedVolumeWeek == .thisWeek ? "In progress" : "Completed week")")
+            Text("\(week.weekStart.formatted(.dateTime.month(.abbreviated).day()))–\(week.weekEnd.addingTimeInterval(-1).formatted(.dateTime.month(.abbreviated).day())) · \(week.weekEnd > .now ? "In progress" : "Completed week")")
                 .font(.caption)
                 .foregroundStyle(Color.liftMuted)
             HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -173,6 +177,10 @@ extension TrainingTrackerView {
                 Text("First logged week · earlier days may be untracked")
                     .font(.caption)
                     .foregroundStyle(Color.liftMuted)
+            }
+            Text("Muscle map").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            WeeklyMuscleMap(week: week) { muscle in
+                selectedProgressMuscle = MuscleSelection(muscle: muscle, weekStart: week.weekStart)
             }
             Divider()
             rowLayout {
@@ -214,7 +222,7 @@ extension TrainingTrackerView {
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(Color.liftMuted)
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Primary working sets, four weeks ending with the selected week. Column dates are week starts.")
+                .accessibilityLabel("Primary working sets, the last four weeks. Column dates are week starts.")
             }
 
             if let comparison {
@@ -233,12 +241,11 @@ extension TrainingTrackerView {
                 let days = week.trainingDays[muscle, default: 0]
                 AnyView(rowLayout {
                     Button {
-                        selectedProgressMuscleDate = week.weekStart
-                        selectedProgressMuscle = muscle
+                        selectedProgressMuscle = MuscleSelection(muscle: muscle, weekStart: week.weekStart)
                     } label: {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(muscle.displayName).font(.subheadline.weight(.semibold))
-                            HStack(spacing: 6) {
+                            VStack(alignment: .leading, spacing: 3) {
                                 if primary > 0 {
                                     Text("\(days) day\(days == 1 ? "" : "s")")
                                         .font(.caption2)
@@ -248,10 +255,7 @@ extension TrainingTrackerView {
                                     Text("\(secondary) secondary")
                                         .font(.caption2.weight(.semibold).monospacedDigit())
                                         .foregroundStyle(Color.liftAccentText)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 3)
-                                        .background(Color.liftAccentText.opacity(0.08))
-                                        .clipShape(Capsule())
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
                                 if primary == 0 && secondary == 0 {
                                     Text("No work logged")
@@ -277,10 +281,9 @@ extension TrainingTrackerView {
                     HStack(spacing: 8) {
                         ForEach(weeks, id: \.weekStart) { comparisonWeek in
                             Button {
-                                selectedProgressMuscleDate = comparisonWeek.weekStart
-                                selectedProgressMuscle = muscle
+                                selectedProgressMuscle = MuscleSelection(muscle: muscle, weekStart: comparisonWeek.weekStart)
                             } label: {
-                                muscleWeekComparison(week: comparisonWeek, muscle: muscle, peak: peak)
+                                muscleWeekComparison(week: comparisonWeek, muscle: muscle, peak: peak, isSelected: comparisonWeek.weekStart == week.weekStart)
                                     .frame(minHeight: LiftDesign.minimumTouchTarget)
                                     .contentShape(Rectangle())
                             }
@@ -306,18 +309,18 @@ extension TrainingTrackerView {
                 .foregroundStyle(Color.liftAccentText)
                 .frame(minHeight: LiftDesign.minimumTouchTarget)
             }
-            AnyView(muscleAttention(referenceDate: selectedVolumeWeek.referenceDate))
+            AnyView(muscleAttention(referenceDate: week.weekStart))
             if weeks.contains(where: { !$0.hasFullHistory }) {
                 Text("— before your first log · * first logged week, partial history")
                     .font(.caption2)
                     .foregroundStyle(Color.liftMuted)
             }
             DisclosureGroup("How sets are counted") {
-                Text("\(selectedVolumeWeek.rawValue) is highlighted. Days and secondary sets refer to that week. Set changes compare the two latest full logged weeks.")
+                Text("The selected week is highlighted. Days and secondary sets refer to that week. Set changes compare the two latest full logged weeks.")
                     .font(.caption)
                     .foregroundStyle(Color.liftMuted)
                     .padding(.top, 4)
-                Text("Each completed non-warmup set counts once for every primary muscle listed for its exercise. Secondary sets are shown separately and are not added to primary sets. Upper and lower chest work is combined under Chest. Training days count distinct dates with primary work. Logged work includes any of the four displayed weeks; No primary sets applies to the selected week. Muscle totals can exceed your workout’s set count. These are logged workloads; personal targets and muscle growth are not measured.")
+                Text("Each completed non-warmup set counts once for every primary muscle listed for its exercise. Secondary sets are shown separately. Upper and lower chest work is combined under Chest. Training days count distinct dates with primary work. Logged work includes any of the four displayed weeks. No primary sets applies to the selected week.")
                     .font(.caption)
                     .foregroundStyle(Color.liftMuted)
                     .padding(.top, 4)
@@ -330,9 +333,8 @@ extension TrainingTrackerView {
         .onChange(of: muscleWorkloadFilter) { showAllMuscleSetRows = false }
     }
 
-    private func muscleWeekComparison(week: MuscleTrainingWeek, muscle: ExerciseMuscleRegion, peak: Int) -> some View {
+    private func muscleWeekComparison(week: MuscleTrainingWeek, muscle: ExerciseMuscleRegion, peak: Int, isSelected: Bool) -> some View {
         let count = week.counts[muscle, default: 0]
-        let isSelected = Calendar.current.isDate(week.weekStart, equalTo: selectedVolumeWeek.referenceDate, toGranularity: .weekOfYear)
         return VStack(spacing: 4) {
             if dynamicTypeSize >= .xxxLarge {
                 Text(week.weekStart.formatted(.dateTime.month(.abbreviated).day()))
@@ -373,7 +375,7 @@ extension TrainingTrackerView {
             VStack(alignment: .leading, spacing: 12) {
                 Text("\(Int(total.rounded()).formatted()) \(appState.currentProfile.preferredUnit.shortLabel) × reps")
                     .font(.subheadline.weight(.semibold).monospacedDigit())
-                Text("Share of \(selectedVolumeWeek.rawValue.lowercased())’s recorded weight × reps")
+                Text("Share of the selected week’s recorded weight × reps")
                     .font(.caption)
                     .foregroundStyle(Color.liftMuted)
                 Text("A smaller share does not mean a muscle is underdeveloped.")
@@ -433,11 +435,213 @@ extension TrainingTrackerView {
     }
 }
 
+struct WeeklyMuscleMap: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var side: AnatomicalMuscleFigure.Side = .front
+    let week: MuscleTrainingWeek
+    var onSelect: ((ExerciseMuscleRegion) -> Void)? = nil
+
+    var body: some View {
+        let regions = ExerciseMuscleRegion.allCases.filter { $0 != .fullBody }
+        let profile = ExerciseMuscleProfile(
+            primary: regions.filter { week.counts[$0, default: 0] > 0 },
+            secondary: regions.filter { week.counts[$0, default: 0] == 0 && week.secondaryCounts[$0, default: 0] > 0 },
+            orientation: .split
+        )
+        let hasMappedWork = !profile.primary.isEmpty || !profile.secondary.isEmpty
+        let accessibilitySummary = [
+            profile.primary.isEmpty ? nil : "Primary work in \(profile.primaryDescription).",
+            profile.secondary.isEmpty ? nil : "Secondary-only work in \(profile.secondaryDescription)."
+        ].compactMap { $0 }.joined(separator: " ")
+
+        VStack(alignment: .leading, spacing: 10) {
+            if let onSelect {
+                interactiveMap(profile: profile, accessibilitySummary: accessibilitySummary, onSelect: onSelect)
+            } else {
+                HStack(alignment: .top, spacing: 10) {
+                    figure("Front", side: .front, profile: profile)
+                    figure("Back", side: .back, profile: profile)
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Front and back muscle highlights")
+                .accessibilityValue(accessibilitySummary)
+                .accessibilityHidden(!hasMappedWork)
+            }
+
+            if hasMappedWork {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 14) { legend }
+                        .fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 6) { legend }
+                }
+            } else {
+                Text("No muscle-specific sets in this week’s logs.")
+                    .font(.caption)
+                    .foregroundStyle(Color.liftMuted)
+            }
+
+            if week.counts[.fullBody, default: 0] > 0 || week.secondaryCounts[.fullBody, default: 0] > 0 {
+                Text("Full-body sets are grouped separately.")
+                    .font(.caption)
+                    .foregroundStyle(Color.liftMuted)
+            }
+        }
+    }
+
+    private var musclesToShow: [ExerciseMuscleRegion] {
+        Set(side.regions.map(\.trainingSummaryRegion))
+            .filter { week.counts[$0, default: 0] > 0 || week.secondaryCounts[$0, default: 0] > 0 }
+            .sorted { first, second in
+                let firstPrimary = week.counts[first, default: 0]
+                let secondPrimary = week.counts[second, default: 0]
+                if firstPrimary != secondPrimary { return firstPrimary > secondPrimary }
+                let firstSecondary = week.secondaryCounts[first, default: 0]
+                let secondSecondary = week.secondaryCounts[second, default: 0]
+                if firstSecondary != secondSecondary { return firstSecondary > secondSecondary }
+                return first.displayName < second.displayName
+            }
+    }
+
+    private func interactiveMap(profile: ExerciseMuscleProfile, accessibilitySummary: String,
+                                onSelect: @escaping (ExerciseMuscleRegion) -> Void) -> some View {
+        let muscles = Array(musclesToShow.prefix(4))
+        let layout = dynamicTypeSize >= .xxxLarge
+            ? AnyLayout(VStackLayout(spacing: 12))
+            : AnyLayout(HStackLayout(spacing: 14))
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("Tap a muscle or set count to see the exercises behind it.")
+                .font(.caption)
+                .foregroundStyle(Color.liftMuted)
+            Picker("Muscle map view", selection: $side) {
+                Text("Front").tag(AnatomicalMuscleFigure.Side.front)
+                Text("Back").tag(AnatomicalMuscleFigure.Side.back)
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("tracker.muscle.map.side")
+            layout {
+                AnatomicalMuscleFigure(profile: profile, side: side, displayStyle: .hero, onMuscleSelected: onSelect)
+                    .frame(width: 128, height: 230)
+                    .background {
+                        Ellipse()
+                            .fill(RadialGradient(colors: [Color.liftLime.opacity(0.12), .clear],
+                                                 center: .center, startRadius: 14, endRadius: 90))
+                    }
+                    .frame(maxWidth: .infinity)
+                if !muscles.isEmpty {
+                    VStack(spacing: 6) {
+                        ForEach(muscles) { muscle in
+                            muscleStat(muscle, onSelect: onSelect)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(side == .front ? "Front muscle highlights" : "Back muscle highlights")
+            .accessibilityValue(accessibilitySummary)
+        }
+    }
+
+    private func muscleStat(_ muscle: ExerciseMuscleRegion,
+                            onSelect: @escaping (ExerciseMuscleRegion) -> Void) -> some View {
+        let primary = week.counts[muscle, default: 0]
+        let secondary = week.secondaryCounts[muscle, default: 0]
+        return Button {
+            onSelect(muscle)
+        } label: {
+            HStack(spacing: 5) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(muscle.displayName)
+                        .font(LiftTypography.compactEmphasis)
+                        .foregroundStyle(Color.liftText)
+                    Text(primary > 0 ? "\(primary) primary" : "\(secondary) secondary")
+                        .font(.caption.weight(.medium).monospacedDigit())
+                        .foregroundStyle(primary > 0 ? Color.liftAccentText : Color.liftMuted)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Color.liftMuted)
+                    .accessibilityHidden(true)
+            }
+            .frame(minHeight: LiftDesign.minimumTouchTarget)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("tracker.muscle.map.\(muscle.rawValue)")
+        .accessibilityLabel("\(muscle.displayName), \(primary) primary sets, \(secondary) secondary sets")
+        .accessibilityHint("Opens contributing exercises for this week")
+    }
+
+    private func figure(_ title: String, side: AnatomicalMuscleFigure.Side, profile: ExerciseMuscleProfile) -> some View {
+        VStack(spacing: 6) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(Color.liftMuted)
+            AnatomicalMuscleFigure(profile: profile, side: side, displayStyle: .standard)
+                .frame(maxHeight: 146)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private var legend: some View {
+        Label {
+            Text("Primary work")
+        } icon: {
+            Circle()
+                .fill(LinearGradient(colors: [.liftLime.opacity(0.75), .liftBlue], startPoint: .top, endPoint: .bottom))
+                .frame(width: 9, height: 9)
+                .accessibilityHidden(true)
+        }
+        .font(.caption)
+        .foregroundStyle(Color.liftMuted)
+
+        Label {
+            Text("Secondary only")
+        } icon: {
+            Circle().fill(Color.liftGreen.opacity(0.58))
+                .frame(width: 9, height: 9)
+                .accessibilityHidden(true)
+        }
+        .font(.caption)
+        .foregroundStyle(Color.liftMuted)
+    }
+}
+
+struct PlannedMuscleWorkloadRows: View {
+    let workload: [ExerciseMuscleRegion: PlannedMuscleWorkload]
+    var secondary: [ExerciseMuscleRegion: Int] = [:]
+    var limit: Int? = nil
+
+    var body: some View {
+        let rows = workload.sorted { first, second in
+            if first.value.plannedSets != second.value.plannedSets { return first.value.plannedSets > second.value.plannedSets }
+            return first.key.displayName < second.key.displayName
+        }
+        ForEach(Array(rows.prefix(limit ?? rows.count)), id: \.key) { muscle, counts in
+            VStack(alignment: .leading, spacing: 3) {
+                Text(muscle.displayName).font(.subheadline.weight(.semibold))
+                Text("\(counts.completedSets) of \(counts.plannedSets) planned primary sets completed")
+                    .font(.subheadline.monospacedDigit())
+                let days = counts.trainingDays.count
+                let secondaryCount = secondary[muscle, default: 0]
+                Text("\(days) training \(days == 1 ? "day" : "days")" + (secondaryCount > 0 ? " · \(secondaryCount) secondary sets" : ""))
+                    .font(.caption).foregroundStyle(Color.liftMuted)
+            }
+            .accessibilityElement(children: .combine)
+        }
+    }
+}
+
 struct MuscleTrainingDetailView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var selectedWorkout: CompletedWorkout?
     @State private var showingHistory = false
+    @State private var showingStrength = false
     let muscle: ExerciseMuscleRegion
     let referenceDate: Date
 
@@ -449,22 +653,47 @@ struct MuscleTrainingDetailView: View {
         )
         let selectedWeek = Calendar.current.dateInterval(of: .weekOfYear, for: referenceDate)
         let peak = max(1, weeks.map { $0.counts[muscle, default: 0] }.max() ?? 0)
+        let primaryCount = contributions.filter(\.isPrimary).reduce(0) { $0 + $1.sets.count }
+        let secondaryCount = contributions.filter { !$0.isPrimary }.reduce(0) { $0 + $1.sets.count }
         return NavigationStack {
             AppBackground {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 16) {
-                        Text("Contributing exercises")
-                            .font(.headline)
                         if let selectedWeek {
                             Text("\(selectedWeek.start.formatted(.dateTime.month(.abbreviated).day()))–\(selectedWeek.end.addingTimeInterval(-1).formatted(.dateTime.month(.abbreviated).day().year()))")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(Color.liftAccentText)
                                 .accessibilityIdentifier("tracker.muscleDetail.week")
                         }
+                        if !contributions.isEmpty {
+                            let layout = dynamicTypeSize >= .xxxLarge
+                                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+                                : AnyLayout(HStackLayout(alignment: .top, spacing: 16))
+                            layout {
+                                workloadValue(primaryCount, title: "Primary sets")
+                                workloadValue(secondaryCount, title: "Secondary sets")
+                            }
+                        }
+                        Text("Contributing exercises")
+                            .font(.headline)
+                            .accessibilityAddTraits(.isHeader)
                         if contributions.isEmpty {
                             Text("No logged primary or secondary work for this muscle in the selected week.")
                                 .font(.subheadline)
                                 .foregroundStyle(Color.liftMuted)
+                        }
+                        if let selectedWeek, contributions.contains(where: { $0.isPrimary && $0.trackingKind == .weightReps }) {
+                            DisclosureGroup("Estimated strength by exercise", isExpanded: $showingStrength) {
+                                if showingStrength {
+                                    strengthEvidence(week: selectedWeek, contributions: contributions)
+                                        .padding(.top, 10)
+                                }
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .tint(Color.liftAccentText)
+                            .padding(14)
+                            .liftSurface(radius: 12)
+                            .accessibilityIdentifier("tracker.muscleDetail.strength")
                         }
                         ForEach(contributions) { contribution in
                             VStack(alignment: .leading, spacing: 8) {
@@ -537,6 +766,75 @@ struct MuscleTrainingDetailView: View {
             .sheet(item: $selectedWorkout) { workout in
                 CompletedWorkoutDetailView(workout: workout)
                     .environmentObject(appState)
+            }
+        }
+    }
+
+    private func workloadValue(_ count: Int, title: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(count.formatted())
+                .font(.title2.weight(.bold).monospacedDigit())
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(Color.liftMuted)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func strengthEvidence(week: DateInterval, contributions: [MuscleTrainingContribution]) -> some View {
+        let calendar = Calendar.current
+        let historyStart = calendar.date(byAdding: .day, value: -28, to: week.start) ?? week.start
+        let history = appState.trainingProgressStore.exercisePerformances(
+            since: historyStart, through: min(.now, week.end)
+        )
+        let unit = appState.currentProfile.preferredUnit
+        var seen = Set<String>()
+        let latestLifts = contributions.compactMap { contribution -> (MuscleTrainingContribution, Double)? in
+            guard contribution.isPrimary, contribution.trackingKind == .weightReps,
+                  let performance = history[contribution.exercise.exerciseID]?.first(where: {
+                      $0.workout.id == contribution.workout.id && $0.exercise.id == contribution.exercise.id
+                  }),
+                  let estimate = performance.estimatedOneRepMaxKilograms, estimate.isFinite,
+                  seen.insert(contribution.exercise.exerciseID).inserted else { return nil }
+            return (contribution, estimate)
+        }
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("Latest estimated one-rep max for each primary exercise this week, from working sets of 1–10 reps.")
+                .font(.caption)
+                .foregroundStyle(Color.liftMuted)
+            if latestLifts.isEmpty {
+                Text("Log a completed working set of 1–10 reps with weight to see an estimate.")
+                    .font(.caption)
+                    .foregroundStyle(Color.liftMuted)
+            }
+            ForEach(latestLifts, id: \.0.id) { lift in
+                let contribution = lift.0
+                let exercise = contribution.exercise
+                let usesMachine = MachineLoadType.applies(to: exercise.equipment, trackingType: contribution.trackingKind.rawValue)
+                let day = calendar.startOfDay(for: contribution.workout.completedAt)
+                let previousEstimate = usesMachine ? nil : history[exercise.exerciseID]?.reversed().lazy
+                    .filter { $0.workout.completedAt < day && $0.exercise.equipment == exercise.equipment }
+                    .compactMap(\.estimatedOneRepMaxKilograms)
+                    .first(where: \.isFinite)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(exercise.exerciseName).font(LiftTypography.rowEmphasis)
+                    Text(MeasurementFormatting.formatDisplayedWeight(lift.1, unit: unit))
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(Color.liftAccentText)
+                        .accessibilityLabel("Estimated one-rep max, \(MeasurementFormatting.formatDisplayedWeight(lift.1, unit: unit))")
+                    if let previousEstimate {
+                        let change = lift.1 - previousEstimate
+                        let sign = change > 0 ? "+" : change < 0 ? "−" : ""
+                        Text("\(sign)\(MeasurementFormatting.formatDisplayedWeight(abs(change), unit: unit)) vs previous logged day")
+                            .font(.caption)
+                            .foregroundStyle(Color.liftMuted)
+                    }
+                    if usesMachine, let setup = exercise.machineLoadType {
+                        Text(setup.rawValue).font(.caption).foregroundStyle(Color.liftMuted)
+                    }
+                }
+                .accessibilityElement(children: .combine)
             }
         }
     }

@@ -102,7 +102,7 @@ struct ExerciseLibraryFilterSelection: Equatable {
         }
         return areaMatch &&
             (primaryMuscles.isEmpty || !primary.isDisjoint(with: primaryMuscles)) &&
-            (equipment.isEmpty || equipment.contains(exercise.equipment)) &&
+            (equipment.isEmpty || equipment.contains(exercise.equipmentGroup)) &&
             (movementTypes.isEmpty || movementTypes.contains(exercise.movementType)) &&
             (trackingTypes.isEmpty || trackingTypes.contains(exercise.trackingType))
     }
@@ -209,8 +209,7 @@ final class ExerciseLibraryStore {
         if cachedSearchSignature == signature, let cachedSearchResults {
             return cachedSearchResults
         }
-        // Retain the old catalog ID for saved workouts; new selections use its named equivalent.
-        let selectable = exercises.filter { $0.id != "machine_ab_crunch" }
+        let selectable = exercises.filter { MockData.canSelectExercise($0.id) }
         let results = ExerciseCatalogSearch.search(exercises: selectable, query: query)
             .filter { !excludingIDs.contains($0.exercise.id) }
             .filter { filters?.matches($0.exercise) ?? true }
@@ -253,8 +252,8 @@ final class ExerciseLibraryStore {
         }
 
         let recommendations: [ExerciseSubstitutionRecommendation] = exercises
-            .filter { $0.id != exercise.id && $0.id != "machine_ab_crunch" }
-            .filter { equipmentFilter.isEmpty || equipmentFilter.contains($0.equipment) }
+            .filter { $0.id != exercise.id && MockData.canSelectExercise($0.id) }
+            .filter { equipmentFilter.isEmpty || equipmentFilter.contains($0.equipmentGroup) }
             .compactMap { candidate in
                 let primaryOverlap = overlapScore(
                     exercise.resolvedMuscleProfile.primary,

@@ -7,8 +7,9 @@ extension DemoRepository {
     }
 
     func seedDemoLeaderboardDataIfNeeded() {
-        let marker = "[demo:leaderboard-100-v1]"
+        let marker = "[demo:leaderboard-100-v2]"
         guard !lifts.contains(where: { $0.caption == marker }) else { return }
+        lifts.removeAll { $0.caption == "[demo:leaderboard-100-v1]" }
 
         let gymID = UUID(uuidString: "D0000000-0000-0000-0000-000000000100")!
         if !gyms.contains(where: { $0.id == gymID }) {
@@ -22,11 +23,13 @@ extension DemoRepository {
             ))
         }
 
+        let givenNames = ["Noah", "Julian", "Ethan", "Daniel", "Jordan"]
+        let familyNames = ["Reed", "Chen", "Patel", "Brooks", "Rivera"]
         let demoProfiles = (0..<25).map { index -> UserProfile in
             var profile = MockData.demoProfile
             profile.id = UUID(uuidString: String(format: "D0000000-0000-0000-0000-%012d", index + 1))!
-            profile.username = "demo_lifter_\(index + 1)"
-            profile.displayName = "Demo Lifter \(index + 1)"
+            profile.displayName = "\(givenNames[index % givenNames.count]) \(familyNames[index / givenNames.count])"
+            profile.username = profile.displayName.lowercased().replacingOccurrences(of: " ", with: "_")
             profile.ageGroup = "25-34"
             profile.heightInches = 68
             profile.bodyweightPounds = 160 + Double(index % 10)
@@ -38,8 +41,13 @@ extension DemoRepository {
             profile.experienceLevel = index % 3 == 0 ? .advanced : .intermediate
             return profile
         }
-        let existingIDs = Set(profiles.map(\.id))
-        profiles.append(contentsOf: demoProfiles.filter { !existingIDs.contains($0.id) })
+        for profile in demoProfiles {
+            if let index = profiles.firstIndex(where: { $0.id == profile.id }) {
+                profiles[index] = profile
+            } else {
+                profiles.append(profile)
+            }
+        }
 
         let movements: [(id: String, name: String, movement: CompetitiveMovement, baseWeight: Double)] = [
             ("squat", "Back squat", .backSquat, 315),
@@ -50,7 +58,7 @@ extension DemoRepository {
         for (index, profile) in demoProfiles.enumerated() {
             let bodyweight = profile.bodyweightPounds
             for (movementIndex, movement) in movements.enumerated() {
-                let weight = movement.baseWeight + Double(index * (movementIndex + 1) * 5)
+                let weight = movement.baseWeight + Double((index * 7 + movementIndex * 3) % 25) * 2.5
                 lifts.append(LiftSubmission(
                     id: UUID(uuidString: String(format: "D1000000-0000-0000-0000-%012d", index * 4 + movementIndex + 1))!,
                     userID: profile.id,
@@ -69,7 +77,7 @@ extension DemoRepository {
                     gymID: gymID,
                     performedAt: Calendar.current.date(byAdding: .day, value: -(index + movementIndex), to: .now) ?? .now,
                     remoteVideoURL: URL(string: "https://example.test/demo-lift-\(index + 1)-\(movementIndex + 1).mp4"),
-                    caption: movementIndex == 0 ? marker : "[demo:leaderboard-100-v1]",
+                    caption: marker,
                     verificationStatus: .videoVerified,
                     visibility: .publicLift,
                     createdAt: .now,
@@ -171,7 +179,7 @@ extension DemoRepository {
                     return total + (log.reps ?? 0)
                 }
             },
-            prCount: completedPRCount(),
+            prCount: WorkoutPRDetector.completedRecordCount(workouts: completedWorkouts, existingLifts: currentUserLifts),
             currentStreak: workoutStreaks.current,
             longestStreak: workoutStreaks.longest,
             verifiedLiftCount: currentUserLifts.filter(\.verificationStatus.isDefaultLeaderboardEligible).count,
@@ -187,26 +195,6 @@ extension DemoRepository {
         let rawTrackingType = exercise.trackingType ??
             trainingExerciseCatalog.first(where: { $0.id == exercise.exerciseID })?.trackingType
         return ExerciseTrackingKind(rawTrackingType ?? "Weight + Reps")
-    }
-
-    private func completedPRCount() -> Int {
-        var bestByKey: [String: Double] = [:]
-        var count = 0
-        for workout in completedWorkouts.sorted(by: { $0.completedAt < $1.completedAt }) {
-            for set in workout.completedWorkingSets {
-                guard let exercise = workout.exercises.first(where: { $0.id == set.prescriptionID }),
-                      let rankingID = exercise.rankingExerciseID,
-                      let weight = set.weight,
-                      let reps = set.reps else { continue }
-                let kilograms = set.recordedUnit == .kilograms ? weight : RankingCalculator.poundsToKilograms(weight)
-                let key = "\(rankingID)|\(reps)"
-                if kilograms > (bestByKey[key] ?? 0) {
-                    count += 1
-                    bestByKey[key] = kilograms
-                }
-            }
-        }
-        return count
     }
 
     func refreshAchievementUnlocks(now: Date = .now) {

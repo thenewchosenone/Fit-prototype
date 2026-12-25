@@ -1,3 +1,4 @@
+import Charts
 import SwiftUI
 
 extension HomeView {
@@ -57,7 +58,7 @@ extension HomeView {
                 .contentShape(Rectangle())
                 .liftSurface()
                 .overlay {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    RoundedRectangle(cornerRadius: LiftDesign.cardRadius, style: .continuous)
                         .stroke(Color.liftGold.opacity(0.35), lineWidth: 1)
                 }
             }
@@ -151,9 +152,7 @@ extension HomeView {
             + (unusualVolume ? 1 : 0)
         if signalCount > 0 {
             Button {
-                appState.trainingTrackerStartOnProgress = true
-                appState.requestedTrackerSegment = "Progress"
-                appState.selectedTab = 2
+                openWeeklyProgress()
             } label: {
                 HStack(alignment: .top, spacing: 10) {
                     VStack(alignment: .leading, spacing: 3) {
@@ -211,39 +210,30 @@ extension HomeView {
     }
 
     var header: some View {
-        HStack(spacing: 8) {
-            headerIdentity
-            Spacer(minLength: 0)
-            headerActions
-                .fixedSize(horizontal: true, vertical: false)
-        }
-    }
-
-    var headerIdentity: some View {
-        return HStack(spacing: 8) {
-            Button {
-                appState.selectedTab = 3
-            } label: {
-                ProfileAvatar(profile: appState.currentProfile, size: 44)
-                    .overlay {
-                        Circle()
-                            .stroke(Color.liftBlue.opacity(0.75), lineWidth: 2)
-                    }
+        let firstName = appState.currentProfile.displayName.split(whereSeparator: \.isWhitespace).first.map(String.init)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Button {
+                    appState.selectedTab = 3
+                } label: {
+                    ProfileAvatar(profile: appState.currentProfile, size: 44)
+                        .overlay(Circle().stroke(Color.liftAccentText.opacity(0.5), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open profile")
+                Spacer(minLength: 4)
+                headerActions
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Open profile")
-
             VStack(alignment: .leading, spacing: 3) {
-                Text(greeting)
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(Color.liftAccentText)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                Text(appState.currentProfile.displayName)
-                    .font(.title3.weight(.semibold))
+                Text(Date.now, format: .dateTime.weekday(.wide).month(.wide).day())
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Color.liftMuted)
+                let name = Text(firstName ?? "").foregroundColor(.liftAccentText)
+                (firstName == nil ? Text("Welcome back") : Text("Welcome back, \(name)"))
+                    .font(.title2.weight(.semibold))
                     .tracking(-0.5)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
             }
         }
     }
@@ -307,7 +297,12 @@ extension HomeView {
         let missed = today == nil ? appState.missedScheduledWorkout() : nil
         let todayComplete = today != nil && todayScheduledSessionCompleted
         let programComplete = selectedProgramIsCompleteForHome
-        let active = appState.activeWorkout != nil
+        let completed = todayComplete || programComplete
+        let unscheduled = !completed && missed == nil && today == nil && !appState.selectedPlanIsFlexible
+        let title = homeTrainingTitle(today: today, missed: missed, todayComplete: todayComplete, programComplete: programComplete)
+        let subtitle = homeTrainingSubtitle(today: today, missed: missed, todayComplete: todayComplete, programComplete: programComplete)
+        let action = completed ? "View Progress" : missed != nil ? "Log missed workout"
+            : appState.selectedPlanIsFlexible ? "Choose workout" : unscheduled ? "Start a workout" : "Start workout"
 
         return Button {
             if todayComplete || programComplete {
@@ -322,61 +317,51 @@ extension HomeView {
                 appState.selectedTab = 2
             }
         } label: {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("TODAY")
-                        .font(.caption2.weight(.bold))
+            HStack(spacing: 12) {
+                if !dynamicTypeSize.isAccessibilitySize {
+                    Image(systemName: completed ? "checkmark" : "dumbbell.fill")
+                        .font(.headline)
+                        .foregroundStyle(Color.liftOnAccent)
+                        .frame(width: 40, height: 40)
+                        .background(Color.liftLime, in: Circle())
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(completed ? "TRAINING PROGRESS" : missed != nil ? "MISSED WORKOUT" : "TODAY")
+                        .font(.caption2.bold())
                         .tracking(1)
                         .foregroundStyle(Color.liftAccentText)
-                    Spacer()
-                }
-
-                Text(homeTrainingTitle(today: today, missed: missed, todayComplete: todayComplete, programComplete: programComplete))
-                    .font(LiftTypography.rowEmphasis)
-                    .foregroundStyle(Color.liftText)
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
-                    .multilineTextAlignment(.leading)
-
-                Text(homeTrainingSubtitle(today: today, missed: missed, todayComplete: todayComplete, programComplete: programComplete))
-                    .font(.caption)
-                    .foregroundStyle(Color.liftMuted)
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
-
-                if !todayComplete, !programComplete, let scheduled = appState.scheduledWorkout() {
-                    let prescriptions = appState.prescriptions(for: scheduled.session)
-                    Text("\(prescriptions.count) exercises · \(prescriptions.reduce(0) { $0 + $1.sets }) sets")
+                    Text(unscheduled ? action : title)
+                        .font(.headline.bold())
+                        .foregroundStyle(Color.liftText)
+                    Text(subtitle)
                         .font(.subheadline)
                         .foregroundStyle(Color.liftMuted)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if !completed, let scheduled = appState.scheduledWorkout() {
+                        let prescriptions = appState.prescriptions(for: scheduled.session)
+                        Text("\(prescriptions.count) exercises · \(prescriptions.reduce(0) { $0 + $1.sets }) sets")
+                            .font(.caption)
+                            .foregroundStyle(Color.liftMuted)
+                    }
+                    if !unscheduled {
+                        Text(action)
+                            .font(.subheadline.bold())
+                            .foregroundStyle(Color.liftAccentText)
+                    }
                 }
-
-                Spacer(minLength: 2)
-
-                Label(todayComplete || programComplete
-                      ? "View Progress"
-                      : active
-                        ? "Resume workout"
-                        : missed == nil
-                          ? (appState.selectedPlanIsFlexible ? "Choose workout" : (today == nil ? "Start a workout" : "Start workout"))
-                          : "Log missed workout",
-                      systemImage: todayComplete || programComplete
-                        ? "chart.bar.fill"
-                        : active
-                          ? "play.fill"
-                          : missed == nil
-                            ? (today == nil ? "plus" : "arrow.right")
-                            : "arrow.uturn.backward.circle")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Color.liftOnAccent)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .background(Color.liftBlue, in: RoundedRectangle(cornerRadius: 12))
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "arrow.right")
+                    .font(.body.bold())
+                    .foregroundStyle(Color.liftAccentText)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(16)
-            .liftSurface()
+            .homePanelStyle()
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(homeTrainingTitle(today: today, missed: missed, todayComplete: todayComplete, programComplete: programComplete))
+        .accessibilityLabel(unscheduled ? action : "\(title), \(action)")
+        .accessibilityValue(subtitle)
     }
 
     private func homeTrainingTitle(
@@ -428,7 +413,12 @@ extension HomeView {
     }
 
     func todayWorkoutSubtitle(_ workout: WorkoutDaySummary?) -> String {
-        guard workout != nil else { return "No workout scheduled today" }
+        guard workout != nil else {
+            if let next = appState.nextScheduledWorkout() {
+                return "Next · \(next.session.name) · \(LiftTimeFormatter.shortDateNoTime(next.date))"
+            }
+            return "No workout scheduled today"
+        }
         let week = appState.currentSelectedProgramWeek?.weekNumber
             ?? appState.selectedPlanWeeks.first?.weekNumber
         let weekLabel = week.map { "Week \($0)" } ?? ""
@@ -461,6 +451,251 @@ extension HomeView {
             exercises: prescriptions.count,
             completed: appState.completedPrescriptionCount(for: scheduled.session)
         )
+    }
+
+    private var trainingVolumeCard: some View {
+        let summary = appState.homeWeeklySummary()
+        let unit = appState.currentProfile.preferredUnit.shortLabel
+        let peak = summary.points.map(\.volume).max() ?? 0
+        let latest = summary.points.last { $0.volume > 0 }?.date
+        return VStack(alignment: .leading, spacing: 10) {
+            (dynamicTypeSize.isAccessibilitySize
+             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+             : AnyLayout(HStackLayout(spacing: 8))) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Training volume · This week")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color.liftMuted)
+                    Text("\(summary.volume.formatted(.number.precision(.fractionLength(0)))) \(unit)")
+                        .font(.title.bold())
+                        .monospacedDigit()
+                        .tracking(-0.6)
+                        .accessibilityIdentifier("home.weekVolume")
+                }
+                if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 0) }
+                Button { openWeeklyProgress() } label: {
+                    HStack(spacing: 4) {
+                        Text("View progress")
+                        Image(systemName: "arrow.up.right")
+                    }
+                    .font(.caption.bold())
+                    .foregroundStyle(Color.liftAccentText)
+                    .frame(minHeight: LiftDesign.minimumTouchTarget)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("View progress")
+            }
+            if peak > 0 && dynamicTypeSize.isAccessibilitySize {
+                ForEach(summary.points.filter { $0.count > 0 }) { point in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(point.date, format: .dateTime.weekday(.wide))
+                            .font(.subheadline.bold())
+                        Text("\(point.volume.formatted(.number.precision(.fractionLength(0)))) \(unit) · \(point.count) \(point.count == 1 ? "workout" : "workouts")")
+                            .font(.subheadline)
+                        ProgressView(value: point.volume, total: peak)
+                            .tint(Color.liftControlTint)
+                            .accessibilityHidden(true)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("home.dayVolume")
+                }
+            } else if peak > 0 {
+                HStack(alignment: .bottom, spacing: 2) {
+                    ForEach(summary.points) { point in
+                        let isLatest = point.date == latest
+                        VStack(spacing: 5) {
+                            if point.volume > 0 {
+                                Text(point.volume, format: .number.notation(.compactName).precision(.fractionLength(0...1)))
+                                    .font(.caption2.bold())
+                                    .minimumScaleFactor(0.7)
+                                    .lineLimit(1)
+                                Capsule()
+                                    .fill(Color.liftAccentText.opacity(isLatest ? 1 : 0.85))
+                                    .frame(width: 15, height: max(2, 74 * point.volume / peak))
+                            } else if point.count > 0 {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(Color.liftAccentText)
+                            }
+                            Text(point.date, format: .dateTime.weekday(.abbreviated))
+                                .font(.caption2.weight(isLatest ? .bold : .medium))
+                                .foregroundStyle(isLatest ? Color.liftText : Color.liftMuted)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.7)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityIdentifier(point.volume > 0 ? "home.dayVolume" : "home.dayActivity")
+                        .accessibilityLabel(Text(point.date, format: .dateTime.weekday(.wide)))
+                        .accessibilityValue("\(point.count) \(point.count == 1 ? "workout" : "workouts"), \(point.volume.formatted(.number.precision(.fractionLength(0)))) \(unit)")
+                    }
+                }
+                .background(alignment: .bottom) {
+                    VStack {
+                        Divider()
+                        Spacer()
+                        Divider()
+                        Spacer()
+                        Divider()
+                    }
+                    .frame(height: 74)
+                    .padding(.bottom, 19)
+                }
+            }
+            if peak == 0 {
+                WeeklyTrainingActivityCard(summary: summary)
+            } else {
+                (dynamicTypeSize >= .xxLarge
+                 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+                 : AnyLayout(HStackLayout(spacing: 12))) {
+                    weeklyStat("Workouts", summary.completedWorkoutCount.formatted(), "dumbbell.fill")
+                    weeklyStat("Working sets", summary.completedSetCount.formatted(), "checkmark.circle.fill")
+                    weeklyStat("Time", MeasurementFormatting.shortDurationText(summary.duration), "clock.fill")
+                }
+                .padding(.top, 4)
+            }
+            Button { showingWeeklyReview = true } label: {
+                Label("Weekly review", systemImage: "calendar.badge.checkmark")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.liftAccentText)
+                    .frame(minHeight: 44)
+            }
+            .accessibilityIdentifier("home.weeklyReview")
+        }
+        .sheet(isPresented: $showingWeeklyReview) {
+            TrainingRecapView(setupFilter: $reviewSetup, period: "Week")
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func weeklyStat(_ title: String, _ value: String, _ icon: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.caption)
+                    .foregroundStyle(Color.liftAccentText)
+                    .accessibilityHidden(true)
+                Text(value).font(.headline.monospacedDigit())
+            }
+            Text(title).font(.caption).foregroundStyle(Color.liftMuted)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private var activePlan: some View {
+        if let plan = appState.selectedWorkoutPlan, let week = appState.currentSelectedProgramWeek {
+            let completion = appState.weekCompletion(for: week)
+            let percent = completion.formatted(.percent.precision(.fractionLength(0)))
+            Button {
+                appState.requestedTrackerSegment = "Plans"
+                appState.trainingTrackerStartOnProgress = false
+                appState.selectedTab = 2
+            } label: {
+                HStack(spacing: 14) {
+                    if !dynamicTypeSize.isAccessibilitySize {
+                        ZStack {
+                            Circle().stroke(Color.liftOverlay, lineWidth: 5)
+                            Circle().trim(from: 0, to: completion)
+                                .stroke(Color.liftAccentText, style: StrokeStyle(lineWidth: 5, lineCap: .round))
+                                .rotationEffect(.degrees(-90))
+                            Text(percent).font(.caption.bold()).minimumScaleFactor(0.7).lineLimit(1)
+                                .padding(4)
+                        }
+                        .frame(width: 54, height: 54)
+                        .accessibilityHidden(true)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Active program · Week \(week.weekNumber)")
+                            .font(.caption.weight(.semibold)).foregroundStyle(Color.liftMuted)
+                        Text(plan.name).font(.headline)
+                        Text("\(percent) of planned exercises complete")
+                            .font(.caption).foregroundStyle(Color.liftMuted)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(Color.liftMuted)
+                }
+                .padding(16)
+                .homePanelStyle()
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Opens training programs")
+            .accessibilityIdentifier("home.activePlan")
+        }
+    }
+
+    @ViewBuilder
+    private var muscleFocus: some View {
+        if let week = appState.weeklyWorkingSetsByMuscle().last, !week.counts.isEmpty {
+            let leading = week.counts.keys.filter { $0 != .fullBody && week.counts[$0, default: 0] > 0 }
+                .sorted {
+                    let a = week.counts[$0, default: 0], b = week.counts[$1, default: 0]
+                    return a == b ? $0.displayName < $1.displayName : a > b
+                }.prefix(4)
+            if let first = leading.first {
+                VStack(alignment: .leading, spacing: 8) {
+                    dashboardSectionHeader("Muscle focus", actionTitle: "View all") {
+                        openWeeklyProgress(.muscle)
+                    }
+                    Text("Primary working sets this week").font(.caption).foregroundStyle(Color.liftMuted)
+                    (dynamicTypeSize >= .xxLarge
+                     ? AnyLayout(VStackLayout(alignment: .leading, spacing: 16))
+                     : AnyLayout(HStackLayout(spacing: 18))) {
+                        WeeklyMuscleMap(week: week)
+                            .frame(maxWidth: .infinity)
+                        VStack(spacing: 12) {
+                            ForEach(leading) { muscle in
+                                let count = week.counts[muscle, default: 0]
+                                VStack(spacing: 4) {
+                                    HStack {
+                                        Text(muscle.displayName)
+                                        Spacer(minLength: 2)
+                                        Text(count.formatted()).monospacedDigit().bold()
+                                    }
+                                    .font(.caption)
+                                    ProgressView(value: Double(count), total: Double(week.counts[first, default: 1]))
+                                        .tint(Color.liftControlTint)
+                                        .accessibilityHidden(true)
+                                }
+                                .accessibilityElement(children: .combine)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var bodyweightTrend: some View {
+        let entries = appState.bodyweightEntries.filter { ($0.actual ?? 0) > 0 && $0.targetDate <= .now }
+            .sorted { $0.targetDate < $1.targetDate }.suffix(8)
+        if let latest = entries.last, let weight = latest.actual {
+            let unit = appState.currentProfile.preferredUnit
+            VStack(alignment: .leading, spacing: 8) {
+                dashboardSectionHeader("Bodyweight", actionTitle: "Measurements") {
+                    openWeeklyProgress(.body)
+                }
+                Text(MeasurementFormatting.formatBodyweight(weight, preferredUnit: unit))
+                    .font(.title2.weight(.semibold).monospacedDigit())
+                Text(latest.targetDate, format: .dateTime.month(.abbreviated).day().year())
+                    .font(.caption).foregroundStyle(Color.liftMuted)
+                if entries.count > 1 {
+                    Chart(entries, id: \.id) { entry in
+                        if let pounds = entry.actual {
+                            let value = MeasurementFormatting.convert(pounds, from: .pounds, to: unit)
+                            LineMark(x: .value("Date", entry.targetDate), y: .value(unit.shortLabel, value))
+                                .symbol(.circle)
+                        }
+                    }
+                    .chartYScale(domain: .automatic(includesZero: false))
+                    .foregroundStyle(Color.liftAccentText)
+                    .frame(height: 116)
+                }
+            }
+        }
     }
 
     var strengthOverviewCard: some View {
@@ -500,7 +735,8 @@ extension HomeView {
 
     var highlights: some View {
         Button {
-            selectedBodyweightEntry = BodyweightEntry.draftForToday(
+            selectedBodyweightEntry = BodyweightEditorPresentation(
+                ownerID: appState.currentProfile.id,
                 entries: appState.bodyweightEntries,
                 currentBodyweightPounds: appState.currentProfile.bodyweightPounds
             )
@@ -549,7 +785,7 @@ extension HomeView {
                             .font(.caption)
                             .foregroundStyle(Color.liftMuted)
                     }
-                    Text("\(MeasurementFormatting.shortDurationText(workout.duration)) · \(workout.completedWorkingSets.count) sets · \(trainedExercises.count) exercises")
+                    Text("\(MeasurementFormatting.shortDurationText(workout.duration)) · \(workout.completedWorkingSets.count) \(workout.completedWorkingSets.count == 1 ? "set" : "sets") · \(trainedExercises.count) \(trainedExercises.count == 1 ? "exercise" : "exercises")")
                         .font(.subheadline)
                         .foregroundStyle(Color.liftMuted)
                     if volume > 0 {
@@ -569,7 +805,7 @@ extension HomeView {
     }
 
     var recentPRs: some View {
-        let recentLifts = Array(appState.currentUserLifts.sorted {
+        let recentLifts = Array((appState.canPresentRemoteData ? appState.currentUserLifts : []).sorted {
             if $0.performedAt != $1.performedAt { return $0.performedAt > $1.performedAt }
             return $0.createdAt > $1.createdAt
         }.prefix(3))
@@ -674,10 +910,10 @@ extension HomeView {
     }
 
     var closestRivals: some View {
-        let rivals = appState.suggestedTrainingRivals
+        let rivals = appState.canPresentRemoteData ? appState.suggestedTrainingRivals : []
         return VStack(alignment: .leading, spacing: 12) {
-            dashboardSectionHeader("Closest Rivals", actionTitle: "Explore") {
-                appState.selectedTab = 1
+            dashboardSectionHeader("Closest Rivals", actionTitle: "Compete") {
+                appState.router.sheet = .compete(.init())
             }
             Text("Find your next training benchmark.")
                 .font(.subheadline)
@@ -756,7 +992,8 @@ extension HomeView {
         return "figure.strengthtraining.functional"
     }
 
-    func openWeeklyProgress() {
+    func openWeeklyProgress(_ category: TrackerProgressCategory = .consistency) {
+        appState.router.progressCategory = category
         appState.trainingTrackerStartOnProgress = true
         appState.requestedTrackerSegment = "Progress"
         appState.selectedTab = 2
@@ -769,14 +1006,6 @@ extension HomeView {
     ) -> some View {
         CompactSectionHeader(title: title, actionTitle: actionTitle, action: action)
     }
-
-    var greeting: String {
-        let hour = Calendar.current.component(.hour, from: .now)
-        if hour < 12 { return "Good morning" }
-        if hour < 18 { return "Good afternoon" }
-        return "Good evening"
-    }
-
 }
 
 struct WeeklyTrainingActivityCard: View {
@@ -794,10 +1023,10 @@ struct WeeklyTrainingActivityCard: View {
                     }
                     .frame(maxWidth: .infinity)
                     .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("\(point.date.formatted(date: .complete, time: .omitted)): \(point.count) workouts")
+                    .accessibilityLabel("\(point.date.formatted(date: .complete, time: .omitted)): \(point.count) \(point.count == 1 ? "workout" : "workouts")")
                 }
             }
-            Text("\(summary.completedWorkoutCount) workouts · \(summary.completedSetCount) working sets this week")
+            Text("\(summary.completedWorkoutCount) \(summary.completedWorkoutCount == 1 ? "workout" : "workouts") · \(summary.completedSetCount) working \(summary.completedSetCount == 1 ? "set" : "sets") this week")
                 .font(.caption)
                 .foregroundStyle(Color.liftMuted)
         }
@@ -824,7 +1053,7 @@ extension HomeView {
     private var homeContent: some View {
         AppBackground {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 18) {
                     header
                     workoutStatus
                     if isFirstWorkout {
@@ -850,18 +1079,19 @@ extension HomeView {
                         }
                     } else {
                         if appState.activeWorkout == nil { trainingOverviewCard }
-                        VStack(alignment: .leading, spacing: 12) {
-                            dashboardSectionHeader("This week", actionTitle: "View progress") { openWeeklyProgress() }
-                            WeeklyTrainingActivityCard(summary: appState.homeWeeklySummary())
-                        }
-                        lastWorkout
+                        trainingVolumeCard
                     }
+                    RivalSeasonView()
                     if !isFirstWorkout {
+                        activePlan
+                        lastWorkout
+                        muscleFocus
                         trainingAlerts
                         recentPRs
                         strengthOverviewCard
                     }
                     workoutSyncStatus
+                    bodyweightTrend
                     highlights
                     closestRivals
                 }
@@ -870,6 +1100,7 @@ extension HomeView {
                 .padding(.bottom, 116)
             }
             .scrollIndicators(.hidden)
+            .clipped()
         }
         .toolbar(.hidden, for: .navigationBar)
         .onAppear {
@@ -888,11 +1119,7 @@ extension HomeView {
                 .presentationDetents([.medium])
         }
         .sheet(item: $selectedBodyweightEntry) { entry in
-            BodyweightEntryEditor(entry: entry) { updatedEntry in
-                appState.updateBodyweight(updatedEntry)
-            } onDelete: { entry in
-                appState.deleteBodyweight(entry)
-            }
+            BodyweightEntryEditor(presentation: entry)
             .presentationDetents([.medium])
         }
         .sheet(isPresented: $showingAwards) {

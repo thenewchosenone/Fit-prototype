@@ -13,7 +13,7 @@ extension DemoRepository {
         guard activeWorkout == nil else { return nil }
         let snapshots = resolvedWorkoutPrescriptions(sessionID: session.id, at: historyDate ?? startedAt)
             .map(exerciseSnapshot)
-        let workout = ActiveWorkoutState(
+        var workout = ActiveWorkoutState(
             id: UUID(),
             source: .planned,
             sourceSessionID: session.id,
@@ -33,6 +33,7 @@ extension DemoRepository {
             restTimerEndsAt: nil,
             restTimerExerciseID: nil
         )
+        workout.exercises = snapshots.map { applyingRecentMachineSetup(to: $0, in: workout) }
         activeWorkout = workout
         createInitialSetLogs(for: workout)
         scheduleWorkoutSnapshotPersistence()
@@ -84,12 +85,13 @@ extension DemoRepository {
     ) -> ActiveWorkoutState? {
         guard activeWorkout == nil else { return nil }
         let newWorkoutID = UUID()
-        var exerciseIDsByOriginalID: [UUID: UUID] = [:]
-        let exercises = completedWorkout.exercises.enumerated().map { index, original in
-            let newID = UUID()
-            exerciseIDsByOriginalID[original.id] = newID
+        let previousLogs = Dictionary(grouping: completedWorkout.sets.filter(\.isComplete), by: \.prescriptionID)
+        let originals = completedWorkout.exercises.sorted { $0.order < $1.order }
+            .filter { !(previousLogs[$0.id] ?? []).isEmpty }
+        guard !originals.isEmpty else { return nil }
+        let exercises = originals.enumerated().map { index, original in
             var copy = original
-            copy.id = newID
+            copy.id = UUID()
             copy.order = index
             return copy
         }
@@ -114,22 +116,19 @@ extension DemoRepository {
             restTimerExerciseID: nil
         )
         activeWorkout = workout
-        let previousLogs = Dictionary(grouping: completedWorkout.sets, by: { $0.prescriptionID })
-        for exercise in exercises {
-            let originalID = exerciseIDsByOriginalID.first(where: { $0.value == exercise.id })?.key
-            let priorSets = originalID.flatMap { previousLogs[$0] } ?? []
-            for setNumber in 1...max(1, exercise.targetSets) {
-                let prior = priorSets.first { $0.setNumber == setNumber }
+        for (original, exercise) in zip(originals, exercises) {
+            let priorSets = (previousLogs[original.id] ?? []).sorted { $0.setNumber < $1.setNumber }
+            for (index, prior) in priorSets.enumerated() {
                 workoutSetLogs.append(
                     WorkoutSetLog(
                         id: UUID(),
                         prescriptionID: exercise.id,
                         performedAt: startedAt,
-                        setNumber: setNumber,
-                        weight: prior?.weight,
-                        reps: prior?.reps,
+                        setNumber: index + 1,
+                        weight: prior.weight.map { MeasurementFormatting.convert($0, from: prior.recordedUnit, to: unit) },
+                        reps: prior.reps,
                         rpe: nil,
-                        isWarmup: prior?.isWarmup ?? false,
+                        isWarmup: prior.isWarmup,
                         isComplete: false,
                         workoutID: newWorkoutID,
                         recordedUnit: unit
@@ -165,7 +164,7 @@ extension DemoRepository {
                 demonstrationMediaID: exercise.demonstrationMediaID,
                 trackingType: exercise.trackingType
             )
-            workout.exercises.append(snapshot)
+            workout.exercises.append(applyingRecentMachineSetup(to: snapshot, in: workout))
             for setNumber in 1...max(1, snapshot.targetSets) {
                 workoutSetLogs.append(
                     WorkoutSetLog(
@@ -209,7 +208,7 @@ extension DemoRepository {
         scheduleWorkoutSnapshotPersistence()
     }
 
-    func setMachineLoadTypeForActiveWorkoutExercise(_ exerciseID: UUID, type: MachineLoadType) {
+    func setMachineLoadTypeForActiveWorkoutExercise(_ exerciseID: UUID, type: MachineLoadType?) {
         guard var workout = activeWorkout,
               let index = workout.exercises.firstIndex(where: { $0.id == exerciseID }) else { return }
         workout.exercises[index].machineLoadType = type
@@ -275,13 +274,16 @@ extension DemoRepository {
         }
 
         if completedSets.isEmpty {
-            workout.exercises[index] = replacementSnapshot(from: current, substitute: substitute, preserveID: true)
+            let replacement = replacementSnapshot(from: current, substitute: substitute, preserveID: true)
+            workout.exercises[index] = applyingRecentMachineSetup(to: replacement, in: workout)
             activeWorkout = workout
             scheduleWorkoutSnapshotPersistence()
             return workout.exercises[index]
         }
 
-        let replacement = replacementSnapshot(from: current, substitute: substitute, preserveID: false)
+        let replacement = applyingRecentMachineSetup(
+            to: replacementSnapshot(from: current, substitute: substitute, preserveID: false), in: workout
+        )
         workout.exercises.insert(replacement, at: index + 1)
         normalizeActiveExerciseOrder(&workout)
         for setNumber in 1...max(1, replacement.targetSets) {
@@ -308,13 +310,19 @@ extension DemoRepository {
 
     @discardableResult
     func updateSourcePlanFromActiveWorkout() -> Bool {
-        guard let workout = activeWorkout, let sessionID = workout.sourceSessionID else { return false }
+        guard var workout = activeWorkout,
+              let sessionID = workout.sourceSessionID,
+              let session = workoutSessions.first(where: { $0.id == sessionID }),
+              let week = workoutWeeks.first(where: { $0.id == session.weekID }),
+              workoutPlans.contains(where: { $0.id == week.planID }),
+              workout.sourcePlanID == nil || workout.sourcePlanID == week.planID else { return false }
         let existingIDs = Set(workoutPrescriptions.filter { $0.sessionID == sessionID }.map(\.id))
-        workoutPrescriptions.removeAll { $0.sessionID == sessionID }
-        workoutSetLogs.removeAll { $0.workoutID == nil && existingIDs.contains($0.prescriptionID) }
-        workoutPrescriptions += workout.exercises.sorted { $0.order < $1.order }.map { exercise in
-            WorkoutExercisePrescription(
-                id: exercise.sourcePrescriptionID ?? UUID(),
+        let updatedPrescriptions = workout.exercises.indices.map { index in
+            let exercise = workout.exercises[index]
+            let prescriptionID = exercise.sourcePrescriptionID ?? UUID()
+            workout.exercises[index].sourcePrescriptionID = prescriptionID
+            return WorkoutExercisePrescription(
+                id: prescriptionID,
                 sessionID: sessionID,
                 exerciseID: exercise.exerciseID,
                 exerciseName: exercise.exerciseName,
@@ -325,6 +333,7 @@ extension DemoRepository {
                 restSeconds: exercise.restSeconds,
                 order: exercise.order,
                 notes: exercise.notes,
+                substitutionExerciseIDs: exercise.substitutionExerciseIDs,
                 muscleProfile: exercise.muscleProfile,
                 targetRIR: exercise.targetRIR,
                 trainingMaxPercentage: exercise.trainingMaxPercentage,
@@ -333,6 +342,11 @@ extension DemoRepository {
                 supersetRestSeconds: exercise.supersetRestSeconds
             )
         }
+        let removedIDs = existingIDs.subtracting(updatedPrescriptions.map(\.id))
+        workoutPrescriptions.removeAll { $0.sessionID == sessionID }
+        workoutSetLogs.removeAll { $0.workoutID == nil && removedIDs.contains($0.prescriptionID) }
+        workoutPrescriptions += updatedPrescriptions.sorted { $0.order < $1.order }
+        activeWorkout = workout
         scheduleWorkoutSnapshotPersistence()
         return true
     }
@@ -377,10 +391,7 @@ extension DemoRepository {
         let logs = workoutSetLogs.filter { $0.workoutID == workout.id }
         guard logs.contains(where: { $0.isComplete && !$0.isWarmup }) else { return nil }
         let elapsedDuration = workout.elapsedDuration(at: completedAt)
-        let historyCompletedAt: Date? = workout.historyDate.flatMap { historyDate in
-            let time = Calendar.current.dateComponents([.hour, .minute, .second], from: completedAt)
-            return Calendar.current.date(bySettingHour: time.hour ?? 12, minute: time.minute ?? 0, second: time.second ?? 0, of: historyDate)
-        }
+        let historyCompletedAt = workout.historyCompletionDate(at: completedAt)
         let safeCompletedAt = historyCompletedAt ?? max(completedAt, workout.startedAt)
         let effectiveStartedAt = historyCompletedAt.map { $0.addingTimeInterval(-elapsedDuration) } ?? workout.startedAt
         let effectiveLogs = logs.map { log -> WorkoutSetLog in
@@ -464,6 +475,19 @@ extension DemoRepository {
     func clearPendingPRSubmissions() {
         pendingWorkoutPRSubmissions.removeAll()
         scheduleWorkoutSnapshotPersistence()
+    }
+
+    private func applyingRecentMachineSetup(to snapshot: WorkoutExerciseSnapshot, in workout: ActiveWorkoutState) -> WorkoutExerciseSnapshot {
+        guard MachineLoadType.applies(to: snapshot.equipment, trackingType: snapshot.trackingType ?? "Weight + Reps"),
+              let last = CompletedWorkout.lastRecordedMachineSetup(
+                for: snapshot.exerciseID,
+                planID: workout.sourcePlanID,
+                before: workout.historyCompletionDate(at: workout.startedAt) ?? workout.startedAt,
+                history: completedWorkouts
+              ) else { return snapshot }
+        var updated = snapshot
+        updated.machineLoadType = last.type
+        return updated
     }
 
     func exerciseSnapshot(_ prescription: WorkoutExercisePrescription) -> WorkoutExerciseSnapshot {

@@ -61,6 +61,7 @@ struct SupabaseConfiguration: Equatable {
 
 enum SupabaseServiceErrorMapper {
     static func map(_ error: Error) -> LiftRankServiceError {
+        if let serviceError = error as? LiftRankServiceError { return serviceError }
         if let authError = error as? AuthError {
             switch authError {
             case .sessionMissing:

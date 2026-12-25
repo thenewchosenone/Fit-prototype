@@ -12,6 +12,7 @@ enum AppTab: Int, CaseIterable, Hashable {
 enum AppSheet: Identifiable, Hashable {
     case submitLift
     case friendRequests
+    case compete(CompeteRoute)
     case leaderboardFilters
     case editProfile
     case moderatorReview
@@ -26,6 +27,8 @@ enum AppSheet: Identifiable, Hashable {
     var id: String {
         switch self {
         case .friendRequests: return "friend-requests"
+        case .compete(let route):
+            return "compete-\(route.hashValue)"
         case .submitLift: return "submit-lift"
         case .leaderboardFilters: return "leaderboard-filters"
         case .editProfile: return "edit-profile"

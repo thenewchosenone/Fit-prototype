@@ -5,35 +5,69 @@ extension DemoRepository {
     private static let previousDemoProgramHistoryMarker = "[demo:program-history-v1]"
 
     func seedDemoStrengthTrendsIfNeeded(referenceDate: Date = .now) {
-        let marker = "[demo:strength-trends-v2]"
-        let previousMarker = "[demo:strength-trends-v1]"
-        let dayOffsets = [-28, -25, -21, -17, -15, -11, -9, -7, -5, -3, -2, -1]
+        let marker = "[demo:strength-trends-v3]"
+        let previousMarkers = ["[demo:strength-trends-v1]", "[demo:strength-trends-v2]"]
+        let dayOffsets = (-12..<0).flatMap { [$0 * 7 + 2, $0 * 7 + 6] }
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: referenceDate)
         let latestDay = calendar.date(byAdding: .day, value: -1, to: today)!
         let existing = completedWorkouts.filter { $0.notes.contains(marker) }
         if existing.count == dayOffsets.count, existing.map({ calendar.startOfDay(for: $0.completedAt) }).max() == latestDay { return }
 
-        completedWorkouts.removeAll { $0.notes.contains(marker) || $0.notes.contains(previousMarker) }
+        completedWorkouts.removeAll { workout in
+            workout.notes.contains(marker) || previousMarkers.contains(where: { workout.notes.contains($0) })
+        }
         let samples: [(id: String, earlier: Double, recent: Double, latest: Double)] = [
-            ("barbell_bench_press", 80, 90, 92.5),
-            ("dumbbell_bent_over_row", 40, 40, 42.5),
-            ("dumbbell_romanian_deadlift", 45, 37.5, 35),
-            ("dumbbell_hammer_curl", 12.5, 15, 17.5)
+            ("barbell_bench_press", 72.5, 77.5, 80),
+            ("dumbbell_bent_over_row", 37.5, 40, 40),
+            ("dumbbell_romanian_deadlift", 40, 37.5, 35),
+            ("dumbbell_hammer_curl", 12.5, 15, 16),
+            ("leg_press", 140, 155, 160),
+            ("incline_db_press", 30, 32.5, 32.5),
+            ("chest_supported_row", 45, 47.5, 47.5),
+            ("hip_thrust", 90, 100, 97.5),
+            ("conventional_deadlift", 105, 115, 117.5)
         ]
+        func trainingSet(for exerciseID: String, dayOffset: Int) -> (kilograms: Double, reps: Int)? {
+            guard let sample = samples.first(where: { $0.id == exerciseID }) else { return nil }
+            let offset = min(-1, max(-84, dayOffset))
+            let weight = offset < -28
+                ? sample.earlier + (sample.recent - sample.earlier) * Double(offset + 84) / 56
+                : sample.recent + (sample.latest - sample.recent) * Double(offset + 28) / 27
+            let increment = exerciseID == "dumbbell_bent_over_row" || exerciseID == "dumbbell_hammer_curl" ? 0.5 : 2.5
+            return ((weight / increment).rounded() * increment,
+                    exerciseID == "barbell_bench_press" || exerciseID == "conventional_deadlift" ? 5 : 8)
+        }
+        // Both seeded histories describe the same athlete, so shared exercises
+        // must use the same loads and rep scheme on any given training day.
+        for index in completedWorkouts.indices where completedWorkouts[index].notes.contains(Self.demoProgramHistoryMarker) {
+            let offset = calendar.dateComponents([.day], from: today, to: completedWorkouts[index].completedAt).day ?? -1
+            for setIndex in completedWorkouts[index].sets.indices {
+                let set = completedWorkouts[index].sets[setIndex]
+                guard let exercise = completedWorkouts[index].exercises.first(where: { $0.id == set.prescriptionID }),
+                      let sample = trainingSet(for: exercise.exerciseID, dayOffset: offset) else { continue }
+                completedWorkouts[index].sets[setIndex].weight = set.recordedUnit == .kilograms
+                    ? sample.kilograms : RankingCalculator.kilogramsToPounds(sample.kilograms)
+                completedWorkouts[index].sets[setIndex].reps = sample.reps
+            }
+        }
         for offset in dayOffsets {
             let day = calendar.date(byAdding: .day, value: offset, to: today)!
             let completedAt = calendar.date(bySettingHour: 18, minute: 0, second: 0, of: day)!
             let workoutID = UUID()
             var exercises: [WorkoutExerciseSnapshot] = []
             var sets: [WorkoutSetLog] = []
-            let movements = offset == -3 ? samples + [("dumbbell_front_squat", 20, 20, 20)] : samples
+            let sessionIndex = dayOffsets.firstIndex(of: offset)!
+            let movements: [(id: String, earlier: Double, recent: Double, latest: Double)] = samples.enumerated().filter { $0.offset % 2 == sessionIndex % 2 }.map(\.element)
+                + (offset == -5 ? [("dumbbell_front_squat", 20, 20, 20)] : [])
             for (index, sample) in movements.enumerated() {
                 let exercise = MockData.trainingExerciseLibrary.first { $0.id == sample.id }!
+                let training = sample.id == "dumbbell_front_squat"
+                    ? (kilograms: 20.0, reps: 8) : trainingSet(for: sample.id, dayOffset: offset)!
                 let snapshot = WorkoutExerciseSnapshot(
                     id: UUID(), sourcePrescriptionID: nil, exerciseID: exercise.id, exerciseName: exercise.name,
                     bodyPart: exercise.bodyPart, equipment: exercise.equipment,
-                    targetSets: 3, targetReps: "8", restSeconds: 120, order: index,
+                    targetSets: 3, targetReps: String(training.reps), restSeconds: 120, order: index,
                     notes: "Demo strength comparison", rankingExerciseID: exercise.rankingExerciseID,
                     muscleProfile: exercise.resolvedMuscleProfile, targetRIR: 2, trackingType: exercise.trackingType
                 )
@@ -41,14 +75,14 @@ extension DemoRepository {
                 for number in 1...3 {
                     sets.append(WorkoutSetLog(
                         id: UUID(), prescriptionID: snapshot.id, performedAt: completedAt, setNumber: number,
-                        weight: offset == -1 ? sample.latest : offset < -13 ? sample.earlier : sample.recent, reps: 8, rpe: 8,
+                        weight: training.kilograms, reps: training.reps, rpe: 8,
                         isWarmup: false, isComplete: true, workoutID: workoutID, recordedUnit: .kilograms
                     ))
                 }
             }
             completedWorkouts.append(CompletedWorkout(
                 id: workoutID, source: .freestyle, sourceSessionID: nil, sourcePlanID: nil,
-                name: "Demo · Strength Progress", dayLabel: completedAt.formatted(.dateTime.weekday(.wide)),
+                name: sessionIndex % 2 == 0 ? "Strength & accessories" : "Upper body & accessories", dayLabel: completedAt.formatted(.dateTime.weekday(.wide)),
                 startedAt: completedAt.addingTimeInterval(-2_400), completedAt: completedAt, duration: 2_400,
                 effort: 3, notes: "\(marker) Sample data for improving, steady, declining, and insufficient-history trends.",
                 gymID: nil, bodyweight: nil, unit: .kilograms, exercises: exercises, sets: sets, linkedSubmissionIDs: []
@@ -307,6 +341,7 @@ extension DemoRepository {
                         sessionID: session.id,
                         order: exerciseIndex,
                         templateID: template.id,
+                        templateVersion: template.version,
                         sessionIndex: sessionIndex,
                         exerciseIndex: exerciseIndex,
                         week: weekNumber,
@@ -351,8 +386,9 @@ extension DemoRepository {
         trainingMaxKilograms: [String: Double],
         at date: Date = .now
     ) -> Bool {
-        guard let settingsIndex = workoutPlanProgressionSettings.firstIndex(where: { $0.planID == planID }),
-              let template = WorkoutProgramCatalog.template(id: workoutPlanProgressionSettings[settingsIndex].sourceTemplateID),
+        guard let settingsIndex = workoutPlanProgressionSettings.firstIndex(where: { $0.planID == planID }) else { return false }
+        let settings = workoutPlanProgressionSettings[settingsIndex]
+        guard let template = WorkoutProgramCatalog.template(id: settings.sourceTemplateID, version: settings.sourceTemplateVersion),
               method != .linear || template.defaultProgression == .linear else {
             return false
         }
@@ -363,27 +399,59 @@ extension DemoRepository {
         let loggedPrescriptionIDs = Set(workoutSetLogs.map(\.prescriptionID))
         recordedSessionIDs.formUnion(workoutPrescriptions.filter { loggedPrescriptionIDs.contains($0.id) }.map(\.sessionID))
         let activeSessionID = activeWorkout?.sourceSessionID
-        let currentNumber = currentProgramWeek(planID: planID, at: date)?.weekNumber ?? 1
+        let queueEnabled = workoutPlans.first { $0.id == planID }?.queueEnabled == true
+        let currentNumber = queueEnabled ? 1 : (currentProgramWeek(planID: planID, at: date)?.weekNumber ?? 1)
         let eligibleWeeks = workoutWeeks.filter { $0.planID == planID && $0.weekNumber >= currentNumber }
 
         for week in eligibleWeeks {
             for session in workoutSessions.filter({ $0.weekID == week.id }) {
                 guard !recordedSessionIDs.contains(session.id), session.id != activeSessionID,
                       session.outcome == nil else { continue }
-                guard let sessionTemplate = template.sessions.first(where: { $0.name == session.name }) else { continue }
-                for index in workoutPrescriptions.indices where workoutPrescriptions[index].sessionID == session.id {
-                    guard let base = sessionTemplate.exercises.first(where: { $0.exerciseID == workoutPrescriptions[index].exerciseID }),
+                let indices = workoutPrescriptions.indices.filter { workoutPrescriptions[$0].sessionID == session.id }
+                let matchingSessionIndices = template.sessions.indices.filter { template.sessions[$0].name == session.name }
+                let sessionIndex: Int
+                if matchingSessionIndices.count == 1, let onlyMatch = matchingSessionIndices.first {
+                    sessionIndex = onlyMatch
+                } else {
+                    let storedIDs = indices.sorted { workoutPrescriptions[$0].order < workoutPrescriptions[$1].order }
+                        .map { workoutPrescriptions[$0].exerciseID }
+                    let exactMatches = matchingSessionIndices.filter { index in
+                        let expectedIDs = template.sessions[index].exercises.enumerated().map { slot in
+                            WorkoutProgramCatalog.effectiveTemplateExercise(
+                                slot.element, templateID: template.id, templateVersion: template.version,
+                                sessionIndex: index, exerciseIndex: slot.offset, week: week.weekNumber
+                            ).exerciseID
+                        }
+                        return storedIDs == expectedIDs
+                    }
+                    guard exactMatches.count == 1, let exactMatch = exactMatches.first else { continue }
+                    sessionIndex = exactMatch
+                }
+                let sessionTemplate = template.sessions[sessionIndex]
+                let slotsByExerciseID = Dictionary(grouping: sessionTemplate.exercises.enumerated()) { slot in
+                    WorkoutProgramCatalog.effectiveTemplateExercise(
+                        slot.element, templateID: template.id, templateVersion: template.version, sessionIndex: sessionIndex,
+                        exerciseIndex: slot.offset, week: week.weekNumber
+                    ).exerciseID
+                }
+                let indicesByExerciseID = Dictionary(grouping: indices) { workoutPrescriptions[$0].exerciseID }
+                for index in indices {
+                    let prescription = workoutPrescriptions[index]
+                    guard let matches = slotsByExerciseID[prescription.exerciseID],
+                          indicesByExerciseID[prescription.exerciseID]?.count == matches.count,
+                          let slot = matches.count == 1 ? matches.first : matches.first(where: { $0.offset == prescription.order }),
                           let replacement = programPrescription(
-                            base,
-                            sessionID: session.id,
-                            order: workoutPrescriptions[index].order,
-                            templateID: template.id,
-                            sessionIndex: session.order,
-                            exerciseIndex: workoutPrescriptions[index].order,
-                            week: week.weekNumber,
-                            method: method,
-                            trainingMaxKilograms: trainingMaxKilograms
-                          ) else { continue }
+                        slot.element,
+                        sessionID: session.id,
+                        order: prescription.order,
+                        templateID: template.id,
+                        templateVersion: template.version,
+                        sessionIndex: sessionIndex,
+                        exerciseIndex: slot.offset,
+                        week: week.weekNumber,
+                        method: method,
+                        trainingMaxKilograms: trainingMaxKilograms
+                    ) else { continue }
                     workoutPrescriptions[index].sets = replacement.sets
                     workoutPrescriptions[index].reps = replacement.reps
                     workoutPrescriptions[index].targetRIR = replacement.targetRIR
@@ -409,6 +477,22 @@ extension DemoRepository {
     func currentProgramWeek(planID: UUID, at date: Date = .now) -> WorkoutWeek? {
         let weeks = workoutWeeks.filter { $0.planID == planID }.sorted { $0.weekNumber < $1.weekNumber }
         guard !weeks.isEmpty else { return nil }
+        if let plan = workoutPlans.first(where: { $0.id == planID }), plan.queueEnabled {
+            let weekIDs = Set(weeks.map(\.id))
+            let completedSessionIDs = Set(completedWorkouts.compactMap(\.sourceSessionID))
+            let prescribedSessionIDs = Set(workoutPrescriptions.map(\.sessionID))
+            let unfinishedSessions = workoutSessions.filter {
+                weekIDs.contains($0.weekID) && $0.outcome == nil &&
+                    !completedSessionIDs.contains($0.id) && prescribedSessionIDs.contains($0.id)
+            }
+            if plan.allowsAnyOrder {
+                let unfinishedWeekIDs = Set(unfinishedSessions.map(\.weekID))
+                return weeks.first { unfinishedWeekIDs.contains($0.id) } ?? weeks.last
+            }
+            let weekIDBySessionID = Dictionary(uniqueKeysWithValues: unfinishedSessions.map { ($0.id, $0.weekID) })
+            let nextWeekID = plan.queuedSessionIDs.lazy.compactMap { weekIDBySessionID[$0] }.first
+            return weeks.first { $0.id == nextWeekID } ?? weeks.last
+        }
         guard let settings = workoutPlanProgressionSettings.first(where: { $0.planID == planID }) else { return weeks.first }
         let calendar = Calendar.current
         let start = calendar.startOfDay(for: settings.startedAt)
@@ -419,15 +503,16 @@ extension DemoRepository {
     }
 
     func duplicateWorkoutPlan(_ plan: WorkoutPlan) -> WorkoutPlan {
-        let copy = WorkoutPlan(
+        var copy = WorkoutPlan(
             id: UUID(),
             name: "\(plan.name) Copy",
             createdAt: .now,
             goal: plan.goal,
             notes: plan.notes,
-            isActive: false
+            isActive: false,
+            queueEnabled: plan.queueEnabled,
+            allowsAnyOrder: plan.allowsAnyOrder
         )
-        workoutPlans.insert(copy, at: 0)
 
         let phases = workoutPhases.filter { $0.planID == plan.id }.sorted { $0.order < $1.order }
         var phaseMap: [UUID: UUID] = [:]
@@ -454,6 +539,8 @@ extension DemoRepository {
             sessionMap[session.id] = newID
             workoutSessions.append(WorkoutSession(id: newID, weekID: newWeekID, day: session.day, name: session.name, order: session.order, notes: session.notes))
         }
+        copy.queuedSessionIDs = plan.queuedSessionIDs.compactMap { sessionMap[$0] }
+        workoutPlans.insert(copy, at: 0)
 
         let prescriptions = workoutPrescriptions.filter { sessionMap.keys.contains($0.sessionID) }.sorted { $0.order < $1.order }
         for prescription in prescriptions {
@@ -700,11 +787,14 @@ extension DemoRepository {
         workoutSessions.append(WorkoutSession(id: UUID(), weekID: week.id, day: "Monday", name: "Freestyle Workout", order: 0, notes: ""))
     }
 
+    private static let bundledProgramExercisesByID = Dictionary(uniqueKeysWithValues: MockData.trainingExerciseLibrary.map { ($0.id, $0) })
+
     func programPrescription(
         _ template: WorkoutProgramExerciseTemplate,
         sessionID: UUID,
         order: Int,
         templateID: String,
+        templateVersion: Int,
         sessionIndex: Int,
         exerciseIndex: Int,
         week: Int,
@@ -714,15 +804,18 @@ extension DemoRepository {
         let effectiveTemplate = WorkoutProgramCatalog.effectiveTemplateExercise(
             template,
             templateID: templateID,
+            templateVersion: templateVersion,
             sessionIndex: sessionIndex,
             exerciseIndex: exerciseIndex,
             week: week
         )
-        guard let exercise = (MockData.trainingExerciseLibrary + customTrainingExercises).first(where: { $0.id == effectiveTemplate.exerciseID }) else {
+        guard let exercise = Self.bundledProgramExercisesByID[effectiveTemplate.exerciseID]
+            ?? customTrainingExercises.first(where: { $0.id == effectiveTemplate.exerciseID }) else {
             return nil
         }
         let setCount = WorkoutProgramCatalog.workingSetCount(
             for: templateID,
+            templateVersion: templateVersion,
             baseSets: effectiveTemplate.sets,
             sessionIndex: sessionIndex,
             exerciseIndex: exerciseIndex,
@@ -740,6 +833,10 @@ extension DemoRepository {
         if week == 4 || week == 8 || week == 12 {
             notes = [notes, "Deload week: prioritize recovery and clean technique."].filter { !$0.isEmpty }.joined(separator: " ")
         }
+        var seen = Set([exercise.id])
+        let substitutions = effectiveTemplate.substitutionExerciseIDs.filter {
+            WorkoutProgramCatalog.selectableExerciseIDs.contains($0) && seen.insert($0).inserted
+        }
         return WorkoutExercisePrescription(
             id: UUID(),
             sessionID: sessionID,
@@ -752,7 +849,7 @@ extension DemoRepository {
             restSeconds: effectiveTemplate.restSeconds,
             order: order,
             notes: notes,
-            substitutionExerciseIDs: effectiveTemplate.substitutionExerciseIDs,
+            substitutionExerciseIDs: substitutions,
             muscleProfile: exercise.resolvedMuscleProfile,
             targetRIR: targetRIR,
             trainingMaxPercentage: percentage,

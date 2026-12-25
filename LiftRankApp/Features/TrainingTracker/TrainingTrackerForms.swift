@@ -592,96 +592,496 @@ private struct WorkoutPlanCreationReviewView: View {
     }
 }
 
-struct BodyweightEntryEditor: View {
+struct BodyweightEditorPresentation: Identifiable {
+    let ownerID: UUID
+    let draft: BodyweightEntry
+    let original: BodyweightEntry?
+
+    var id: UUID { draft.id }
+
+    init(ownerID: UUID, entries: [BodyweightEntry], currentBodyweightPounds: Double) {
+        self.ownerID = ownerID
+        let draft = BodyweightEntry.draftForToday(entries: entries, currentBodyweightPounds: currentBodyweightPounds)
+        self.draft = draft
+        original = entries.first { $0.id == draft.id }
+    }
+}
+
+struct WaistMeasurementsSection: View {
+    @EnvironmentObject private var appState: AppState
+    @State private var measurements: [WaistMeasurement] = []
+    @State private var loadedRequest: HistoryRequest?
+    @State private var historyError: String?
+    @State private var refreshID = UUID()
+    @State private var showingHistory = true
+    @State private var editor: WaistEditorPresentation?
+    @State private var editorOrigin: FocusTarget?
+    @State private var needsFocusReturn = false
+    @AccessibilityFocusState private var focusedControl: FocusTarget?
+
+    private struct HistoryRequest: Equatable {
+        var ownerID: UUID?
+        var generation: UUID
+        var ready: Bool
+        var refreshID: UUID
+    }
+
+    private enum FocusTarget: Hashable {
+        case log
+        case entry(UUID)
+    }
+
+    private var request: HistoryRequest {
+        HistoryRequest(
+            ownerID: appState.isDemoMode ? appState.currentProfile.id : appState.accountSession?.userID,
+            generation: appState.remotePresentationGeneration,
+            ready: appState.canPresentRemoteData,
+            refreshID: refreshID
+        )
+    }
+
+    var body: some View {
+        let request = request
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Waist circumference")
+                .font(LiftTypography.cardTitle)
+                .accessibilityAddTraits(.isHeader)
+            Text("Private measurements in centimeters. One entry per date.")
+                .font(.caption)
+                .foregroundStyle(Color.liftMuted)
+            if request.ownerID == nil {
+                Text("Sign in to view and log waist measurements.")
+            } else if !request.ready {
+                if let error = appState.remotePresentationError {
+                    Text(error)
+                    Button("Retry") { Task { await appState.verifyRemotePresentation() } }
+                } else {
+                    ProgressView("Checking your account…")
+                }
+            } else if loadedRequest != request {
+                ProgressView("Loading waist measurements…")
+            } else if let historyError {
+                Text(historyError)
+                Button("Retry") { refreshID = UUID() }
+            } else if let ownerID = request.ownerID {
+                Button {
+                    editorOrigin = .log
+                    editor = WaistEditorPresentation(id: UUID(), ownerID: ownerID, original: nil)
+                } label: {
+                    Label("Log waist measurement", systemImage: "plus")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(minHeight: LiftDesign.minimumTouchTarget)
+                }
+                .accessibilityIdentifier("tracker.progress.waist.log")
+                .accessibilityFocused($focusedControl, equals: .log)
+                .foregroundStyle(Color.liftAccentText)
+                if measurements.isEmpty {
+                    Text("No waist measurements yet.")
+                        .font(.caption)
+                        .foregroundStyle(Color.liftMuted)
+                } else {
+                    DisclosureGroup("Saved waist measurements (\(measurements.count))", isExpanded: $showingHistory) {
+                        ForEach(measurements) { measurement in
+                            Button {
+                                editorOrigin = .entry(measurement.id)
+                                editor = WaistEditorPresentation(id: measurement.id, ownerID: ownerID, original: measurement)
+                            } label: {
+                                Label(measurementLabel(measurement), systemImage: "pencil")
+                                    .frame(maxWidth: .infinity, minHeight: LiftDesign.minimumTouchTarget, alignment: .leading)
+                            }
+                            .accessibilityLabel("Edit waist measurement, \(measurementLabel(measurement))")
+                            .accessibilityIdentifier("tracker.progress.waist.entry.\(measurement.id.uuidString)")
+                            .accessibilityFocused($focusedControl, equals: .entry(measurement.id))
+                        }
+                    }
+                    .accessibilityIdentifier("tracker.progress.waist.history")
+                }
+            }
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .liftSurface(radius: 20)
+        .task(id: request) { await loadHistory(for: request) }
+        .onChange(of: request.ownerID) {
+            editor = nil
+            editorOrigin = nil
+            needsFocusReturn = false
+            showingHistory = true
+        }
+        .sheet(item: $editor, onDismiss: {
+            needsFocusReturn = editorOrigin != nil
+            if self.request == loadedRequest { returnFocus() }
+        }) { presentation in
+            WaistMeasurementEditor(presentation: presentation) { refreshID = UUID() }
+        }
+    }
+
+    private func measurementLabel(_ measurement: WaistMeasurement) -> String {
+        let value = measurement.centimeters.formatted(.number.precision(.fractionLength(1)))
+        let date = WaistMeasurement.date(for: measurement.measuredOn, timeZone: .gmt)
+        let day = date?.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, timeZone: .gmt)) ?? measurement.measuredOn
+        return "\(value) cm · \(day)"
+    }
+
+    private func loadHistory(for request: HistoryRequest) async {
+        guard !Task.isCancelled, request == self.request else { return }
+        loadedRequest = nil
+        historyError = nil
+        measurements = []
+        guard request.ready, let ownerID = request.ownerID else { return }
+        do {
+            let rows = try await appState.profileStore.waistMeasurements(ownerID: ownerID)
+            guard !Task.isCancelled, request == self.request else { return }
+            measurements = rows.sorted { $0.measuredOn > $1.measuredOn }
+            loadedRequest = request
+            await Task.yield()
+            if !Task.isCancelled, request == self.request { returnFocus() }
+        } catch {
+            guard !Task.isCancelled, request == self.request else { return }
+            historyError = appState.userMessage(error)
+            loadedRequest = request
+        }
+    }
+
+    private func returnFocus() {
+        guard needsFocusReturn, historyError == nil else { return }
+        if case .entry(let id) = editorOrigin, measurements.contains(where: { $0.id == id }) {
+            focusedControl = .entry(id)
+        } else {
+            focusedControl = .log
+        }
+        editorOrigin = nil
+        needsFocusReturn = false
+    }
+}
+
+private struct WaistEditorPresentation: Identifiable {
+    let id: UUID
+    let ownerID: UUID
+    let original: WaistMeasurement?
+}
+
+private struct WaistMeasurementEditor: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
-    @State private var draft: BodyweightEntry
-    @State private var showingDeleteConfirmation = false
-    private let original: BodyweightEntry
+    @Environment(\.locale) private var locale
+    @FocusState private var measurementFocused: Bool
+    @AccessibilityFocusState private var measurementAccessibilityFocused: Bool
+    @State private var date: Date
+    @State private var value: String
+    @State private var isSaving = false
+    @State private var confirmingDelete = false
     @State private var confirmingDiscard = false
-    private var hasDraftChanges: Bool { draft != original }
-    let onSave: (BodyweightEntry) -> Void
-    let onDelete: (BodyweightEntry) -> Void
+    @State private var errorMessage: String?
+    private let presentation: WaistEditorPresentation
+    private let originalDate: Date
+    private let originalValue: String
+    private let refreshHistory: () -> Void
 
-    init(entry: BodyweightEntry, onSave: @escaping (BodyweightEntry) -> Void, onDelete: @escaping (BodyweightEntry) -> Void) {
-        original = entry
-        _draft = State(initialValue: entry)
-        self.onSave = onSave
-        self.onDelete = onDelete
+    init(presentation: WaistEditorPresentation, refreshHistory: @escaping () -> Void) {
+        self.presentation = presentation
+        self.refreshHistory = refreshHistory
+        let day = presentation.original?.measuredOn ?? WaistMeasurement.day(for: .now)
+        let date = WaistMeasurement.date(for: day, timeZone: .gmt) ?? .now
+        let value = presentation.original?.centimeters.formatted(.number.precision(.fractionLength(1))) ?? ""
+        originalDate = date
+        originalValue = value
+        _date = State(initialValue: date)
+        _value = State(initialValue: value)
+    }
+
+    private var sameOwner: Bool {
+        appState.currentProfile.id == presentation.ownerID &&
+            (appState.isDemoMode || appState.accountSession?.userID == presentation.ownerID)
+    }
+    private var canEdit: Bool { sameOwner && appState.canPresentRemoteData }
+    private var changed: Bool { date != originalDate || value != originalValue }
+    private var parsedTenths: Int? {
+        WaistMeasurement.tenths(from: value, locale: locale)
     }
 
     var body: some View {
         NavigationStack {
             AppBackground {
-                ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    DatePicker("Measurement date", selection: $draft.targetDate, in: ...Date.now, displayedComponents: .date)
-                        .tint(Color.liftAccentText)
-                    if !appState.bodyweightEntries.contains(where: { $0.id == draft.id }), draft.actual != nil {
-                        Text("From profile · confirm your measurement")
-                            .font(.caption).foregroundStyle(Color.liftMuted)
+                if canEdit {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("Waist (cm)").font(.subheadline.weight(.semibold))
+                            TextField("Enter waist measurement", text: $value)
+                                .keyboardType(.decimalPad)
+                                .textFieldStyle(.roundedBorder)
+                                .accessibilityLabel("Waist in centimeters")
+                                .accessibilityIdentifier("waist.measurement.value")
+                                .focused($measurementFocused)
+                                .accessibilityFocused($measurementAccessibilityFocused)
+                            Text("Enter 1–300 cm with up to one decimal place.")
+                                .font(.caption).foregroundStyle(Color.liftMuted)
+                            let today = WaistMeasurement.date(for: WaistMeasurement.day(for: .now), timeZone: .gmt) ?? .now
+                            DatePicker("Measurement date", selection: $date, in: ...max(today, originalDate), displayedComponents: .date)
+                                .environment(\.calendar, Calendar(identifier: .gregorian))
+                                .environment(\.timeZone, .gmt)
+                            if isSaving { ProgressView() }
+                        }
+                        .padding(18)
                     }
-                    OptionalNumericInputField(
-                        title: "Bodyweight (required)",
-                        value: displayedBodyweight,
-                        unit: appState.currentProfile.preferredUnit.shortLabel,
-                        placeholder: "Enter weight"
-                    )
-
-                    VStack(alignment: .leading, spacing: 7) {
-                        Text("Notes")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.liftMuted)
-                        TextField("Optional notes", text: $draft.notes, axis: .vertical)
-                            .lineLimit(3...5)
-                            .textFieldStyle(.plain)
-                            .padding(12)
-                            .background(Color.liftField)
-                            .clipShape(RoundedRectangle(cornerRadius: LiftDesign.controlRadius, style: .continuous))
+                    .scrollDismissesKeyboard(.interactively)
+                    .disabled(isSaving)
+                    .task {
+                        measurementFocused = true
+                        measurementAccessibilityFocused = true
                     }
-
-                    Spacer()
+                } else if sameOwner {
+                    if let error = appState.remotePresentationError {
+                        LiftEmptyState(
+                            title: "Waist measurement unavailable", message: error, symbolName: "wifi.exclamationmark",
+                            actionTitle: "Retry", action: { Task { await appState.verifyRemotePresentation() } }
+                        )
+                    } else {
+                        ProgressView("Checking your account…")
+                    }
                 }
-                .padding(18)
-                }
-                .scrollDismissesKeyboard(.interactively)
             }
-            .navigationTitle(appState.bodyweightEntries.contains(where: { $0.id == draft.id }) ? "Edit bodyweight" : "Log bodyweight")
+            .navigationTitle(presentation.original == nil ? "Log waist measurement" : "Edit waist measurement")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
-                        if hasDraftChanges { confirmingDiscard = true } else { dismiss() }
+                        if changed { confirmingDiscard = true } else { dismiss() }
                     }
-                }
-                if appState.bodyweightEntries.contains(where: { $0.id == draft.id }) {
-                    ToolbarItem(placement: .bottomBar) {
-                        Button("Delete Entry", role: .destructive) { showingDeleteConfirmation = true }
-                    }
+                    .disabled(isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        onSave(draft)
-                        dismiss()
+                        guard let parsedTenths else { return }
+                        let measurement = WaistMeasurement(
+                            id: presentation.id, ownerID: presentation.ownerID,
+                            measuredOn: WaistMeasurement.day(for: date, timeZone: .gmt),
+                            tenthsOfCentimeter: parsedTenths
+                        )
+                        performMutation {
+                            try await appState.profileStore.saveWaistMeasurement(
+                                measurement, original: presentation.original, ownerID: presentation.ownerID
+                            )
+                        }
                     }
-                    .fontWeight(.bold)
-                    .foregroundStyle(Color.liftAccentText)
-                    .disabled((draft.actual ?? 0) <= 0)
+                    .disabled(!canEdit || isSaving || parsedTenths == nil)
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") { measurementFocused = false }
+                }
+                if presentation.original != nil {
+                    ToolbarItem(placement: .bottomBar) {
+                        Button("Remove measurement", role: .destructive) { confirmingDelete = true }
+                            .disabled(!canEdit || isSaving)
+                    }
+                }
+            }
+            .confirmationDialog("Remove this waist measurement?", isPresented: $confirmingDelete, titleVisibility: .visible) {
+                Button("Remove permanently", role: .destructive) {
+                    guard let original = presentation.original else { return }
+                    performMutation {
+                        try await appState.profileStore.deleteWaistMeasurement(original, ownerID: presentation.ownerID)
+                    }
+                }
+            }
+            .alert("Couldn’t update waist measurement", isPresented: Binding(
+                get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } }
+            )) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(errorMessage ?? "")
+            }
+            .alert("Discard changes?", isPresented: $confirmingDiscard) {
+                Button("Discard changes", role: .destructive) { dismiss() }
+                Button("Keep editing", role: .cancel) {}
+            }
+        }
+        .interactiveDismissDisabled(changed || isSaving)
+        .onChange(of: sameOwner) { if !sameOwner { dismiss() } }
+    }
+
+    private func performMutation(_ action: @escaping @MainActor () async throws -> Void) {
+        guard canEdit, !isSaving else { return }
+        let generation = appState.remotePresentationGeneration
+        isSaving = true
+        Task {
+            defer { isSaving = false }
+            do {
+                try await action()
+                guard sameOwner, appState.remotePresentationGeneration == generation else { return }
+                refreshHistory()
+                dismiss()
+            } catch {
+                guard sameOwner, appState.remotePresentationGeneration == generation else { return }
+                if error is WaistMeasurementConflict { refreshHistory() }
+                errorMessage = appState.userMessage(error)
+            }
+        }
+    }
+}
+
+struct BodyweightEntryEditor: View {
+    @EnvironmentObject private var appState: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft: BodyweightEntry
+    @State private var showingDeleteConfirmation = false
+    @State private var original: BodyweightEntry?
+    @State private var ownerID: UUID
+    @State private var confirmingDiscard = false
+    @State private var isSaving = false
+    @State private var errorMessage: String?
+    @State private var savedTitle: String?
+    private let initialDraft: BodyweightEntry
+    private var hasDraftChanges: Bool { draft != initialDraft }
+    private var historyRefreshPending: Bool { appState.pendingBodyweightRefreshOwnerID == ownerID }
+
+    init(presentation: BodyweightEditorPresentation) {
+        initialDraft = presentation.draft
+        _draft = State(initialValue: presentation.draft)
+        _original = State(initialValue: presentation.original)
+        _ownerID = State(initialValue: presentation.ownerID)
+    }
+
+    var body: some View {
+        NavigationStack {
+            AppBackground {
+                if appState.currentProfile.id != ownerID {
+                    Color.clear
+                } else if let savedTitle {
+                    ScrollView {
+                        LiftEmptyState(
+                            title: savedTitle,
+                            message: historyRefreshPending
+                                ? "Your history hasn’t refreshed yet. Retry to load the latest measurements."
+                                : "Your bodyweight history is up to date.",
+                            symbolName: "checkmark.circle.fill",
+                            actionTitle: historyRefreshPending ? "Refresh history" : nil,
+                            action: retryHistoryRefresh
+                        )
+                        .padding(18)
+                        .disabled(isSaving)
+                    }
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            DatePicker("Measurement date", selection: $draft.targetDate, in: ...Date.now, displayedComponents: .date)
+                                .tint(Color.liftAccentText)
+                            if original == nil, draft.actual != nil {
+                                Text("From profile · confirm your measurement")
+                                    .font(.caption).foregroundStyle(Color.liftMuted)
+                            }
+                            OptionalNumericInputField(
+                                title: "Bodyweight (required)",
+                                value: displayedBodyweight,
+                                unit: appState.currentProfile.preferredUnit.shortLabel,
+                                placeholder: "Enter weight"
+                            )
+
+                            VStack(alignment: .leading, spacing: 7) {
+                                Text("Notes")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Color.liftMuted)
+                                TextField("Optional notes", text: $draft.notes, axis: .vertical)
+                                    .lineLimit(3...5)
+                                    .textFieldStyle(.plain)
+                                    .padding(12)
+                                    .background(Color.liftField)
+                                    .clipShape(RoundedRectangle(cornerRadius: LiftDesign.controlRadius, style: .continuous))
+                            }
+
+                            Spacer()
+                        }
+                        .padding(18)
+                    }
+                    .scrollDismissesKeyboard(.interactively)
+                    .disabled(isSaving)
+                }
+            }
+            .navigationTitle(savedTitle == nil ? (original != nil ? "Edit bodyweight" : "Log bodyweight") : "Bodyweight")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if savedTitle != nil {
+                    ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+                } else {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") {
+                            if hasDraftChanges { confirmingDiscard = true } else { dismiss() }
+                        }
+                        .disabled(isSaving)
+                    }
+                    if original != nil {
+                        ToolbarItem(placement: .bottomBar) {
+                            Button("Delete Entry", role: .destructive) { showingDeleteConfirmation = true }
+                                .disabled(isSaving || appState.currentProfile.id != ownerID)
+                        }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Save") {
+                            let entry = draft
+                            let previous = original
+                            let owner = ownerID
+                            performMutation(savedTitle: "Bodyweight saved") {
+                                try await appState.saveBodyweight(entry, original: previous, ownerID: owner)
+                            }
+                        }
+                        .fontWeight(.bold)
+                        .foregroundStyle(Color.liftAccentText)
+                        .disabled((draft.actual ?? 0) <= 0 || isSaving || appState.currentProfile.id != ownerID)
+                    }
                 }
             }
             .confirmationDialog("Delete this bodyweight entry?", isPresented: $showingDeleteConfirmation, titleVisibility: .visible) {
                 Button("Delete Entry", role: .destructive) {
-                    onDelete(draft)
-                    dismiss()
+                    guard let original else { return }
+                    let owner = ownerID
+                    performMutation(savedTitle: "Bodyweight entry removed") {
+                        try await appState.deleteBodyweight(original, ownerID: owner)
+                    }
                 }
             } message: {
                 Text("This removes the measurement from your progress history.")
             }
         }
-        .interactiveDismissDisabled(hasDraftChanges)
+        .interactiveDismissDisabled((savedTitle == nil && hasDraftChanges) || isSaving)
+        .onChange(of: appState.currentProfile.id, initial: true) { _, currentOwner in
+            if currentOwner != ownerID { dismiss() }
+        }
+        .alert("Couldn’t update bodyweight", isPresented: Binding(
+            get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(errorMessage ?? "")
+        }
         .alert("Discard changes?", isPresented: $confirmingDiscard) {
             Button("Discard changes", role: .destructive) { dismiss() }
             Button("Keep editing", role: .cancel) {}
+        }
+    }
+
+    private func performMutation(savedTitle title: String, _ action: @escaping @MainActor () async throws -> Void) {
+        guard !isSaving, savedTitle == nil, appState.currentProfile.id == ownerID else { return }
+        isSaving = true
+        Task {
+            defer { isSaving = false }
+            do {
+                try await action()
+                guard appState.currentProfile.id == ownerID else { return }
+                if historyRefreshPending { savedTitle = title }
+                else { dismiss() }
+            } catch {
+                if appState.currentProfile.id == ownerID { errorMessage = appState.userMessage(error) }
+            }
+        }
+    }
+
+    private func retryHistoryRefresh() {
+        guard !isSaving, historyRefreshPending, appState.currentProfile.id == ownerID else { return }
+        isSaving = true
+        Task {
+            defer { isSaving = false }
+            await appState.retryPendingBodyweightRefresh(for: ownerID)
         }
     }
 

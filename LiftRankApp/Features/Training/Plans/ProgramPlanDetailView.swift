@@ -87,6 +87,7 @@ struct ProgramPlanDetailView: View {
                 Text("Notes").tag("Notes")
             }
             .pickerStyle(.segmented)
+            .tint(Color.liftControlTint)
 
             if detailTab == "Overview", let selectedWeek {
                 DisclosureGroup("Phase details") {
@@ -293,12 +294,7 @@ struct ProgramPlanDetailView: View {
             .disabled(selectedWeekPosition == nil || selectedWeekPosition == weeks.count - 1)
             .accessibilityLabel("Next week")
         }
-        .background(Color.liftCard)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(Color.liftOverlay, lineWidth: 1)
-        }
+        .liftSurface()
         }
     }
 
@@ -421,7 +417,8 @@ struct ProgramPlanDetailView: View {
                                     .frame(width: 20)
                                 Text(session.name)
                                     .font(.caption)
-                                    .lineLimit(1)
+                                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                                    .fixedSize(horizontal: false, vertical: true)
                                 Spacer()
                                 Button {
                                     var ids = appState.selectedPlanQueuedSessions.map(\.id)
@@ -493,6 +490,63 @@ struct ProgramPlanDetailView: View {
                             Text("\(dates.lowerBound.formatted(date: .abbreviated, time: .omitted)) – \(dates.upperBound.formatted(date: .abbreviated, time: .omitted))")
                                 .font(.caption).foregroundStyle(Color.liftMuted)
                         }
+                        if let nextSession {
+                            let hasSavedSession = appState.isCompletedPlanSession(nextSession)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Next in selected week")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Color.liftAccentText)
+                                Text(nextSession.name)
+                                    .font(LiftTypography.cardTitle)
+                                Button {
+                                    if appState.isCompletedPlanSession(nextSession) { detailTab = "Weeks" }
+                                    else { selectedSessionToRun = nextSession }
+                                } label: {
+                                    Label(hasSavedSession ? "Review saved sessions & remaining sets" : "Start next workout", systemImage: "play.fill")
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .buttonStyle(LiftCompactProminentButtonStyle())
+                                .accessibilityLabel(hasSavedSession ? "Review saved sessions & remaining sets" : "Start next workout: \(nextSession.name)")
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            Divider()
+                        } else if planIsComplete {
+                            Label("Program complete", systemImage: "checkmark.seal.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color.liftGreen)
+                            Button {
+                                let nextWeek = appState.addWeekToSelectedPlan()
+                                selectedWeekID = nextWeek.id
+                                detailTab = "Weeks"
+                            } label: {
+                                Label("Add next week", systemImage: "calendar.badge.plus")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(minHeight: LiftDesign.minimumTouchTarget)
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Color.liftAccentText)
+                            .disabled(appState.activeWorkout != nil)
+                        } else if let nextIncompleteWeek, nextIncompleteWeek.id != selectedWeek.id {
+                            Button {
+                                selectedWeekID = nextIncompleteWeek.id
+                                detailTab = "Weeks"
+                            } label: {
+                                Label("Review unfinished week: \(nextIncompleteWeek.title)", systemImage: "arrow.uturn.backward.circle")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(maxWidth: .infinity, minHeight: LiftDesign.minimumTouchTarget, alignment: .leading)
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Color.liftAccentText)
+                        } else if !plannedSessions.isEmpty && completedSessions.count == plannedSessions.count {
+                            Label("Every workout this week has all planned sets completed", systemImage: "checkmark.circle.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color.liftGreen)
+                        } else if !plannedSessions.isEmpty {
+                            Button("Choose a workout") { detailTab = "Weeks" }
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color.liftAccentText)
+                                .frame(minHeight: LiftDesign.minimumTouchTarget)
+                        }
                         if !plannedSessions.isEmpty {
                             Text("\(completedSessions.count) of \(plannedSessions.count) workouts have all planned sets completed")
                                 .foregroundStyle(Color.liftMuted)
@@ -508,56 +562,10 @@ struct ProgramPlanDetailView: View {
                                 ? 0
                                 : min(1, Double(presentation.completedSetCount) / Double(presentation.plannedSetCount))
                         )
-                            .tint(Color.liftGreen)
+                        .tint(Color.liftControlTint)
                         Text("Planned-set progress. Shorter saved workouts are recorded attempts; full-workout completion requires every planned set.")
                             .font(.caption)
                             .foregroundStyle(Color.liftMuted)
-                        if let nextSession {
-                            Button {
-                                if appState.isCompletedPlanSession(nextSession) { detailTab = "Weeks" }
-                                else { selectedSessionToRun = nextSession }
-                            } label: {
-                                Label(appState.isCompletedPlanSession(nextSession) ? "Review saved sessions & remaining sets" : "Start next workout: \(nextSession.name)", systemImage: "play.circle.fill")
-                                    .font(.subheadline.weight(.semibold))
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(Color.liftAccentText)
-                        } else if planIsComplete {
-                            Label("Program complete", systemImage: "checkmark.seal.fill")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(Color.liftGreen)
-                            Button {
-                                let nextWeek = appState.addWeekToSelectedPlan()
-                                selectedWeekID = nextWeek.id
-                                detailTab = "Weeks"
-                            } label: {
-                                Label("Add next week", systemImage: "calendar.badge.plus")
-                                    .font(.subheadline.weight(.semibold))
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(Color.liftAccentText)
-                            .disabled(appState.activeWorkout != nil)
-                        } else if let nextIncompleteWeek, nextIncompleteWeek.id != selectedWeek.id {
-                            Button {
-                                selectedWeekID = nextIncompleteWeek.id
-                                detailTab = "Weeks"
-                            } label: {
-                                Label("Review unfinished week: \(nextIncompleteWeek.title)", systemImage: "arrow.uturn.backward.circle")
-                                    .font(.subheadline.weight(.semibold))
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(Color.liftAccentText)
-                        } else if !plannedSessions.isEmpty && completedSessions.count == plannedSessions.count {
-                            Label("Every workout this week has all planned sets completed", systemImage: "checkmark.circle.fill")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(Color.liftGreen)
-                        } else if !plannedSessions.isEmpty {
-                            Button("Choose a workout") { detailTab = "Weeks" }
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(Color.liftAccentText)
-                        }
                         if let progression {
                             Label("Progression: \(progression.rawValue)", systemImage: "chart.line.uptrend.xyaxis")
                                 .font(.caption)

@@ -141,3 +141,103 @@ final class PersistentWorkoutState {
         self.payload = payload
     }
 }
+
+struct WorkoutPlanProgress {
+    let plannedSets: Int
+    let matchedSets: Int
+    let extraSets: Int
+    let unmetTargets: [String]
+    var isComplete: Bool { plannedSets > 0 && unmetTargets.isEmpty }
+
+    init(prescriptions: [WorkoutExercisePrescription], exercises: [WorkoutExerciseSnapshot], sets: [WorkoutSetLog]) {
+        let workingSets = sets.filter { $0.isComplete && !$0.isWarmup }
+        var matched = 0
+        var unmet: [String] = []
+        for prescription in prescriptions {
+            let ids = Set(exercises.filter { $0.sourcePrescriptionID == prescription.id }.map(\.id))
+            let count = workingSets.filter { ids.contains($0.prescriptionID) }.count
+            matched += min(count, prescription.sets)
+            if count < prescription.sets {
+                unmet.append("\(prescription.exerciseName): \(count)/\(prescription.sets) sets")
+            }
+        }
+        plannedSets = prescriptions.reduce(0) { $0 + $1.sets }
+        matchedSets = matched
+        extraSets = max(0, workingSets.count - matched)
+        unmetTargets = unmet
+    }
+}
+
+struct WorkoutComparison {
+    struct Entry: Identifiable {
+        let id: UUID
+        let name: String
+        let setup: String?
+        let currentVolumeKilograms: Double
+        let previousVolumeKilograms: Double?
+        let currentSets: Int
+        let previousSets: Int
+        let exclusionReason: String?
+    }
+
+    private struct Key: Hashable {
+        let exerciseID: String
+        let setup: MachineLoadType?
+    }
+
+    let entries: [Entry]
+    let added: [String]
+    let omitted: [String]
+    let previousOnly: [String]
+    var matchedCount: Int { entries.filter { $0.exclusionReason == nil }.count }
+
+    init(exercises: [WorkoutExerciseSnapshot], sets: [WorkoutSetLog], previous: CompletedWorkout,
+         catalog: [TrainingExerciseCatalogItem]) {
+        let currentSets = sets.filter { $0.isComplete && !$0.isWarmup }
+        let priorSets = previous.completedWorkingSets
+        let currentIDs = Set(currentSets.map(\.prescriptionID))
+        let previousIDs = Set(priorSets.map(\.prescriptionID))
+        let currentGroups = Dictionary(grouping: exercises.filter { currentIDs.contains($0.id) }) {
+            Key(exerciseID: $0.exerciseID, setup: $0.machineLoadType)
+        }
+        let previousGroups = Dictionary(grouping: previous.exercises.filter { previousIDs.contains($0.id) }) {
+            Key(exerciseID: $0.exerciseID, setup: $0.machineLoadType)
+        }
+        let currentExerciseIDs = Set(currentGroups.keys.map(\.exerciseID))
+        let previousExerciseIDs = Set(previousGroups.keys.map(\.exerciseID))
+        added = Set(exercises.filter { currentIDs.contains($0.id) && !previousExerciseIDs.contains($0.exerciseID) }.map(\.exerciseName)).sorted()
+        omitted = Set(previous.exercises.filter { previousIDs.contains($0.id) && !currentExerciseIDs.contains($0.exerciseID) }.map(\.exerciseName)).sorted()
+        entries = currentGroups.compactMap { key, group -> Entry? in
+            guard let exercise = group.min(by: { $0.order < $1.order }) else { return nil }
+            let ids = Set(group.map(\.id))
+            let priorIDs = Set((previousGroups[key] ?? []).map(\.id))
+            let logged = currentSets.filter { ids.contains($0.prescriptionID) }
+            let prior = priorSets.filter { priorIDs.contains($0.prescriptionID) }
+            let tracking = exercise.trackingType ?? catalog.first { $0.id == exercise.exerciseID }?.trackingType ?? "Weight + Reps"
+            let isMachine = MachineLoadType.applies(to: exercise.equipment, trackingType: tracking)
+            let reason: String?
+            if ExerciseTrackingKind(tracking) != .weightReps {
+                reason = "Volume comparison does not apply to this tracking type."
+            } else if isMachine && (exercise.machineLoadType == nil || exercise.machineLoadType == .other) {
+                reason = "Machine setup is not specific enough to compare."
+            } else if prior.isEmpty {
+                reason = previousGroups.keys.contains { $0.exerciseID == exercise.exerciseID }
+                    ? "Previous workout used a different or unrecorded setup."
+                    : "Added or substituted exercise; no logged match in the previous workout."
+            } else {
+                reason = nil
+            }
+            return Entry(id: exercise.id, name: exercise.exerciseName,
+                         setup: isMachine ? (exercise.machineLoadType?.rawValue ?? "Setup not recorded") : nil,
+                         currentVolumeKilograms: logged.reduce(0) { $0 + $1.volume(in: .kilograms) },
+                         previousVolumeKilograms: reason == nil ? prior.reduce(0) { $0 + $1.volume(in: .kilograms) } : nil,
+                         currentSets: logged.count, previousSets: prior.count, exclusionReason: reason)
+        }.sorted { lhs, rhs in
+            (exercises.firstIndex { $0.id == lhs.id } ?? 0) < (exercises.firstIndex { $0.id == rhs.id } ?? 0)
+        }
+        previousOnly = previousGroups.filter { currentGroups[$0.key] == nil }.values.compactMap { group in
+            guard let exercise = group.first else { return nil }
+            return exercise.exerciseName + (exercise.machineLoadType.map { " · \($0.rawValue)" } ?? "")
+        }.sorted()
+    }
+}

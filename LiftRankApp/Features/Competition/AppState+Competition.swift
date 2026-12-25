@@ -2,6 +2,15 @@ import Foundation
 
 @MainActor
 extension AppState {
+    func publicTotalRank(for athleteID: UUID) async throws -> Int? {
+        let viewer = currentProfile.id
+        let generation = remotePresentationGeneration
+        let board = try await serviceContainer.leaderboards.verifiedTotalStandings(viewerID: viewer)
+        guard viewer == currentProfile.id, generation == remotePresentationGeneration,
+              !isBlocked(athleteID), !Task.isCancelled else { throw CancellationError() }
+        return board.first { $0.id == athleteID }?.rank
+    }
+
     var powerliftingTotal: Double {
         competitionStore.powerliftingTotal
     }
@@ -87,7 +96,7 @@ extension AppState {
         competitionStore.normalizeFilters()
     }
 
-    func submitLift(exercise: Exercise, weight: Double, unit: UnitSystem, reps: Int, isActual: Bool, bodyweight: Double, date: Date, gymID: UUID?, equipment: EquipmentType, visibility: LiftVisibility, videoURL: URL?, caption: String, requestVerification: Bool) async -> LiftSubmission? {
+    func submitLift(exercise: Exercise, weight: Double, unit: UnitSystem, reps: Int, isActual: Bool, bodyweight: Double, date: Date, gymID: UUID?, equipment: EquipmentType, visibility: LiftVisibility, videoURL: URL?, caption: String, requestVerification: Bool, reservedSubmissionID: UUID? = nil) async -> LiftSubmission? {
         guard CommunityContentPolicy.allows(caption) else {
             accountMessage = CommunityContentPolicy.rejectionMessage
             Haptics.warning()
@@ -106,7 +115,8 @@ extension AppState {
             visibility: visibility,
             videoURL: videoURL,
             caption: caption,
-            requestVerification: requestVerification
+            requestVerification: requestVerification,
+            reservedSubmissionID: reservedSubmissionID
         )
         if submission == nil {
             accountMessage = "The lift could not be submitted. Check your connection, then try again."

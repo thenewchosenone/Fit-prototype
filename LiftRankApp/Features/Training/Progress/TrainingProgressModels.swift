@@ -10,14 +10,131 @@ struct ExerciseProgressPoint: Identifiable, Equatable {
     var targetReps: String? = nil
 }
 
-struct RepRangeProgressionSummary: Identifiable, Equatable {
-    var id: UUID { workoutID }
-    let workoutID: UUID
+struct ExerciseWorkoutPerformance {
+    let workout: CompletedWorkout
+    let exercise: WorkoutExerciseSnapshot
+    let sets: [WorkoutSetLog]
+    let trackingKind: ExerciseTrackingKind
+
+    var completedSets: [WorkoutSetLog] { sets.filter(\.isComplete) }
+
+    var estimatedOneRepMaxKilograms: Double? {
+        guard trackingKind == .weightReps else { return nil }
+        return completedSets.compactMap { set -> Double? in
+            guard let reps = set.reps, (1...10).contains(reps),
+                  let weight = set.weight, weight.isFinite, weight > 0 else { return nil }
+            return RankingCalculator.epleyOneRepMax(
+                weight: MeasurementFormatting.normalizeToKilograms(weight, unit: set.recordedUnit),
+                repetitions: reps
+            )
+        }.max()
+    }
+
+    var prescribedReps: ClosedRange<Int>? {
+        ExerciseProgressSeries.repRangeBounds(exercise.targetReps)
+    }
+
+    func matchesPrescription(of other: Self) -> Bool {
+        let sameSession = workout.sourceSessionID != nil && workout.sourceSessionID == other.workout.sourceSessionID
+        let sameWorkout = workout.name == other.workout.name && workout.sourcePlanID == other.workout.sourcePlanID
+        return (sameSession || sameWorkout) && exercise.exerciseID == other.exercise.exerciseID
+            && trackingKind == other.trackingKind && exercise.machineLoadType == other.exercise.machineLoadType
+            && exercise.targetSets == other.exercise.targetSets && prescribedReps != nil && prescribedReps == other.prescribedReps
+    }
+
+    func change(from previous: Self) -> ExercisePerformanceChange {
+        let before = previous.completedSets
+        let after = completedSets
+        let pairs = Array(zip(before, after))
+        guard trackingKind == previous.trackingKind, exercise.exerciseID == previous.exercise.exerciseID,
+              exercise.machineLoadType == previous.exercise.machineLoadType,
+              !before.isEmpty, before.count == after.count,
+              previous.hasCompleteSequence(before), hasCompleteSequence(after),
+              pairs.allSatisfy({ ($0.reps ?? 0) > 0 && ($1.reps ?? 0) > 0 })
+        else { return .differentSets }
+
+        var loadChanges: [Double] = []
+        if trackingKind == .weightReps {
+            for (old, new) in pairs {
+                guard let oldWeight = old.weight, oldWeight.isFinite, oldWeight >= 0,
+                      let newWeight = new.weight, newWeight.isFinite, newWeight >= 0 else { return .differentSets }
+                let change = MeasurementFormatting.normalizeToKilograms(newWeight, unit: new.recordedUnit)
+                    - MeasurementFormatting.normalizeToKilograms(oldWeight, unit: old.recordedUnit)
+                loadChanges.append(abs(change) < 0.01 ? 0 : change)
+            }
+        }
+        let repChanges = pairs.map { ($1.reps ?? 0) - ($0.reps ?? 0) }
+        if loadChanges.allSatisfy({ $0 == 0 }) {
+            return .reps(repChanges.reduce(0, +), atSameLoad: trackingKind == .weightReps)
+        }
+        if loadChanges.allSatisfy({ $0 >= 0 }), repChanges.allSatisfy({ $0 >= 0 }) {
+            return .higherLoad(sameReps: repChanges.allSatisfy { $0 == 0 })
+        }
+        if loadChanges.allSatisfy({ $0 <= 0 }), repChanges.allSatisfy({ $0 <= 0 }) {
+            return .lowerLoad(sameReps: repChanges.allSatisfy { $0 == 0 })
+        }
+        return .differentSets
+    }
+
+    func effortComparison(with previous: Self) -> String {
+        let before = previous.completedSets
+        let after = completedSets
+        let efforts = (before + after).compactMap(\.rpe).filter { (1...10).contains($0) }
+        guard efforts.count == before.count + after.count else { return "RPE incomplete or unrecorded" }
+        guard !before.isEmpty, before.count == after.count,
+              previous.hasCompleteSequence(before), hasCompleteSequence(after) else { return "RPE recorded for different sets" }
+        return zip(before, after).allSatisfy { abs(($0.rpe ?? 0) - ($1.rpe ?? 0)) <= 1 }
+            ? "Similar recorded RPE" : "Different recorded RPE"
+    }
+
+    private func hasCompleteSequence(_ completed: [WorkoutSetLog]) -> Bool {
+        sets.allSatisfy(\.isComplete) && completed.count >= exercise.targetSets
+            && Set(completed.map(\.setNumber)).count == completed.count
+    }
+}
+
+extension Array where Element == ExerciseWorkoutPerformance {
+    var periodComparison: (earlier: Element, latest: Element)? {
+        let calendar = Calendar.current
+        guard let first, let last,
+              !calendar.isDate(first.workout.completedAt, inSameDayAs: last.workout.completedAt),
+              let earlier = self.last(where: { calendar.isDate(first.workout.completedAt, inSameDayAs: $0.workout.completedAt) })
+        else { return nil }
+        return (earlier, last)
+    }
+}
+
+enum ExercisePerformanceChange: Equatable {
+    case reps(Int, atSameLoad: Bool)
+    case higherLoad(sameReps: Bool)
+    case lowerLoad(sameReps: Bool)
+    case differentSets
+
+    var title: String {
+        switch self {
+        case .reps(let change, _) where change > 0: "+\(change) reps"
+        case .reps(let change, _) where change < 0: "\(change) reps"
+        case .reps: "Same total reps"
+        case .higherLoad: "Higher load"
+        case .lowerLoad: "Lower load"
+        case .differentSets: "Review sets"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .reps(_, let atSameLoad): atSameLoad ? "At matching loads" : "Total across working sets"
+        case .higherLoad(let sameReps): sameReps ? "Same reps set by set" : "Reps held or increased"
+        case .lowerLoad(let sameReps): sameReps ? "Same reps set by set" : "Reps held or decreased"
+        case .differentSets: "Set results differ"
+        }
+    }
+}
+
+struct TierHistoryPoint: Identifiable {
+    var id: Date { date }
     let date: Date
-    let targetReps: String
-    let inRangeSetCount: Int
-    let totalSetCount: Int
-    let bestInRangeWeight: Double?
+    let kg: Double
 }
 
 struct WeeklyPoint: Identifiable, Equatable {
@@ -25,6 +142,7 @@ struct WeeklyPoint: Identifiable, Equatable {
     let date: Date
     let day: String
     let count: Int
+    let volume: Double
 }
 
 struct HomeWeeklySummary: Equatable {
@@ -74,6 +192,12 @@ struct MuscleTrainingContribution: Identifiable {
     let sets: [WorkoutSetLog]
     let isPrimary: Bool
     let trackingKind: ExerciseTrackingKind
+}
+
+struct PlannedMuscleWorkload {
+    var plannedSets = 0
+    var completedSets = 0
+    var trainingDays = Set<Date>()
 }
 
 struct CompletedWorkoutPresentation {
@@ -149,49 +273,17 @@ enum ExerciseProgressSeries {
         return RankingCalculator.epleyOneRepMax(weight: kilograms, repetitions: point.reps)
     }
 
-    static func repRangeProgressions(from points: [ExerciseProgressPoint]) -> [RepRangeProgressionSummary] {
-        Dictionary(grouping: points.compactMap { point -> (UUID, ExerciseProgressPoint)? in
-            guard let workoutID = point.workoutID,
-                  let targetReps = point.targetReps,
-                  repRangeBounds(targetReps) != nil else { return nil }
-            return (workoutID, point)
-        }, by: \.0)
-        .compactMap { workoutID, entries in
-            let reps = Set(entries.compactMap { normalizedRepTarget($0.1.targetReps) })
-            guard reps.count == 1,
-                  let target = entries.first?.1.targetReps,
-                  let bounds = repRangeBounds(target) else { return nil }
-            let inRange = entries.map(\.1).filter { (bounds.lower...bounds.upper).contains($0.reps) }
-            return RepRangeProgressionSummary(
-                workoutID: workoutID,
-                date: entries.map(\.1.date).max() ?? .distantPast,
-                targetReps: target,
-                inRangeSetCount: inRange.count,
-                totalSetCount: entries.count,
-                bestInRangeWeight: inRange.map(\.weight).max()
-            )
-        }
-        .sorted { $0.date < $1.date }
-    }
-
-    private static func normalizedRepTarget(_ target: String?) -> String? {
-        target?.replacingOccurrences(of: "–", with: "-")
-            .split(whereSeparator: \.isWhitespace)
-            .joined(separator: " ")
-            .lowercased()
-    }
-
-    private static func repRangeBounds(_ target: String) -> (lower: Int, upper: Int)? {
+    static func repRangeBounds(_ target: String) -> ClosedRange<Int>? {
         let normalizedTarget = target.replacingOccurrences(of: "–", with: "-")
         let components = normalizedTarget.split(separator: "/", omittingEmptySubsequences: false)
         guard components.count <= 2,
               components.count == 1 || !components[1].trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
         let bounds = components[0].split(separator: "-", omittingEmptySubsequences: false)
-        guard bounds.count == 2,
-              let lower = Int(bounds[0].trimmingCharacters(in: .whitespaces)),
-              let upper = Int(bounds[1].trimmingCharacters(in: .whitespaces)),
+        guard let first = bounds.first,
+              let lower = Int(first.trimmingCharacters(in: .whitespaces)), bounds.count <= 2,
+              let upper = Int((bounds.last ?? first).trimmingCharacters(in: .whitespaces)),
               lower > 0, upper >= lower else { return nil }
-        return (lower, upper)
+        return lower...upper
     }
 }
 

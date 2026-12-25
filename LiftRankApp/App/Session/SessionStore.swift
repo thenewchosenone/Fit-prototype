@@ -4,7 +4,11 @@ import Foundation
 @MainActor
 final class SessionStore: ObservableObject {
     @Published private(set) var status: AccountStatus
-    @Published private(set) var session: AccountSession?
+    @Published private(set) var session: AccountSession? {
+        didSet {
+            if oldValue != session { accountGeneration &+= 1 }
+        }
+    }
     @Published private(set) var isOperationInProgress = false
     @Published var message: String?
     @Published private(set) var outstandingLegalDocuments: [LegalDocument] = []
@@ -12,6 +16,8 @@ final class SessionStore: ObservableObject {
     private var authenticationService: (any AuthenticationService)?
     private var legalAcceptanceService: (any LegalAcceptanceService)?
     private var accountDeletionService: (any AccountDeletionService)?
+    private(set) var accountGeneration = 0
+    private var restoreRequestID: UUID?
 
     init(
         status: AccountStatus = .restoring,
@@ -45,13 +51,28 @@ final class SessionStore: ObservableObject {
         self.authenticationService = authenticationService
         self.legalAcceptanceService = legalAcceptanceService
         self.accountDeletionService = accountDeletionService
+        accountGeneration &+= 1
     }
 
-    func restoreAccountSession() async throws -> AccountSession? {
+    func restoreAccountSession() async throws -> (session: AccountSession?, generation: Int) {
         guard let authenticationService else { throw LiftRankServiceError.configurationMissing }
-        let restored = try await authenticationService.restoreSession()
-        session = restored
-        return restored
+        let generation = accountGeneration
+        let requestID = UUID()
+        restoreRequestID = requestID
+        defer {
+            if restoreRequestID == requestID { restoreRequestID = nil }
+        }
+        do {
+            let restored = try await authenticationService.restoreSession()
+            guard accountGeneration == generation, restoreRequestID == requestID,
+                  !Task.isCancelled else { throw CancellationError() }
+            session = restored
+            return (restored, accountGeneration)
+        } catch {
+            guard accountGeneration == generation, restoreRequestID == requestID,
+                  !Task.isCancelled else { throw CancellationError() }
+            throw error
+        }
     }
 
     @discardableResult
@@ -87,7 +108,11 @@ final class SessionStore: ObservableObject {
 
     func hasRestorableSession() async throws -> Bool {
         guard let authenticationService else { throw LiftRankServiceError.configurationMissing }
-        return try await authenticationService.restoreSession() != nil
+        guard let ownerID = session?.userID else { return false }
+        let generation = accountGeneration
+        let restored = try await authenticationService.restoreSession()
+        guard accountGeneration == generation else { throw CancellationError() }
+        return restored?.userID == ownerID
     }
 
     @discardableResult
@@ -111,12 +136,13 @@ final class SessionStore: ObservableObject {
         try await authenticationService.requestPasswordReset(email: email)
     }
 
-    @discardableResult
-    func handleAuthCallback(_ url: URL) async throws -> AccountSession {
+    func handleAuthCallback(_ url: URL) async throws -> Int {
         guard let authenticationService else { throw LiftRankServiceError.configurationMissing }
+        let generation = accountGeneration
         let callbackSession = try await authenticationService.handleAuthCallback(url)
+        guard accountGeneration == generation, !Task.isCancelled else { throw CancellationError() }
         session = callbackSession
-        return callbackSession
+        return accountGeneration
     }
 
     func updatePassword(_ password: String) async throws {
@@ -138,24 +164,32 @@ final class SessionStore: ObservableObject {
 
     func signOut() async throws {
         guard let authenticationService else { throw LiftRankServiceError.configurationMissing }
+        accountGeneration &+= 1
         try await authenticationService.signOut()
     }
 
-    func deleteAuthenticatedAccount() async throws {
+    @discardableResult
+    func deleteAuthenticatedAccount(appleAuthorizationCode: String? = nil) async throws -> Bool {
         guard isAuthenticated, !isDemoMode else { throw LiftRankServiceError.permissionDenied }
+        guard let ownerID = session?.userID else { throw LiftRankServiceError.sessionExpired }
         guard let accountDeletionService else { throw LiftRankServiceError.configurationMissing }
-        try await accountDeletionService.deleteAccount()
-        if let authenticationService {
-            try? await authenticationService.signOut()
+        let generation = accountGeneration
+        do {
+            try await accountDeletionService.deleteAccount(ownerID: ownerID, appleAuthorizationCode: appleAuthorizationCode)
+        } catch {
+            guard generation == accountGeneration, isAuthenticated else { return false }
+            throw error
         }
+        return generation == accountGeneration && isAuthenticated
     }
 
     @discardableResult
     func refreshLegalAcceptanceStatus() async throws -> [LegalDocument] {
         guard let legalAcceptanceService else { throw LiftRankServiceError.configurationMissing }
         guard let userID = session?.userID else { throw LiftRankServiceError.sessionExpired }
+        let generation = accountGeneration
         let accepted = try await legalAcceptanceService.acceptances()
-        guard session?.userID == userID else { throw LiftRankServiceError.sessionExpired }
+        guard session?.userID == userID, accountGeneration == generation else { throw LiftRankServiceError.sessionExpired }
         let acceptedKeys = Set(accepted.map { "\($0.documentKind):\($0.documentVersion)" })
         let outstanding = LegalDocument.current.filter {
             !acceptedKeys.contains("\($0.kind.rawValue):\($0.version)")
@@ -192,6 +226,7 @@ final class SessionStore: ObservableObject {
     func beginOperation() -> Bool {
         guard !isOperationInProgress else { return false }
         isOperationInProgress = true
+        accountGeneration &+= 1
         message = nil
         return true
     }
@@ -201,6 +236,7 @@ final class SessionStore: ObservableObject {
     }
 
     func clearRemoteAccountState() {
+        if session == nil { accountGeneration &+= 1 }
         session = nil
         outstandingLegalDocuments = []
     }

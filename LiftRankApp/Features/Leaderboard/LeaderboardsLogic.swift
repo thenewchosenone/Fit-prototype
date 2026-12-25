@@ -185,22 +185,20 @@ extension LeaderboardsView {
         .accessibilityIdentifier("leaderboard.filter.more")
     }
 
-    private var evidenceFilterControl: some View {
-        return Group {
-            if dynamicTypeSize.isAccessibilitySize {
-                VStack(spacing: 6) {
-                    ForEach(["video", "self", "all"], id: \.self) { id in evidenceButton(id, title: evidenceTitle(for: id)) }
-                }
-            } else {
-                HStack(spacing: 6) {
-                    ForEach(["video", "self", "all"], id: \.self) { id in evidenceButton(id, title: evidenceTitle(for: id)) }
-                }
+    @ViewBuilder private var evidenceFilterControl: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            LeaderboardFilterControl(title: "Lift evidence", value: evidenceTitle(for: selectedOptionID(for: .verification)), symbol: "video") {
+                activeSelector = .verification
             }
+        } else {
+            HStack(spacing: 6) {
+                ForEach(["video", "self", "all"], id: \.self) { id in evidenceButton(id, title: evidenceTitle(for: id)) }
+            }
+            .padding(4)
+            .background(Color.liftSurfaceElevated, in: Capsule())
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Lift evidence")
         }
-        .padding(4)
-        .background(Color.liftSurfaceElevated, in: Capsule())
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Lift evidence")
     }
 
     private func evidenceTitle(for id: String) -> String {
@@ -350,12 +348,12 @@ extension LeaderboardsView {
 
     var leaderboardEvidenceMessage: String? {
         if appState.verifiedOnly {
-            return "Only lifts with attached video evidence are ranked here."
+            return "Eligible public lifts with attached video evidence are ranked here. Video-backed does not mean review-approved."
         }
         if appState.leaderboardFilters.verificationLevel == .selfReported {
             return "Eligible public lifts without video evidence appear here. Adding a video moves a lift to Video-backed."
         }
-        return nil
+        return "All eligible lifts combines video-backed and self-reported records, taking your best eligible result per movement. Private records are excluded."
     }
 
     var selfReportedRankScopeMessage: String? {
@@ -418,7 +416,7 @@ extension LeaderboardsView {
                 if leftPriority != rightPriority { return leftPriority < rightPriority }
                 return left.name.localizedStandardCompare(right.name) == .orderedAscending
             }.map { gym in
-                let location = [gym.city, gym.state].filter { !$0.isEmpty }.joined(separator: ", ")
+                let location = LaunchLocationCatalog.locationLabel(for: gym)
                 let label = gym.id == primaryGymID ? "Primary gym" : (joinedGymIDs.contains(gym.id) ? "Joined" : nil)
                 return LeaderboardOption(
                     id: "gym:\(gym.id.uuidString)",

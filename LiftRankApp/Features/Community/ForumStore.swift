@@ -13,35 +13,52 @@ final class ForumStore {
         self.service = service
     }
 
-    func communities() async throws -> [ForumCommunity] {
-        try await service.communities()
+    func isAdministrator() async throws -> Bool {
+        try await service.isAdministrator()
     }
 
-    func joinedCommunityIDs() async throws -> [UUID] {
-        try await service.joinedCommunityIDs()
+    func moderate(postID: UUID, action: String, reason: String) async throws {
+        try await service.moderate(postID: postID, action: action, reason: reason)
     }
 
-    func communityMembershipStatuses() async throws -> [UUID: String] {
-        try await service.communityMembershipStatuses()
+    func directory(viewerID: UUID) async throws -> (communities: [ForumCommunity], statuses: [UUID: String]) {
+        try await service.directory(viewerID: viewerID)
     }
 
-    func posts(communityID: UUID?, limit: Int, offset: Int = 0) async throws -> [ForumPost] {
-        try await service.posts(communityID: communityID, limit: limit, offset: offset)
+    func followingFeed(viewerID: UUID, cursor: FollowingFeedCursor?) async throws -> FollowingFeedPage {
+        try await service.followingFeed(viewerID: viewerID, cursor: cursor)
     }
 
-    func thread(postID: UUID) async throws -> ForumThread? {
-        try await service.thread(postID: postID)
+    func watchedPosts(limit: Int, offset: Int, viewerID: UUID) async throws -> [ForumPost] {
+        try await service.watchedPosts(limit: limit, offset: offset, viewerID: viewerID)
+    }
+
+    func posts(communityID: UUID?, limit: Int, offset: Int, viewerID: UUID) async throws -> [ForumPost] {
+        try await service.posts(communityID: communityID, limit: limit, offset: offset, viewerID: viewerID)
+    }
+
+    func search(query: String, communityID: UUID?, feed: String, sort: String,
+                cursor: ForumSearchCursor?, viewerID: UUID) async throws -> ForumSearchPage? {
+        try await service.search(query: query, communityID: communityID, feed: feed, sort: sort,
+                                 cursor: cursor, viewerID: viewerID)
+    }
+
+    func thread(postID: UUID, viewerID: UUID) async throws -> ForumThread? {
+        try await service.thread(postID: postID, viewerID: viewerID)
     }
 
     func join(communityID: UUID, requestNote: String) async throws -> String {
         try await service.join(communityID: communityID, requestNote: requestNote)
     }
 
-    func leave(communityID: UUID) async throws {
-        try await service.leave(communityID: communityID)
+    func setMembership(communityID: UUID, joined: Bool, viewerID: UUID) async throws -> String {
+        try await service.setMembership(communityID: communityID, joined: joined, viewerID: viewerID)
     }
 
     func createPost(_ draft: ForumPostDraft) async throws -> ForumPost {
+        guard CommunityContentPolicy.allows(draft.title, draft.body, draft.tag ?? "") else {
+            throw LiftRankServiceError.invalidInput(CommunityContentPolicy.rejectionMessage)
+        }
         guard !draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !draft.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               draft.title.count <= 180, draft.body.count <= 10000 else {
@@ -55,16 +72,19 @@ final class ForumStore {
     }
 
     func createComment(postID: UUID, body: String, parentCommentID: UUID?) async throws -> ForumComment {
+        guard CommunityContentPolicy.allows(body) else { throw LiftRankServiceError.invalidInput(CommunityContentPolicy.rejectionMessage) }
         guard !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && body.count <= 5000 else { throw LiftRankServiceError.invalidInput("Text is empty or exceeds the character limit.") }
         return try await service.createComment(postID: postID, body: body, parentCommentID: parentCommentID)
     }
 
     func updatePost(postID: UUID, title: String, body: String) async throws -> ForumPost {
+        guard CommunityContentPolicy.allows(title, body) else { throw LiftRankServiceError.invalidInput(CommunityContentPolicy.rejectionMessage) }
         guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && title.count <= 180 && !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && body.count <= 10000 else { throw LiftRankServiceError.invalidInput("Text is empty or exceeds the character limit.") }
         return try await service.updatePost(postID: postID, title: title, body: body)
     }
 
     func updateComment(commentID: UUID, body: String) async throws -> ForumComment {
+        guard CommunityContentPolicy.allows(body) else { throw LiftRankServiceError.invalidInput(CommunityContentPolicy.rejectionMessage) }
         guard !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && body.count <= 5000 else { throw LiftRankServiceError.invalidInput("Text is empty or exceeds the character limit.") }
         return try await service.updateComment(commentID: commentID, body: body)
     }

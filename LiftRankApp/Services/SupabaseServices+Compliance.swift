@@ -90,12 +90,45 @@ final class SupabaseLegalAcceptanceService: LegalAcceptanceService {
 
 struct SupabaseAccountDeletionService: AccountDeletionService {
     let client: SupabaseClient
+    let serverURL: URL
+    var fetch: FunctionsClient.FetchHandler = { try await URLSession.shared.data(for: $0) }
 
-    func deleteAccount() async throws {
+    func deleteAccount(ownerID: UUID, appleAuthorizationCode: String?) async throws {
+        let session: Session
+        do { session = try await client.auth.session }
+        catch { throw SupabaseServiceErrorMapper.map(error) }
+        guard session.user.id == ownerID else { throw LiftRankServiceError.sessionExpired }
+        try Task.checkCancellation()
+
+        // The shared Functions transport replaces Authorization with the active session.
+        let functions = FunctionsClient(
+            url: serverURL.appendingPathComponent("functions/v1"),
+            headers: client.headers,
+            fetch: fetch
+        )
+        functions.setAuth(token: session.accessToken)
+        let unconfirmed = LiftRankServiceError.server(
+            "We couldn’t confirm that your account was deleted. Try again or contact support."
+        )
         do {
-            try await client.functions.invoke("delete-account")
+            let status = try await functions.invoke(
+                "delete-account",
+                options: FunctionInvokeOptions(body: appleAuthorizationCode.map { ["appleAuthorizationCode": $0] } ?? [:])
+            ) { _, response in response.statusCode }
+            guard status == 204 else { throw unconfirmed }
+        } catch FunctionsError.httpError(code: 503, let data)
+            where supabaseStructuredErrorCode(in: data) == "account_deletion_deferred" {
+            throw LiftRankServiceError.server("Your account was not deleted. Try again later or contact support.")
         } catch {
-            throw SupabaseServiceErrorMapper.map(error)
+            // A dropped response is ambiguous. Only explicit Auth user absence confirms deletion.
+            guard await confirmsUserAbsence(token: session.accessToken) else { throw unconfirmed }
         }
+    }
+
+    private func confirmsUserAbsence(token: String) async -> Bool {
+        guard let (data, response) = try? await client.authUserResponse(serverURL: serverURL, accessToken: token, fetch: fetch),
+              let response = response as? HTTPURLResponse,
+              (400..<500).contains(response.statusCode) else { return false }
+        return supabaseStructuredErrorCode(in: data) == "user_not_found"
     }
 }

@@ -86,10 +86,11 @@ struct ProfileAvatar: View {
     let profile: UserProfile
     var size: CGFloat = 44
     var accent: Color? = nil
-    @State private var loadedImage: UIImage?
+    @State private var loadedThumbnail: (path: String, image: UIImage)?
 
     private var localImage: UIImage? {
-        let image = LocalProfilePhotoStore.shared.cachedThumbnail(for: profile.avatarPath) ?? loadedImage
+        let image = LocalProfilePhotoStore.shared.cachedThumbnail(for: profile.avatarPath)
+            ?? (loadedThumbnail?.path == profile.avatarPath ? loadedThumbnail?.image : nil)
         guard let image, image.size.width > 0, image.size.height > 0 else { return nil }
         return image
     }
@@ -114,7 +115,10 @@ struct ProfileAvatar: View {
         .clipShape(Circle())
         .accessibilityLabel("\(profile.displayName) profile photo")
         .task(id: profile.avatarPath) {
-            loadedImage = await LocalProfilePhotoStore.shared.loadThumbnail(for: profile.avatarPath)
+            guard let path = profile.avatarPath else { loadedThumbnail = nil; return }
+            let image = await LocalProfilePhotoStore.shared.loadThumbnail(for: path)
+            guard !Task.isCancelled else { return }
+            loadedThumbnail = image.map { (path, $0) }
         }
     }
 }
@@ -171,17 +175,23 @@ struct VerificationBadge: View {
 
 extension LiftEvidenceStatus {
     var evidenceMetricSymbol: String {
-        self == .videoBacked ? "video.fill" : "person.fill"
+        switch self {
+        case .videoBacked: "video.fill"
+        case .selfReported: "person.fill"
+        case .unavailable: "questionmark.circle"
+        }
     }
 
     var evidenceMetricValue: String {
-        self == .videoBacked ? "Video-backed" : "Self-reported"
+        displayName
     }
 
     var evidenceMetricSubtitle: String {
-        self == .videoBacked
-            ? "Your uploaded video is available from your profile."
-            : "This lift is saved, but no playable video is attached."
+        switch self {
+        case .videoBacked: "Your uploaded video is available from your profile."
+        case .selfReported: "This lift is saved, but no playable video is attached."
+        case .unavailable: "Your lift is saved. Its evidence status couldn’t be displayed."
+        }
     }
 
     var evidenceMetricTint: Color {

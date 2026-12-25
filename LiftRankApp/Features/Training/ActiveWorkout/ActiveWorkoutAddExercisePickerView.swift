@@ -17,13 +17,13 @@ struct ActiveWorkoutAddExercisePickerView: View {
     }
 
     private var equipmentFilters: [String] {
-        ["All"] + Array(Set(appState.trainingExerciseLibrary.map(\.equipment))).sorted()
+        ["All"] + Array(Set(appState.trainingExerciseLibrary.filter { MockData.canSelectExercise($0.id) }.map(\.equipmentGroup))).sorted()
     }
 
     private var results: [ExerciseSearchResult] {
         appState.searchExercises(query: searchText)
             .filter { selectedBodyPart == "All" || matchesBodyPart($0.exercise, filter: selectedBodyPart) }
-            .filter { selectedEquipment == "All" || $0.exercise.equipment == selectedEquipment }
+            .filter { selectedEquipment == "All" || $0.exercise.equipmentGroup == selectedEquipment }
     }
 
     var body: some View {
@@ -36,6 +36,11 @@ struct ActiveWorkoutAddExercisePickerView: View {
                         searchField
                         filterBar
                         createExerciseButton
+                        Text("\(results.count) \(results.count == 1 ? "exercise" : "exercises")")
+                            .font(.caption)
+                            .foregroundStyle(Color.liftMuted)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .accessibilityIdentifier("workout.addExercise.matchCount")
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 16)
@@ -48,6 +53,7 @@ struct ActiveWorkoutAddExercisePickerView: View {
                                 let isExisting = existingIDs.contains(exercise.id)
                                 let isSelected = selectedIDs.contains(exercise.id)
                                 HStack(spacing: 12) {
+                                    ExerciseCatalogIcon(exercise: exercise).accessibilityHidden(true)
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(exercise.name)
                                             .font(LiftTypography.rowEmphasis)
@@ -165,6 +171,7 @@ struct ActiveWorkoutAddExercisePickerView: View {
             TextField("Search exercises", text: $searchText)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+                .submitLabel(.search)
             if !searchText.isEmpty {
                 Button { searchText = "" } label: {
                     Image(systemName: "xmark.circle.fill")
@@ -174,7 +181,8 @@ struct ActiveWorkoutAddExercisePickerView: View {
             }
         }
         .padding(.horizontal, 13)
-        .frame(height: 46)
+        .padding(.vertical, 10)
+        .frame(minHeight: 46)
         .background(Color.liftCard)
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }

@@ -185,6 +185,28 @@ extension AppState {
         }
     }
 
+    static func resolvedProfileCity(
+        for profile: UserProfile, suggestions: [LocationCitySuggestion], gyms: [Gym]
+    ) -> LocationCitySuggestion? {
+        let code = profile.countryCode ?? "US"
+        let region = LaunchLocationCatalog.regionName(profile.state, countryCode: code)
+        if let canonical = suggestions.first(where: {
+            $0.canonicalID != nil && $0.countryCode == code &&
+            $0.region.caseInsensitiveCompare(region) == .orderedSame &&
+            $0.city.compare(profile.city, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+        }) { return canonical }
+
+        // The official gym directory also lists suburbs missing from the city index.
+        guard let gym = gyms.first(where: {
+            $0.countryCode == code && LaunchLocationCatalog.matches($0, countryCode: code, region: region, city: profile.city)
+        }) else { return nil }
+        return LocationCitySuggestion(
+            canonicalID: nil, city: gym.city,
+            region: LaunchLocationCatalog.regionName(gym.state, countryCode: code),
+            countryCode: code, countryName: LaunchLocationCatalog.countryName(code), population: nil
+        )
+    }
+
     func saveEditedProfile(
         _ profile: UserProfile,
         primaryGym: Gym?,
@@ -215,10 +237,7 @@ extension AppState {
                 let matches = try await serviceContainer.locations.searchCities(
                     countryCode: profile.countryCode ?? "US", region: profile.state, query: profile.city, limit: 50
                 )
-                guard let city = matches.first(where: {
-                    $0.city.caseInsensitiveCompare(profile.city) == .orderedSame &&
-                    $0.region.caseInsensitiveCompare(profile.state) == .orderedSame && $0.canonicalID != nil
-                }) else {
+                guard let city = Self.resolvedProfileCity(for: profile, suggestions: matches, gyms: gyms) else {
                     throw LiftRankServiceError.invalidInput("Choose an available city before saving your location.")
                 }
                 updatedProfile.cityID = city.canonicalID

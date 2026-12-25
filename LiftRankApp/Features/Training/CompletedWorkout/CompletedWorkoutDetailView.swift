@@ -2,6 +2,7 @@ import SwiftUI
 
 struct CompletedWorkoutDetailView: View {
     @Environment(\.accessibilityReduceMotion) var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
     let workout: CompletedWorkout
@@ -10,6 +11,10 @@ struct CompletedWorkoutDetailView: View {
     @State private var showingDeleteConfirmation = false
     @State private var editingWorkout: CompletedWorkout?
     @State private var showingRoutineSaveError = false
+    @State private var showingRepeatChoice = false
+    @State private var opensWorkoutAfterRepeat = false
+    @State private var showingRepeatedWorkout = false
+    @State private var expandedExerciseIDs: Set<UUID> = []
 
     init(workout: CompletedWorkout, focusedSetID: Binding<UUID?> = .constant(nil), isPresentedModally: Bool = true) {
         self.workout = workout
@@ -36,84 +41,27 @@ struct CompletedWorkoutDetailView: View {
                 ScrollViewReader { scrollProxy in
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text(displayedWorkout.name)
-                                    .font(.title2.weight(.bold))
-                                Text(LiftTimeFormatter.shortDateTime(displayedWorkout.completedAt))
-                                    .font(.subheadline)
-                                    .foregroundStyle(Color.liftMuted)
-                                HStack(spacing: 8) {
-                                    detailMetric("Duration", MeasurementFormatting.shortDurationText(displayedWorkout.duration), "timer")
-                                    detailMetric("Sets", "\(displayedWorkout.completedWorkingSets.count)", "checkmark.circle")
-                                    detailMetric("Volume", MeasurementFormatting.formatRecordedWeight(displayedWorkout.totalVolume(in: appState.currentProfile.preferredUnit, catalog: appState.trainingExerciseLibrary), unit: appState.currentProfile.preferredUnit, format: { Int($0.rounded()).formatted() }), "scalemass")
-                                }
+                            workoutOverview(displayedWorkout)
+                            PrimaryButton(title: "Repeat workout", symbolName: "arrow.clockwise") {
+                                showingRepeatChoice = true
                             }
-                            .padding(14)
-                            .liftSurface()
+                            .disabled(appState.activeWorkout != nil)
 
-                            WorkoutTrainingResultView(workout: displayedWorkout)
+                            WorkoutTrainingResultView(workout: displayedWorkout, compactHistory: true)
 
-                            ForEach(exercises) { exercise in
-                                let trackingKind = trackingKinds[exercise.exerciseID] ?? .weightReps
-                                let sets = completedSetsByExercise[exercise.id] ?? []
-                                if !sets.isEmpty {
-                                    let muscleProfile = exercise.muscleProfile ?? ExerciseMuscleProfileResolver.profile(
-                                        name: exercise.exerciseName,
-                                        bodyPart: exercise.bodyPart
-                                    )
-                                    VStack(alignment: .leading, spacing: 10) {
-                                        HStack(spacing: 10) {
-                                            ExerciseMuscleMap(
-                                                profile: muscleProfile,
-                                                displayStyle: .compact
-                                            )
-                                                .frame(width: 46, height: 46)
-                                                .accessibilityHidden(true)
-                                            VStack(alignment: .leading, spacing: 3) {
-                                                Text(exercise.exerciseName)
-                                                    .font(LiftTypography.cardTitle)
-                                                if let machineLoadType = exercise.machineLoadType {
-                                                    Text(machineLoadType.rawValue)
-                                                        .font(.caption)
-                                                        .foregroundStyle(Color.liftMuted)
-                                                }
-                                                Text(muscleProfile.primaryDescription)
-                                                    .font(.caption)
-                                                    .foregroundStyle(Color.liftMuted)
-                                            }
-                                            Spacer()
-                                        }
-                                        ForEach(sets) { set in
-                                            HStack {
-                                                Text(set.isWarmup ? "Warm-up \(set.setNumber)" : "Set \(set.setNumber)")
-                                                    .foregroundStyle(set.isWarmup ? Color.liftGold : Color.liftMuted)
-                                                Spacer()
-                                                Text(MeasurementFormatting.workoutSetText(set: set, trackingKind: trackingKind, preferredUnit: appState.currentProfile.preferredUnit, format: { $0.formatted(.number.precision(.fractionLength(0...1))) }))
-                                                    .font(.subheadline.weight(.bold).monospacedDigit())
-                                                if let rpe = set.rpe {
-                                                    Text("RPE \(rpe)")
-                                                        .font(LiftTypography.compactEmphasis)
-                                                        .foregroundStyle(Color.liftAccentText)
-                                                }
-                                            }
-                                            .font(.subheadline)
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 5)
-                                            .background(set.id == focusedSetID ? Color.liftGreen.opacity(0.18) : .clear)
-                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                            .id(set.id)
-                                            .accessibilityIdentifier(
-                                                set.id == focusedSetID
-                                                    ? "workout.detail.focusedSet"
-                                                    : "workout.detail.set.\(set.id.uuidString)"
-                                            )
-                                            if set.id != sets.last?.id {
-                                                Divider().overlay(Color.liftOverlay)
-                                            }
-                                        }
+                            if !completedSetsByExercise.isEmpty {
+                                Text("Exercises")
+                                    .font(LiftTypography.cardTitle)
+                                    .accessibilityAddTraits(.isHeader)
+                                ForEach(exercises) { exercise in
+                                    if let sets = completedSetsByExercise[exercise.id], !sets.isEmpty {
+                                        exerciseCard(
+                                            exercise, sets: sets,
+                                            trackingKind: exercise.trackingType.map(ExerciseTrackingKind.init)
+                                                ?? trackingKinds[exercise.exerciseID] ?? .weightReps,
+                                            isPlanned: displayedWorkout.source == .planned
+                                        )
                                     }
-                                    .padding(14)
-                                    .liftSurface()
                                 }
                             }
 
@@ -141,7 +89,11 @@ struct CompletedWorkoutDetailView: View {
                     }
                     .scrollIndicators(.hidden)
                     .task(id: focusedSetID) {
-                        guard let focusedSetID else { return }
+                        guard let focusedSetID,
+                              let exerciseID = completedSetsByExercise.first(where: {
+                                  $0.value.contains { $0.id == focusedSetID }
+                              })?.key else { return }
+                        expandedExerciseIDs.insert(exerciseID)
                         do {
                             try await Task.sleep(for: .milliseconds(250))
                         } catch {
@@ -157,16 +109,6 @@ struct CompletedWorkoutDetailView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.visible, for: .navigationBar)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        if appState.repeatWorkout(displayedWorkout) {
-                            dismiss()
-                        }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .accessibilityLabel("Repeat workout")
-                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu("More", systemImage: "ellipsis") {
                         Button("Save as routine", systemImage: "bookmark") {
@@ -204,6 +146,31 @@ struct CompletedWorkoutDetailView: View {
             } message: {
                 Text("The routine couldn’t be created. Please try again.")
             }
+            .sheet(isPresented: $showingRepeatChoice, onDismiss: {
+                if opensWorkoutAfterRepeat {
+                    opensWorkoutAfterRepeat = false
+                    showingRepeatedWorkout = true
+                }
+            }) {
+                let session = appState.workoutSessions.first { $0.id == displayedWorkout.sourceSessionID }
+                WorkoutRepeatChoiceView(workout: displayedWorkout, session: session, savedChoiceTitle: "Repeat this workout") { choice in
+                    let started: Bool
+                    switch choice {
+                    case .plan:
+                        guard let session else { return }
+                        started = appState.startWorkout(session)
+                    case .saved:
+                        started = appState.repeatWorkout(displayedWorkout)
+                    }
+                    if started {
+                        opensWorkoutAfterRepeat = true
+                        showingRepeatChoice = false
+                    }
+                }
+            }
+            .fullScreenCover(isPresented: $showingRepeatedWorkout) {
+                WorkoutSessionRunView().environmentObject(appState)
+            }
             .sheet(item: $editingWorkout) { workout in
                 CompletedWorkoutEditView(workout: workout) { updated in
                     appState.updateCompletedWorkout(updated)
@@ -212,58 +179,216 @@ struct CompletedWorkoutDetailView: View {
             }
     }
 
-    private func detailMetric(_ title: String, _ value: String, _ symbol: String) -> some View {
+    private func workoutOverview(_ workout: CompletedWorkout) -> some View {
+        let unit = appState.currentProfile.preferredUnit
+        let volume = workout.totalVolume(in: unit, catalog: appState.trainingExerciseLibrary)
+        let volumeText = MeasurementFormatting.formatRecordedWeight(volume, unit: unit) { Int($0.rounded()).formatted() }
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(workout.name)
+                .font(.title2.weight(.bold))
+                .accessibilityAddTraits(.isHeader)
+            Text(LiftTimeFormatter.shortDateTime(workout.completedAt))
+                .font(.subheadline)
+                .foregroundStyle(Color.liftMuted)
+            (dynamicTypeSize.isAccessibilitySize
+             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+             : AnyLayout(HStackLayout(alignment: .top, spacing: 8))) {
+                detailMetric("Duration", MeasurementFormatting.shortDurationText(workout.duration))
+                detailMetric("Working sets", workout.completedWorkingSets.count.formatted())
+                detailMetric("Volume", volumeText)
+            }
+            if let effort = WorkoutTrainingResultView.effortLabel(workout.effort) {
+                Text("Effort: \(effort)")
+                    .font(.caption)
+                    .foregroundStyle(Color.liftMuted)
+            }
+        }
+        .padding(14)
+        .liftSurface()
+    }
+
+    private func detailMetric(_ title: String, _ value: String) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            Label(title, systemImage: symbol)
+            Text(title)
                 .font(.caption2)
                 .foregroundStyle(Color.liftMuted)
             Text(value)
                 .font(.subheadline.weight(.bold).monospacedDigit())
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func exerciseCard(
+        _ exercise: WorkoutExerciseSnapshot, sets: [WorkoutSetLog], trackingKind: ExerciseTrackingKind, isPlanned: Bool
+    ) -> some View {
+        let expanded = expandedExerciseIDs.contains(exercise.id)
+        let workingSets = sets.filter { !$0.isWarmup }
+        let workingCount = workingSets.count
+        let warmupCount = sets.count - workingCount
+        return VStack(alignment: .leading, spacing: 10) {
+            Button {
+                if expanded {
+                    expandedExerciseIDs.remove(exercise.id)
+                } else {
+                    expandedExerciseIDs.insert(exercise.id)
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(exercise.exerciseName)
+                            .font(LiftTypography.cardTitle)
+                            .foregroundStyle(Color.liftText)
+                        Text("\(workingCount) working \(workingCount == 1 ? "set" : "sets")"
+                             + (warmupCount > 0 ? " · \(warmupCount) warm-up\(warmupCount == 1 ? "" : "s")" : ""))
+                            .font(.caption)
+                            .foregroundStyle(Color.liftMuted)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        .font(LiftTypography.compactEmphasis)
+                        .foregroundStyle(Color.liftMuted)
+                        .accessibilityHidden(true)
+                }
+                .frame(minHeight: LiftDesign.minimumTouchTarget)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+            .accessibilityIdentifier("workout.detail.exercise.\(exercise.id.uuidString)")
+
+            if expanded {
+                let muscleProfile = exercise.muscleProfile ?? ExerciseMuscleProfileResolver.profile(
+                    name: exercise.exerciseName, bodyPart: exercise.bodyPart
+                )
+                Divider().overlay(Color.liftOverlay)
+                HStack(spacing: 10) {
+                    ExerciseMuscleMap(profile: muscleProfile, displayStyle: .compact)
+                        .frame(width: 46, height: 46)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        if let setup = exercise.machineLoadType {
+                            Text(setup.rawValue)
+                        } else if MachineLoadType.applies(to: exercise.equipment, trackingType: trackingKind.rawValue) {
+                            Text("Machine setup not recorded")
+                        }
+                        Text(muscleProfile.primaryDescription)
+                    }
+                    .font(.caption)
+                    .foregroundStyle(Color.liftMuted)
+                }
+                if !workingSets.isEmpty {
+                    WorkoutTrainingResultView.planReference(
+                        exercise, sets: workingSets, trackingKind: trackingKind,
+                        includeLoggedCount: false, isPlanned: isPlanned || exercise.sourcePrescriptionID != nil
+                    )
+                }
+                ForEach(sets) { set in
+                    setRow(set, trackingKind: trackingKind)
+                    if set.id != sets.last?.id {
+                        Divider().overlay(Color.liftOverlay)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .liftSurface()
+    }
+
+    private func setRow(_ set: WorkoutSetLog, trackingKind: ExerciseTrackingKind) -> some View {
+        (dynamicTypeSize.isAccessibilitySize
+         ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+         : AnyLayout(HStackLayout(spacing: 8))) {
+            Text(set.isWarmup ? "Warm-up \(set.setNumber)" : "Set \(set.setNumber)")
+                .foregroundStyle(set.isWarmup ? Color.liftGold : Color.liftMuted)
+            if !dynamicTypeSize.isAccessibilitySize { Spacer() }
+            Text(MeasurementFormatting.workoutSetText(
+                set: set, trackingKind: trackingKind, preferredUnit: appState.currentProfile.preferredUnit,
+                format: { $0.formatted(.number.precision(.fractionLength(0...1))) }
+            ))
+            .font(.subheadline.weight(.bold).monospacedDigit())
+            if let rpe = set.rpe {
+                Text("RPE \(rpe)")
+                    .font(LiftTypography.compactEmphasis)
+                    .foregroundStyle(Color.liftAccentText)
+            }
+        }
+        .font(.subheadline)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(set.id == focusedSetID ? Color.liftGreen.opacity(0.18) : .clear)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .id(set.id)
+        .accessibilityIdentifier(
+            set.id == focusedSetID ? "workout.detail.focusedSet" : "workout.detail.set.\(set.id.uuidString)"
+        )
     }
 }
 
 struct WorkoutTrainingResultView: View {
     @EnvironmentObject private var appState: AppState
     let workout: CompletedWorkout
+    var compactHistory = false
 
     var body: some View {
         let unit = appState.currentProfile.preferredUnit
         VStack(alignment: .leading, spacing: 12) {
-            Text("Training result").font(LiftTypography.cardTitle)
-            LabeledContent("Workout effort", value: (1...5).contains(workout.effort)
-                ? "\(workout.effort)/5 · \(["Easy", "Light", "Solid", "Hard", "Max"][workout.effort - 1])" : "Not recorded")
+            Text(compactHistory ? "What changed" : "Training result")
+                .font(LiftTypography.cardTitle)
+                .accessibilityAddTraits(.isHeader)
+            if !compactHistory {
+                LabeledContent("Workout effort", value: Self.effortLabel(workout.effort) ?? "Not recorded")
+            }
             if let previous = appState.trainingProgressStore.previousComparableWorkout(before: workout) {
                 let delta = workout.totalVolume(in: unit, catalog: appState.trainingExerciseLibrary)
                     - previous.totalVolume(in: unit, catalog: appState.trainingExerciseLibrary)
-                Text("Since \(previous.completedAt.formatted(date: .abbreviated, time: .omitted)): \(delta >= 0 ? "+" : "")\(Int(delta.rounded()).formatted()) \(unit.shortLabel) volume · \(workout.completedWorkingSets.count) vs \(previous.completedWorkingSets.count) sets")
-                    .font(.subheadline)
-                Text("Volume is weight × reps; more volume alone does not mean better performance.")
-                    .font(.caption).foregroundStyle(Color.liftMuted)
+                let comparison = WorkoutComparison(
+                    exercises: workout.exercises, sets: workout.sets,
+                    previous: previous, catalog: appState.trainingExerciseLibrary
+                )
+                let date = previous.completedAt.formatted(date: .abbreviated, time: .omitted)
+                if compactHistory {
+                    let displayedDelta = Int(delta.rounded())
+                    Text("Compared with \(date)").font(.subheadline.weight(.semibold))
+                    Text("Session volume \(displayedDelta > 0 ? "+" : "")\(displayedDelta.formatted()) \(unit.shortLabel) · Working sets \(previous.completedWorkingSets.count) → \(workout.completedWorkingSets.count)")
+                        .font(.subheadline)
+                    Text("Session totals include all work.")
+                        .font(.caption)
+                        .foregroundStyle(Color.liftMuted)
+                    Text("\(comparison.matchedCount) of \(comparison.entries.count) exercises compared")
+                        .font(.caption)
+                        .foregroundStyle(Color.liftMuted)
+                    if comparison.matchedCount < comparison.entries.count || !comparison.previousOnly.isEmpty {
+                        Text("Exercise comparison uses matching exercises and recorded machine setups.")
+                            .font(.caption)
+                            .foregroundStyle(Color.liftMuted)
+                    }
+                    DisclosureGroup("Exercise comparison") {
+                        comparisonDetails(comparison, unit: unit)
+                            .padding(.top, 8)
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .tint(Color.liftAccentText)
+                } else {
+                    Text("Since \(date): \(delta >= 0 ? "+" : "")\(Int(delta.rounded()).formatted()) \(unit.shortLabel) volume · \(workout.completedWorkingSets.count) vs \(previous.completedWorkingSets.count) sets")
+                        .font(.subheadline)
+                    comparisonDetails(comparison, unit: unit)
+                }
             } else {
                 Text("No previous matching session to compare yet. Volume is weight × reps.")
                     .font(.caption).foregroundStyle(Color.liftMuted)
             }
-            ForEach(workout.exercises.sorted { $0.order < $1.order }) { exercise in
-                let sets = workout.completedWorkingSets.filter { $0.prescriptionID == exercise.id }
-                if !sets.isEmpty {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(exercise.exerciseName).font(.subheadline.weight(.semibold))
-                        Text("\(sets.count)/\(exercise.targetSets) planned sets · Target \(exercise.targetReps) \(ExerciseTrackingKind(exercise.trackingType ?? "Weight + Reps").usesDuration ? "sec" : "reps")")
-                            .font(.caption).foregroundStyle(Color.liftMuted)
-                        if let minimum = exercise.targetReps.split(separator: "-").first.flatMap({ Int($0) }) {
-                            Text("\(ExerciseTrackingKind(exercise.trackingType ?? "Weight + Reps").usesDuration ? "Duration" : "Rep") target met: \(sets.filter { ($0.reps ?? 0) >= minimum }.count)/\(exercise.targetSets) sets")
-                                .font(.caption).foregroundStyle(Color.liftMuted)
-                        }
-                        if let next = appState.programStore.nextPrescription(after: workout, exercise: exercise, completedWorkouts: appState.completedWorkouts) {
-                            if let load = next.targetLoadKilograms {
-                                Text("Next matching session: \(MeasurementFormatting.formatDisplayedWeight(load, unit: unit, format: MeasurementFormatting.workoutLoadText)) · \(next.sets) × \(next.reps)")
-                                    .font(.caption.weight(.semibold)).foregroundStyle(Color.liftAccentText)
-                            } else {
-                                Text("Next matching session: \(next.sets) × \(next.reps) · Choose your load")
-                                    .font(.caption).foregroundStyle(Color.liftMuted)
-                            }
+            if !compactHistory {
+                ForEach(workout.exercises.sorted { $0.order < $1.order }) { exercise in
+                    let sets = workout.completedWorkingSets.filter { $0.prescriptionID == exercise.id }
+                    if !sets.isEmpty {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(exercise.exerciseName).font(.subheadline.weight(.semibold))
+                            Self.planReference(
+                                exercise, sets: sets,
+                                trackingKind: ExerciseTrackingKind(exercise.trackingType ?? "Weight + Reps")
+                            )
                         }
                     }
                 }
@@ -273,6 +398,37 @@ struct WorkoutTrainingResultView: View {
         .padding(14)
         .liftSurface()
         .accessibilityIdentifier("workout.trainingResult")
+    }
+
+    private func comparisonDetails(_ comparison: WorkoutComparison, unit: UnitSystem) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Session totals include all work. Volume is weight × reps; more volume alone does not mean better performance.")
+                .font(.caption)
+                .foregroundStyle(Color.liftMuted)
+            WorkoutComparisonDetailsView(comparison: comparison, unit: unit)
+        }
+    }
+
+    fileprivate static func effortLabel(_ effort: Int) -> String? {
+        guard (1...5).contains(effort) else { return nil }
+        return "\(effort)/5 · \(["Easy", "Light", "Solid", "Hard", "Max"][effort - 1])"
+    }
+
+    @ViewBuilder
+    fileprivate static func planReference(
+        _ exercise: WorkoutExerciseSnapshot, sets: [WorkoutSetLog], trackingKind: ExerciseTrackingKind,
+        includeLoggedCount: Bool = true, isPlanned: Bool = true
+    ) -> some View {
+        let target = "\(exercise.targetSets) sets · Target \(exercise.targetReps) \(trackingKind.usesDuration ? "sec" : "reps")"
+        let reference = isPlanned ? "Plan reference" : "Exercise target"
+        Text((includeLoggedCount ? "\(sets.count) working sets logged · " : "") + "\(reference): \(target)")
+            .font(.caption)
+            .foregroundStyle(Color.liftMuted)
+        if let minimum = exercise.targetReps.split(separator: "-").first.flatMap({ Int($0) }) {
+            Text("\(trackingKind.usesDuration ? "Duration" : "Rep") minimum reached: \(sets.filter { ($0.reps ?? 0) >= minimum }.count)/\(sets.count) logged sets")
+                .font(.caption)
+                .foregroundStyle(Color.liftMuted)
+        }
     }
 }
 
@@ -303,12 +459,8 @@ private struct CompletedWorkoutEditView: View {
 
     var body: some View {
         let sortedExercises = sortedExercises
-        let setIndicesByExercise = Dictionary(
-            grouping: draft.sets.indices,
-            by: { draft.sets[$0].prescriptionID }
-        ).mapValues { indices in
-            indices.sorted { draft.sets[$0].setNumber < draft.sets[$1].setNumber }
-        }
+        let setsByExercise = Dictionary(grouping: draft.sets, by: \.prescriptionID)
+            .mapValues { $0.sorted { $0.setNumber < $1.setNumber } }
         return NavigationStack {
             AppBackground {
                 ScrollView {
@@ -316,7 +468,7 @@ private struct CompletedWorkoutEditView: View {
                         detailsSection
 
                         ForEach(sortedExercises) { exercise in
-                            exerciseSection(exercise, setIndices: setIndicesByExercise[exercise.id] ?? [])
+                            exerciseSection(exercise, exerciseSets: setsByExercise[exercise.id] ?? [])
                         }
                     }
                     .padding(16)
@@ -387,7 +539,7 @@ private struct CompletedWorkoutEditView: View {
         .liftSurface()
     }
 
-    private func exerciseSection(_ exercise: WorkoutExerciseSnapshot, setIndices: [Int]) -> some View {
+    private func exerciseSection(_ exercise: WorkoutExerciseSnapshot, exerciseSets: [WorkoutSetLog]) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
@@ -410,13 +562,13 @@ private struct CompletedWorkoutEditView: View {
                 .buttonStyle(.bordered)
             }
 
-            if setIndices.isEmpty {
+            if exerciseSets.isEmpty {
                 Text("No sets logged.")
                     .font(.caption)
                     .foregroundStyle(Color.liftMuted)
             } else {
-                ForEach(setIndices, id: \.self) { index in
-                    setRow(at: index, exercise: exercise)
+                ForEach(exerciseSets) { set in
+                    setRow(set, exercise: exercise)
                 }
             }
             if !canSave {
@@ -429,11 +581,11 @@ private struct CompletedWorkoutEditView: View {
         .liftSurface()
     }
 
-    private func setRow(at index: Int, exercise: WorkoutExerciseSnapshot) -> some View {
-        let set = draft.sets[index]
+    private func setRow(_ set: WorkoutSetLog, exercise: WorkoutExerciseSnapshot) -> some View {
+        let binding = setBinding(for: set)
         return VStack(spacing: 8) {
             HStack {
-                Toggle(set.isWarmup ? "Warm-up \(set.setNumber)" : "Set \(set.setNumber)", isOn: $draft.sets[index].isComplete)
+                Toggle(set.isWarmup ? "Warm-up \(set.setNumber)" : "Set \(set.setNumber)", isOn: binding.isComplete)
                     .font(LiftTypography.rowEmphasis)
                 Button(role: .destructive) {
                     deleteSet(set, from: exercise)
@@ -446,18 +598,18 @@ private struct CompletedWorkoutEditView: View {
 
             HStack(spacing: 8) {
                 let trackingKind = ExerciseTrackingKind(exercise.trackingType ?? "Weight + Reps")
-                editableField(trackingKind.usesDuration ? "Sec" : "Reps", value: intBinding(at: index, keyPath: \.reps))
+                editableField(trackingKind.usesDuration ? "Sec" : "Reps", value: intBinding(binding.reps))
                 if trackingKind.requiresWeight {
                     editableField(
                         trackingKind == .assistedBodyweight ? "Assist" : draft.unit.shortLabel.uppercased(),
-                        value: doubleBinding(at: index, keyPath: \.weight)
+                        value: doubleBinding(binding.weight)
                     )
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     Text("RPE (1–10)")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(Color.liftMuted)
-                    Picker("Set \(set.setNumber) RPE", selection: $draft.sets[index].rpe) {
+                    Picker("Set \(set.setNumber) RPE", selection: binding.rpe) {
                         Text("None").tag(nil as Int?)
                         ForEach(1...10, id: \.self) { value in
                             Text("\(value)").tag(Optional(value))
@@ -539,31 +691,31 @@ private struct CompletedWorkoutEditView: View {
         }
     }
 
-    private func intBinding(at index: Int, keyPath: WritableKeyPath<WorkoutSetLog, Int?>) -> Binding<String> {
+    private func setBinding(for set: WorkoutSetLog) -> Binding<WorkoutSetLog> {
         Binding(
-            get: {
-                guard draft.sets.indices.contains(index),
-                      let value = draft.sets[index][keyPath: keyPath] else { return "" }
-                return "\(value)"
-            },
-            set: { text in
-                guard draft.sets.indices.contains(index) else { return }
-                draft.sets[index][keyPath: keyPath] = Int(text.trimmingCharacters(in: .whitespacesAndNewlines))
+            // SwiftUI can read a removed row while its controls are being dismantled.
+            get: { draft.sets.first(where: { $0.id == set.id }) ?? set },
+            set: { updated in
+                guard let index = draft.sets.firstIndex(where: { $0.id == set.id }) else { return }
+                draft.sets[index] = updated
             }
         )
     }
 
-    private func doubleBinding(at index: Int, keyPath: WritableKeyPath<WorkoutSetLog, Double?>) -> Binding<String> {
+    private func intBinding(_ value: Binding<Int?>) -> Binding<String> {
+        Binding(
+            get: { value.wrappedValue.map { "\($0)" } ?? "" },
+            set: { value.wrappedValue = Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        )
+    }
+
+    private func doubleBinding(_ value: Binding<Double?>) -> Binding<String> {
         Binding(
             get: {
-                guard draft.sets.indices.contains(index),
-                      let value = draft.sets[index][keyPath: keyPath] else { return "" }
-                return value.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(value))" : "\(value)"
+                guard let number = value.wrappedValue else { return "" }
+                return number.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(number))" : "\(number)"
             },
-            set: { text in
-                guard draft.sets.indices.contains(index) else { return }
-                draft.sets[index][keyPath: keyPath] = Double(text.trimmingCharacters(in: .whitespacesAndNewlines))
-            }
+            set: { value.wrappedValue = Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
         )
     }
 
@@ -593,6 +745,59 @@ private struct CompletedWorkoutEditView: View {
                 workingSetCounts[exercise.id] ?? 0
             )
             return normalized
+        }
+    }
+}
+
+struct WorkoutRepeatChoiceView: View {
+    enum Choice { case plan, saved }
+    @EnvironmentObject private var appState: AppState
+    @Environment(\.dismiss) private var dismiss
+    let workout: CompletedWorkout
+    let session: WorkoutSession?
+    let savedChoiceTitle: String
+    let onChoose: (Choice) -> Void
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    if let session {
+                        let prescriptions = appState.prescriptions(for: session)
+                        Text("Current plan · \(session.name)").font(.headline)
+                        Text("Start with the plan's exercises and targets. Weight and rep entries start empty.")
+                            .font(.subheadline).foregroundStyle(Color.liftMuted)
+                        ForEach(prescriptions) { prescription in
+                            LabeledContent(prescription.exerciseName, value: "\(prescription.sets) × \(prescription.reps)")
+                        }
+                        Button("Use my plan") { onChoose(.plan) }
+                            .accessibilityIdentifier("workout.repeat.plan")
+                            .disabled(prescriptions.isEmpty || appState.activeWorkout != nil)
+                    } else {
+                        Text("Original plan unavailable")
+                        Text("This workout has no available plan. You can still repeat its logged exercises and sets.")
+                            .font(.caption).foregroundStyle(Color.liftMuted)
+                    }
+                }
+                Section {
+                    Text("\(workout.name) · \(workout.completedAt.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.headline)
+                    Text("Copy the exercises, substitutions, machine setups, and sets actually logged. Weights and reps are prefilled; sets start unchecked. Your plan stays unchanged.")
+                        .font(.subheadline).foregroundStyle(Color.liftMuted)
+                    ForEach(workout.exercises.sorted { $0.order < $1.order }) { exercise in
+                        let sets = workout.sets.filter { $0.prescriptionID == exercise.id && $0.isComplete }
+                        if !sets.isEmpty {
+                            LabeledContent(exercise.exerciseName, value: "\(sets.filter { !$0.isWarmup }.count) working · \(sets.filter(\.isWarmup).count) warm-up")
+                        }
+                    }
+                    Button(savedChoiceTitle) { onChoose(.saved) }
+                        .accessibilityIdentifier("workout.repeat.saved")
+                        .disabled(!workout.sets.contains(where: \.isComplete) || appState.activeWorkout != nil)
+                }
+            }
+            .navigationTitle("How do you want to start?")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
         }
     }
 }
