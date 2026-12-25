@@ -53,6 +53,10 @@ extension AppState {
 
     @discardableResult
     func startWorkout(_ session: WorkoutSession, historyDate: Date? = nil) -> Bool {
+        guard prescriptions(for: session).allSatisfy({ MockData.canWriteExercise($0.exerciseID) }) else {
+            accountMessage = "This workout uses exercises that aren’t available for logging in this version."
+            return false
+        }
         let isFirstWorkout = completedWorkouts.isEmpty
         let week = workoutWeeks.first { $0.id == session.weekID }
         let unit = currentProfile.preferredUnit
@@ -102,6 +106,10 @@ extension AppState {
 
     @discardableResult
     func repeatWorkout(_ completedWorkout: CompletedWorkout) -> Bool {
+        guard completedWorkout.exercises.allSatisfy({ MockData.canWriteExercise($0.exerciseID) }) else {
+            accountMessage = "This workout uses exercises that aren’t available for logging in this version."
+            return false
+        }
         let unit = currentProfile.preferredUnit
         let bodyweight = unit == .kilograms
             ? RankingCalculator.poundsToKilograms(currentProfile.bodyweightPounds)
@@ -120,6 +128,7 @@ extension AppState {
     }
 
     func addExercisesToActiveWorkout(_ exercises: [TrainingExerciseCatalogItem]) {
+        guard exercises.allSatisfy({ MockData.canSelectExercise($0.id) }) else { return }
         activeWorkoutStore.addExercises(exercises)
         Haptics.success()
     }
@@ -177,7 +186,7 @@ extension AppState {
     }
 
     @discardableResult
-    func finishActiveWorkout(effort: Int, notes: String, isPublic: Bool = false) -> CompletedWorkout? {
+    func finishActiveWorkout(effort: Int, notes: String, at date: Date? = nil, isPublic: Bool = false) -> CompletedWorkout? {
         workoutCompletionError = nil
         let completingUserID = accountSession?.userID
         let previousActiveWorkout = repository.activeWorkout
@@ -186,7 +195,7 @@ extension AppState {
         let previousDeletedIDs = repository.deletedCompletedWorkoutIDs
         let previousUploads = repository.pendingCompletedWorkoutUploads
         let previousAchievements = repository.achievementUnlocks
-        var completed = activeWorkoutStore.finish(effort: effort, notes: notes)
+        var completed = activeWorkoutStore.finish(effort: effort, notes: notes, at: date)
         completed?.isPublic = isPublic
         if let completed {
             if let index = repository.completedWorkouts.firstIndex(where: { $0.id == completed.id }) {
@@ -237,7 +246,8 @@ extension AppState {
     func deleteCompletedWorkout(_ workout: CompletedWorkout) {
         activeWorkoutStore.deleteCompletedWorkout(workout)
         if isAuthenticated, !isDemoMode {
-            Task { await workoutSyncStore.synchronizeDeletedCompletedWorkout(id: workout.id) }
+            let ownerID = currentProfile.id
+            Task { await workoutSyncStore.synchronizeDeletedCompletedWorkout(id: workout.id, ownerID: ownerID) }
         }
         Haptics.warning()
     }
@@ -371,6 +381,7 @@ extension AppState {
         _ exercise: WorkoutExerciseSnapshot,
         with substitute: TrainingExerciseCatalogItem
     ) -> WorkoutExerciseSnapshot? {
+        guard MockData.canSelectExercise(substitute.id) else { return nil }
         let updated = activeWorkoutStore.substituteExercise(exercise, with: substitute)
         if updated != nil { Haptics.success() }
         return updated
@@ -390,11 +401,12 @@ extension AppState {
         activeWorkoutStore.attemptAutomaticCompletion(before: log)
     }
 
-    func activeWorkoutPRCandidates() -> [WorkoutPRCandidate] {
-        activeWorkoutStore.prCandidates(existingLifts: currentUserLifts, liftsRevision: repository.liftsRevision)
+    func activeWorkoutPRCandidates(at date: Date? = nil) -> [WorkoutPRCandidate] {
+        activeWorkoutStore.prCandidates(existingLifts: currentUserLifts, liftsRevision: repository.liftsRevision, at: date)
     }
 
     func submitVideoBackedPRs(for workout: CompletedWorkout, videoURLsBySetID: [UUID: URL], selectedSetIDs: Set<UUID>? = nil) async {
+        let ownerID = currentProfile.id
         await workoutPRSubmissionStore.submitVideoBackedPRs(
             for: workout,
             videoURLsBySetID: videoURLsBySetID,
@@ -404,16 +416,18 @@ extension AppState {
         for pending in workoutPRSubmissionStore.pendingSubmissions
         where pending.candidate.completedWorkoutID == workout.id && pending.state == .submitted {
             if let liftID = pending.submissionID {
-                shareTopLiftIfEnabled(liftID: liftID, ownerID: currentProfile.id)
+                shareTopLiftIfEnabled(liftID: liftID, ownerID: ownerID)
             }
         }
     }
 
     func retryFailedWorkoutPRSubmissions() async {
+        let ownerID = currentProfile.id
+        let retryIDs = Set(workoutPRSubmissionStore.pendingSubmissions.filter(\.canRetry).map(\.id))
         await workoutPRSubmissionStore.retryFailedSubmissions()
-        for pending in workoutPRSubmissionStore.pendingSubmissions where pending.state == .submitted {
+        for pending in workoutPRSubmissionStore.pendingSubmissions where retryIDs.contains(pending.id) && pending.state == .submitted {
             if let liftID = pending.submissionID {
-                shareTopLiftIfEnabled(liftID: liftID, ownerID: currentProfile.id)
+                shareTopLiftIfEnabled(liftID: liftID, ownerID: ownerID)
             }
         }
     }

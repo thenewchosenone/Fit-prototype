@@ -13,6 +13,47 @@ final class AppState: ObservableObject {
     static let emailConfirmationSetupMessage = "Your email is confirmed, but we couldn't finish opening your account. Sign in to continue."
     private static let launchLog = OSLog(subsystem: "com.liftrank.app", category: "Launch")
 #if DEBUG
+    private func seedWorkoutCelebrationFixture(withRecords: Bool) {
+        guard let bench = trainingExerciseLibrary.first(where: { $0.id == "barbell_bench_press" }),
+              let press = trainingExerciseLibrary.first(where: { $0.id == "barbell_overhead_press" }) else { return }
+        repository.discardActiveWorkout()
+        repository.completedWorkouts = []
+        repository.lifts.removeAll { $0.userID == repository.currentProfile.id }
+        repository.achievementUnlocks = []
+        let now = Date.now
+
+        func seedWorkout(at startedAt: Date, exercises: [TrainingExerciseCatalogItem],
+                         sets: [(exerciseID: String, weight: Double, reps: Int)]) {
+            guard let workout = repository.startFreestyleWorkout(
+                name: "Upper Strength", gymID: nil, bodyweight: currentProfile.bodyweightPounds,
+                unit: .pounds, historyDate: nil, at: startedAt
+            ) else { return }
+            repository.addExercisesToActiveWorkout(exercises)
+            for (exerciseID, weight, reps) in sets {
+                guard let exercise = repository.activeWorkout?.exercises.first(where: { $0.exerciseID == exerciseID }),
+                      var log = repository.workoutSetLogs.first(where: {
+                          $0.workoutID == workout.id && $0.prescriptionID == exercise.id && !$0.isComplete
+                      }) else { continue }
+                log.weight = weight
+                log.reps = reps
+                repository.updateWorkoutSetLog(log)
+                _ = repository.applyWorkoutSetCompletion(logID: log.id, isComplete: true, source: .manual)
+            }
+        }
+
+        for offset in 0..<(withRecords ? 1 : 3) {
+            let completedAt = now.addingTimeInterval(-3_600 - Double(offset) * 120)
+            let duration: TimeInterval = withRecords ? 1_200 : 60
+            seedWorkout(at: completedAt.addingTimeInterval(-duration), exercises: [bench], sets: [(bench.id, 100, 5)])
+            _ = repository.finishActiveWorkout(effort: 0, notes: "", at: completedAt)
+        }
+        seedWorkout(
+            at: now.addingTimeInterval(withRecords ? -2_400 : -180),
+            exercises: withRecords ? [bench, press] : [bench],
+            sets: withRecords ? [(bench.id, 225, 1), (bench.id, 205, 5), (press.id, 80, 8)] : [(bench.id, 100, 5)]
+        )
+    }
+
     private static let uiTestGymFixture = Gym(
         id: UUID(uuidString: "C0000000-0000-0000-0000-000000000063")!,
         name: "Crunch Fitness - South Beach",
@@ -20,6 +61,11 @@ final class AppState: ObservableObject {
         state: "Florida",
         memberCount: 0,
         verifiedLiftCount: 0
+    )
+    private static let uiTestDubaiGym = Gym(
+        id: UUID(uuidString: "D0000000-0000-0000-0000-000000000101")!,
+        name: "GymNation - Bur Dubai", city: "Dubai", state: "Dubai",
+        memberCount: 0, verifiedLiftCount: 0, countryCode: "AE"
     )
     private static let uiTestSearchGymFixture = Gym(
         id: UUID(uuidString: "C0000000-0000-0000-0000-000000000064")!,
@@ -40,13 +86,22 @@ final class AppState: ObservableObject {
     @Published var notificationNavigationMessage: String?
     @Published var notificationDestinationLoading = false
     @Published var friendActivityShareError: String?
+    @Published var pendingBodyweightRefreshOwnerID: UUID?
     @Published var selectedWorkoutPlanID = MockData.defaultWorkoutPlanID
     @Published var showingPasswordUpdate = false
+    @Published private(set) var remotePresentationGeneration = UUID()
+    @Published private(set) var remotePresentationError: String?
+    @Published private var remotePresentationViewerID: UUID?
+    private var isRemotePresentationActive = false
+    private var isTrackingRemotePresentation = false
+    private var remotePresentationCheck: Task<Void, Never>?
+    private var pendingBlockChanges = 0
     private var cancellables = Set<AnyCancellable>()
     private let friendActivityNetworkMonitor = NWPathMonitor()
     private var friendActivityWasConnected: Bool?
     var profilePhotoMutation = 0
-    var profilePhotoDownloadsInFlight: Set<String> = []
+    var profilePhotoDownloadsInFlight = Set<String>()
+    var bodyweightHistoryRequestID: UUID?
     let router: AppRouter
     let sessionStore: SessionStore
     let profileStore: ProfileStore
@@ -67,6 +122,7 @@ final class AppState: ObservableObject {
     private var forwardedObjectWillChangeTask: Task<Void, Never>?
     private var postAuthenticationRefreshTask: Task<Void, Never>?
     private var notificationDestinationTask: Task<Void, Never>?
+    private var pendingForumNotification: (post: ForumPost, isCurrent: @MainActor () -> Bool)?
     private let launchSignpostID: OSSignpostID
     private var didRecordLaunchReady = false
 
@@ -145,7 +201,8 @@ final class AppState: ObservableObject {
             leaderboardService: resolvedServiceContainer.leaderboards,
             verificationService: resolvedServiceContainer.verification,
             mediaUploadService: resolvedServiceContainer.media,
-            analyticsService: resolvedServiceContainer.analytics
+            analyticsService: resolvedServiceContainer.analytics,
+            prepareForPRSharing: workoutSyncStore.prepareForPRSharing(workoutID:ownerID:)
         )
         self.competitionStore = resolvedCompetitionStore
         self.workoutPRSubmissionStore = WorkoutPRSubmissionStore(
@@ -178,7 +235,32 @@ final class AppState: ObservableObject {
                 self?.scheduleForwardedObjectWillChange()
             }
             .store(in: &cancellables)
+        self.sessionStore.$session
+            .map { $0?.userID }
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in
+                guard let self, self.isTrackingRemotePresentation else { return }
+                self.invalidateRemotePresentation()
+                Task { await self.verifyRemotePresentation() }
+            }
+            .store(in: &cancellables)
         self.accountSocialStore.objectWillChange
+            .sink { [weak self] _ in
+                self?.scheduleForwardedObjectWillChange()
+            }
+            .store(in: &cancellables)
+        self.accountSocialStore.$blocks
+            .map { Set($0.map(\.blockedID)) }
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in
+                guard let self, self.isTrackingRemotePresentation, !self.isDemoMode else { return }
+                self.invalidateRemotePresentation()
+                Task { await self.verifyRemotePresentation() }
+            }
+            .store(in: &cancellables)
+        self.notificationStore.objectWillChange
             .sink { [weak self] _ in
                 self?.scheduleForwardedObjectWillChange()
             }
@@ -194,8 +276,13 @@ final class AppState: ObservableObject {
                 guard let self else { return }
                 let wasConnected = self.friendActivityWasConnected
                 self.friendActivityWasConnected = connected
-                if wasConnected == false && connected && !self.repository.pendingFriendActivityShares.isEmpty {
-                    await self.retryFriendActivityShares()
+                if wasConnected == false && connected {
+                    if let ownerID = self.pendingBodyweightRefreshOwnerID {
+                        await self.retryPendingBodyweightRefresh(for: ownerID)
+                    }
+                    if !self.repository.pendingFriendActivityShares.isEmpty {
+                        await self.retryFriendActivityShares()
+                    }
                 }
             }
         }
@@ -265,7 +352,11 @@ final class AppState: ObservableObject {
     }
 
     func restoreAccount() async {
-        guard accountStatus == .restoring else { return }
+        switch accountStatus {
+        case .restoring: break
+        case .failure: accountStatus = .restoring
+        default: return
+        }
 #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-removePersonalWorkoutDemoHistory") {
             repository.removePersonalWorkoutDemoHistory()
@@ -309,6 +400,11 @@ final class AppState: ObservableObject {
             profile.yearsExperience = 0
             repository.currentProfile = profile
             profileStore.saveProfile(profile)
+            accountSocialStore.clear()
+            if ProcessInfo.processInfo.arguments.contains("-uiTestingCompetitionFixture") {
+                repository.seedDemoLeaderboardDataIfNeeded()
+                repository.gyms.append(Self.uiTestDubaiGym)
+            }
             activeWorkoutStore.synchronizeAccountScope()
             accountSession = AccountSession(
                 userID: profile.id,
@@ -320,12 +416,15 @@ final class AppState: ObservableObject {
         }
         if ProcessInfo.processInfo.arguments.contains("-uiTestingDemoMode") {
             await enterDemoMode()
+            if ProcessInfo.processInfo.arguments.contains("-uiTestingMe") {
+                router.selectedTab = .profile
+            }
             if ProcessInfo.processInfo.arguments.contains("-uiTestingEmptyRecentPRs") {
                 repository.lifts.removeAll { $0.userID == repository.currentProfile.id }
             }
             if ProcessInfo.processInfo.arguments.contains("-uiTestingGymFixture") {
                 let gym = Self.uiTestGymFixture
-                repository.gyms = [gym, Self.uiTestSearchGymFixture]
+                repository.gyms = [gym, Self.uiTestSearchGymFixture, Self.uiTestDubaiGym]
                 repository.joinedGymIDs = [gym.id]
                 repository.currentProfile.primaryGymID = gym.id
                 repository.currentProfile.primaryGymName = gym.name
@@ -334,14 +433,19 @@ final class AppState: ObservableObject {
                 let gym = Self.uiTestGymFixture
                 var athlete = MockData.demoProfile
                 athlete.id = UUID(uuidString: "A0000000-0000-0000-0000-000000000001")!
-                athlete.username = "launch_lifter"
-                athlete.displayName = "Launch Lifter"
+                athlete.username = "marcus_reed"
+                athlete.displayName = "Marcus Reed"
                 athlete.bodyweightPounds = 180
                 athlete.city = gym.city
                 athlete.state = gym.state
                 athlete.primaryGymID = gym.id
                 athlete.primaryGymName = gym.name
                 repository.profiles = [athlete, repository.currentProfile]
+                if let social = serviceContainer.social as? MockSocialService {
+                    social.friendshipRequests = ProcessInfo.processInfo.arguments.contains("-uiTestingIncomingFriendRequest")
+                        ? [FriendRequest(id: UUID(), userID: athlete.id, displayName: athlete.displayName,
+                                         isIncoming: true, isAccepted: false)] : []
+                }
                 repository.gyms = [gym, Self.uiTestSearchGymFixture]
                 let athleteLift = LiftSubmission(
                     id: UUID(uuidString: "A0000000-0000-0000-0000-000000000002")!,
@@ -375,6 +479,75 @@ final class AppState: ObservableObject {
                 currentUserLift.userID = repository.currentProfile.id
                 currentUserLift.caption = "Current athlete media fixture"
                 repository.lifts = [athleteLift, currentUserLift]
+                if ProcessInfo.processInfo.arguments.contains("-uiTestingComparisonFixture") {
+                    repository.lifts[1].weight = 205
+                    repository.lifts[1].normalizedWeightKilograms = RankingCalculator.poundsToKilograms(205)
+                    repository.lifts[1].estimatedOneRepMax = 205
+                    repository.lifts[1].bodyweightAtLift = repository.currentProfile.bodyweightPounds
+                    repository.lifts[1].bodyweightMultiple = 205 / repository.currentProfile.bodyweightPounds
+                    for (movement, ownWeight, rivalWeight) in [
+                        (CompetitiveMovement.backSquat, 405.0, 365.0),
+                        (CompetitiveMovement.conventionalDeadlift, 455.0, 495.0),
+                        (CompetitiveMovement.standingBarbellOverheadPress, 115.0, 155.0),
+                        (CompetitiveMovement.bentOverBarbellRow, 135.0, 185.0),
+                        (CompetitiveMovement.dumbbellBenchPress, 65.0, 90.0)
+                    ] {
+                        for (template, weight) in [(currentUserLift, ownWeight), (athleteLift, rivalWeight)] {
+                            var lift = template
+                            lift.id = UUID()
+                            lift.exerciseID = movement.canonicalExerciseID
+                            lift.exerciseName = movement.title
+                            lift.competitiveMovement = movement
+                            lift.weight = weight
+                            lift.weightPerHand = movement.recordsWeightPerHand
+                            if movement == .standingBarbellOverheadPress || movement == .bentOverBarbellRow || movement == .dumbbellBenchPress {
+                                lift.repetitions = 8
+                                lift.isActualOneRepMax = false
+                            }
+                            lift.normalizedWeightKilograms = RankingCalculator.poundsToKilograms(weight)
+                            lift.estimatedOneRepMax = RankingCalculator.epleyOneRepMax(weight: weight, repetitions: lift.repetitions)
+                            lift.bodyweightAtLift = template.userID == athlete.id ? athlete.bodyweightPounds : repository.currentProfile.bodyweightPounds
+                            lift.bodyweightMultiple = weight / lift.bodyweightAtLift
+                            repository.lifts.append(lift)
+                        }
+                    }
+                    for (exerciseID, ownWeight, rivalWeight, perHand) in [
+                        ("incline_db_press", 55.0, 80.0, true),
+                        ("bb_close_grip_bench", 155.0, 225.0, false),
+                        ("triceps_pressdown", 50.0, 70.0, false),
+                        ("leg_press", 360.0, 410.0, false),
+                        ("db_split_squat", 40.0, 50.0, true),
+                        ("seated_leg_curl", 90.0, 110.0, false),
+                        ("romanian_deadlift", 185.0, 225.0, false),
+                        ("hip_thrust", 225.0, 275.0, false),
+                        ("db_seated_press", 40.0, 60.0, true),
+                        ("cable_lateral_raise", 15.0, 20.0, false),
+                        ("overhead_triceps_extension", 40.0, 60.0, false)
+                    ] {
+                        guard let exercise = repository.trainingExerciseCatalog.first(where: { $0.id == exerciseID }) else { continue }
+                        for (template, weight) in [(currentUserLift, ownWeight), (athleteLift, rivalWeight)] {
+                            var lift = template
+                            lift.id = UUID()
+                            lift.exerciseID = exerciseID
+                            lift.exerciseName = exercise.name
+                            lift.competitiveMovement = nil
+                            lift.weight = weight
+                            lift.weightPerHand = perHand
+                            lift.repetitions = 8
+                            lift.isActualOneRepMax = false
+                            lift.normalizedWeightKilograms = RankingCalculator.poundsToKilograms(weight)
+                            lift.estimatedOneRepMax = RankingCalculator.epleyOneRepMax(weight: weight, repetitions: 8)
+                            lift.bodyweightAtLift = template.userID == athlete.id ? athlete.bodyweightPounds : repository.currentProfile.bodyweightPounds
+                            lift.bodyweightMultiple = weight / lift.bodyweightAtLift
+                            lift.variation = exercise.equipment == "Machine" ? (exerciseID == "leg_press" ? "Plate-loaded" : "Stack") : exercise.equipment
+                            lift.remoteVideoURL = nil
+                            lift.evidenceStatus = .selfReported
+                            lift.verificationStatus = .selfReported
+                            lift.caption = "Accessory comparison demo"
+                            repository.lifts.append(lift)
+                        }
+                    }
+                }
             }
             if ProcessInfo.processInfo.arguments.contains("-uiTestingFocusedWorkoutSet") {
                 let workoutID = UUID(uuidString: "D0000000-0000-0000-0000-000000000001")!
@@ -430,11 +603,36 @@ final class AppState: ObservableObject {
             if ProcessInfo.processInfo.arguments.contains("-uiTestingNoActiveWorkout") {
                 repository.discardActiveWorkout()
             }
-            if ProcessInfo.processInfo.arguments.contains("-uiTestingPlannedActiveWorkout") {
+            if ProcessInfo.processInfo.arguments.contains("-uiTestingFreshBodyweightEditor") {
+                repository.bodyweightEntries = []
+                repository.currentProfile.bodyweightPounds = 247
+            }
+            if ProcessInfo.processInfo.arguments.contains("-uiTestingWorkoutCelebration") ||
+                ProcessInfo.processInfo.arguments.contains("-uiTestingWorkoutCelebrationNoRecords") {
+                seedWorkoutCelebrationFixture(
+                    withRecords: ProcessInfo.processInfo.arguments.contains("-uiTestingWorkoutCelebration")
+                )
+            } else if ProcessInfo.processInfo.arguments.contains("-uiTestingPlannedActiveWorkout") ||
+                ProcessInfo.processInfo.arguments.contains("-uiTestingCompletedPlannedWorkout") ||
+                ProcessInfo.processInfo.arguments.contains("-uiTestingSingleSessionProgram") {
                 repository.discardActiveWorkout()
                 if let session = repository.workoutSessions.first(where: { session in
                     repository.workoutPrescriptions.contains { $0.sessionID == session.id }
                 }) {
+                    if ProcessInfo.processInfo.arguments.contains("-uiTestingSingleSessionProgram"),
+                       let week = repository.workoutWeeks.first(where: { $0.id == session.weekID }),
+                       let prescription = repository.workoutPrescriptions.first(where: { $0.sessionID == session.id }) {
+                        let weekIDs = Set(repository.workoutWeeks.filter { $0.planID == week.planID }.map(\.id))
+                        let sessionIDs = Set(repository.workoutSessions.filter { weekIDs.contains($0.weekID) }.map(\.id))
+                        let prescriptionIDs = Set(repository.workoutPrescriptions.filter { sessionIDs.contains($0.sessionID) }.map(\.id))
+                        repository.workoutSessions.removeAll { sessionIDs.contains($0.id) && $0.id != session.id }
+                        repository.workoutPrescriptions.removeAll { sessionIDs.contains($0.sessionID) && $0.id != prescription.id }
+                        if let index = repository.workoutPrescriptions.firstIndex(where: { $0.id == prescription.id }) {
+                            repository.workoutPrescriptions[index].sets = 1
+                        }
+                        repository.workoutSetLogs.removeAll { $0.workoutID == nil && prescriptionIDs.contains($0.prescriptionID) }
+                        repository.completedWorkouts.removeAll { $0.sourcePlanID == week.planID }
+                    }
                     let startedWorkout = repository.startWorkout(
                         session: session,
                         planID: repository.workoutWeeks.first { $0.id == session.weekID }?.planID,
@@ -449,12 +647,15 @@ final class AppState: ObservableObject {
                         log.reps = 5
                         repository.updateWorkoutSetLog(log)
                         _ = repository.applyWorkoutSetCompletion(logID: log.id, isComplete: true, source: .manual)
+                        if ProcessInfo.processInfo.arguments.contains("-uiTestingCompletedPlannedWorkout") {
+                            _ = repository.finishActiveWorkout(effort: 3, notes: "", at: .now.addingTimeInterval(1))
+                        }
                     }
                 }
             } else if ProcessInfo.processInfo.arguments.contains("-uiTestingActiveWorkout") {
                 repository.discardActiveWorkout()
                 _ = repository.startFreestyleWorkout(
-                    name: "Upper Strength",
+                    name: UserDefaults.standard.string(forKey: "uiTestingWorkoutName") ?? "Upper Strength",
                     gymID: nil,
                     bodyweight: currentProfile.bodyweightPounds,
                     unit: currentProfile.preferredUnit
@@ -487,25 +688,42 @@ final class AppState: ObservableObject {
             accountStatus = .configurationRequired
             return
         }
+        var generation = sessionStore.accountGeneration
+        var verifiedAccount = false
         do {
-            guard let session = try await sessionStore.restoreAccountSession() else {
+            let restored = try await sessionStore.restoreAccountSession()
+            guard accountStatus == .restoring, sessionStore.accountGeneration == restored.generation else { return }
+            generation = restored.generation
+            guard restored.session != nil else {
+                accountMessage = nil
                 accountStatus = .signedOut
                 return
             }
-            accountSession = session
-            if let appleUserIdentifier = AppleIdentityStore.userIdentifier,
-               let credentialState = await AppleIdentityStore.credentialState(for: appleUserIdentifier),
-               [.revoked, .notFound, .transferred].contains(credentialState) {
-                await handleAppleCredentialRevoked()
-                return
+            verifiedAccount = true
+            if let appleUserIdentifier = AppleIdentityStore.userIdentifier {
+                let credentialState = await AppleIdentityStore.credentialState(for: appleUserIdentifier)
+                guard sessionStore.accountGeneration == generation, accountStatus == .restoring else { return }
+                if let credentialState, [.revoked, .notFound, .transferred].contains(credentialState) {
+                    await handleAppleCredentialRevoked()
+                    return
+                }
             }
-            try await loadAuthenticatedAccount()
+            try await loadAuthenticatedAccount(expectedGeneration: generation)
+        } catch is CancellationError {
+            return
         } catch {
-            accountMessage = userMessage(error)
+            guard sessionStore.accountGeneration == generation, accountStatus == .restoring else { return }
+            let message = userMessage(error)
             sessionStore.clearRemoteAccountState()
             accountSocialStore.clear()
             profilePhotoStore.clearMemoryCache()
-            accountStatus = .signedOut
+            if !verifiedAccount, error as? LiftRankServiceError == .sessionExpired {
+                accountMessage = message
+                accountStatus = .signedOut
+            } else {
+                accountMessage = nil
+                accountStatus = .failure(message)
+            }
         }
     }
 
@@ -571,6 +789,10 @@ final class AppState: ObservableObject {
         notificationStore.clear()
         workoutPRSubmissionStore.clearAccountScopedMedia()
         postAuthenticationRefreshTask?.cancel()
+        profileStore.invalidateVisitorCardRequests()
+        competitionStore.invalidatePlaybackURLs()
+        bodyweightHistoryRequestID = nil
+        pendingBodyweightRefreshOwnerID = nil
         repository.clearLocalUserData()
         isLoadingInitialTrainingData = false
         profilePhotoStore.removeNamespace(.authenticated)
@@ -589,29 +811,30 @@ final class AppState: ObservableObject {
     func handleAuthCallback(_ url: URL) async {
         guard url.scheme?.lowercased() == "liftrank",
               url.host?.lowercased() == "auth-callback" else { return }
-        let callbackType = Self.authCallbackValue(named: "type", in: url)?.lowercased()
-        let isRecovery = callbackType == "recovery"
-        let hasCallbackError = ["error", "error_code", "error_description"].contains {
-            Self.authCallbackValue(named: $0, in: url) != nil
-        }
-        let isEmailConfirmation = !isRecovery && (
-            callbackType == "signup" ||
-            Self.authCallbackValue(named: "code", in: url) != nil ||
-            Self.authCallbackValue(named: "access_token", in: url) != nil
-        )
-
-        if isEmailConfirmation, hasCallbackError {
-            accountMessage = "We couldn't confirm your email. The link may have expired; request a new confirmation email and try again."
-            accountStatus = .signedOut
-            return
-        }
-
-        await performAccountOperation {
-            self.showingPasswordUpdate = false
-            self.accountSession = try await self.sessionStore.handleAuthCallback(url)
-            if isRecovery { self.accountStatus = .signedOut }
-            self.showingPasswordUpdate = isRecovery
-            if !isRecovery { try await self.loadAuthenticatedAccount() }
+        guard beginAccountMutation() else { return }
+        defer { endAccountMutation() }
+        let isRecovery = Self.authCallbackValue(named: "type", in: url) == "recovery"
+        let replacesStartupRestore = accountStatus == .restoring
+        var generation = sessionStore.accountGeneration
+        showingPasswordUpdate = false
+        do {
+            generation = try await sessionStore.handleAuthCallback(url)
+            guard sessionStore.accountGeneration == generation, !Task.isCancelled else { return }
+            if isRecovery {
+                accountStatus = .signedOut
+                showingPasswordUpdate = true
+            } else {
+                try await loadAuthenticatedAccount(expectedGeneration: generation)
+            }
+        } catch {
+            guard sessionStore.accountGeneration == generation, !Task.isCancelled else { return }
+            let message = userMessage(error)
+            if replacesStartupRestore, accountStatus == .restoring {
+                sessionStore.clearRemoteAccountState()
+                accountStatus = .failure(message)
+            } else {
+                accountMessage = message
+            }
         }
     }
 
@@ -708,6 +931,10 @@ final class AppState: ObservableObject {
         notificationStore.clear()
         workoutPRSubmissionStore.clearAccountScopedMedia()
         postAuthenticationRefreshTask?.cancel()
+        profileStore.invalidateVisitorCardRequests()
+        competitionStore.invalidatePlaybackURLs()
+        bodyweightHistoryRequestID = nil
+        pendingBodyweightRefreshOwnerID = nil
         repository.clearLocalUserData()
         isLoadingInitialTrainingData = false
         profilePhotoStore.removeNamespace(.authenticated)
@@ -741,12 +968,28 @@ final class AppState: ObservableObject {
         analyticsStore.updateService(container.analytics)
     }
 
-    func deleteAuthenticatedAccount() async {
+    func deleteAuthenticatedAccount(appleAuthorizationCode: String? = nil) async {
         await performAccountOperation {
             guard self.isAuthenticated, !self.isDemoMode else { throw LiftRankServiceError.permissionDenied }
-            await self.notificationStore.revokeCurrentDevice()
-            try await self.sessionStore.deleteAuthenticatedAccount()
+            guard self.accountSession?.userID == self.currentProfile.id else { throw LiftRankServiceError.sessionExpired }
+            let ownerID = self.currentProfile.id
+            guard try await self.sessionStore.deleteAuthenticatedAccount(appleAuthorizationCode: appleAuthorizationCode),
+                  self.currentProfile.id == ownerID else { return }
+            self.notificationDestinationTask?.cancel()
+            self.notificationDestinationTask = nil
+            self.notificationDestinationLoading = false
+            self.notificationNavigationMessage = nil
+            self.router.forumPostToOpen = nil
+            self.router.forumCommentToOpen = nil
+            LiftRankApplicationDelegate.pendingDestination = nil
+            self.notificationStore.clear()
+            self.postAuthenticationRefreshTask?.cancel()
             self.workoutPRSubmissionStore.clearAccountScopedMedia()
+            self.competitionStore.clearLiftVideoRecovery(ownerID: ownerID)
+            self.profileStore.invalidateVisitorCardRequests()
+            self.competitionStore.invalidatePlaybackURLs()
+            self.bodyweightHistoryRequestID = nil
+            self.pendingBodyweightRefreshOwnerID = nil
             self.repository.clearLocalUserData()
             self.profilePhotoStore.removeNamespace(.authenticated)
             self.sessionStore.clearRemoteAccountState()
@@ -838,19 +1081,26 @@ final class AppState: ObservableObject {
         } catch { accountMessage = userMessage(error) }
     }
 
-    private func loadAuthenticatedAccount() async throws {
+    private func loadAuthenticatedAccount(expectedGeneration: Int? = nil) async throws {
+        let generation = expectedGeneration ?? sessionStore.accountGeneration
+        guard sessionStore.accountGeneration == generation else { throw CancellationError() }
         guard let accountUserID = accountSession?.userID else { throw LiftRankServiceError.sessionExpired }
-        if repository.currentProfile.id != accountUserID {
-            workoutPRSubmissionStore.clearAccountScopedMedia()
-            repository.clearLocalUserData()
-        }
+        let profile = try await profileStore.fetchAuthenticatedProfile()
+        guard sessionStore.accountGeneration == generation, accountSession?.userID == accountUserID,
+              profile.id == accountUserID else { throw LiftRankServiceError.sessionExpired }
         let pendingAvatarPath = await profilePhotoStore.pendingUploadPathWithoutBlockingUI(
             userID: accountUserID,
             mode: .authenticated
         )
-        let profile = try await profileStore.fetchAuthenticatedProfile()
-        guard accountSession?.userID == accountUserID,
-              profile.id == accountUserID else { throw LiftRankServiceError.sessionExpired }
+        guard sessionStore.accountGeneration == generation else { throw CancellationError() }
+        if repository.currentProfile.id != accountUserID {
+            workoutPRSubmissionStore.clearAccountScopedMedia()
+            profileStore.invalidateVisitorCardRequests()
+            competitionStore.invalidatePlaybackURLs()
+            bodyweightHistoryRequestID = nil
+            pendingBodyweightRefreshOwnerID = nil
+            repository.clearLocalUserData()
+        }
         profileStore.applyAuthenticatedProfile(
             profile,
             retainingDemoProfiles: sessionStore.usesDemoAuthenticationService
@@ -863,13 +1113,13 @@ final class AppState: ObservableObject {
             profileStore.saveProfile(localProfile)
             do {
                 localProfile.avatarPath = try await uploadProfilePhotoIfNeeded(avatarPath: pendingAvatarPath)
-                guard accountSession?.userID == accountUserID,
+                guard sessionStore.accountGeneration == generation, accountSession?.userID == accountUserID,
                       repository.currentProfile.id == accountUserID else {
                     throw LiftRankServiceError.sessionExpired
                 }
                 profileStore.saveProfile(localProfile)
             } catch {
-                guard accountSession?.userID == accountUserID,
+                guard sessionStore.accountGeneration == generation, accountSession?.userID == accountUserID,
                       repository.currentProfile.id == accountUserID else {
                     throw LiftRankServiceError.sessionExpired
                 }
@@ -878,7 +1128,7 @@ final class AppState: ObservableObject {
         } else if let remoteAvatarPath = profile.avatarPath {
             profilePhotoStore.markUploadComplete(avatarPath: remoteAvatarPath)
         }
-        guard accountSession?.userID == accountUserID,
+        guard sessionStore.accountGeneration == generation, accountSession?.userID == accountUserID,
               repository.currentProfile.id == accountUserID else {
             throw LiftRankServiceError.sessionExpired
         }
@@ -890,7 +1140,7 @@ final class AppState: ObservableObject {
             outstandingLegalDocuments = []
             accountStatus = .needsOnboarding
         }
-        guard accountSession?.userID == accountUserID,
+        guard sessionStore.accountGeneration == generation, accountSession?.userID == accountUserID,
               repository.currentProfile.id == accountUserID else { throw LiftRankServiceError.sessionExpired }
         schedulePostAuthenticationRefresh(for: accountUserID)
         await cacheAuthenticatedProfilePhotoIfNeeded()
@@ -939,37 +1189,47 @@ final class AppState: ObservableObject {
         await requestPushRegistrationIfNeeded()
     }
 
-    private func synchronizeAuthenticatedBodyweightEntries(for userID: UUID) async {
+    @discardableResult
+    func retryPendingBodyweightRefresh(for ownerID: UUID) async -> Bool {
+        guard accountSession?.userID == ownerID, repository.currentProfile.id == ownerID,
+              isAuthenticated, !isDemoMode else { return false }
+        guard pendingBodyweightRefreshOwnerID == ownerID else { return true }
+        return await synchronizeAuthenticatedBodyweightEntries(for: ownerID, reportsFailure: false)
+    }
+
+    @discardableResult
+    func synchronizeAuthenticatedBodyweightEntries(for userID: UUID, reportsFailure: Bool = true) async -> Bool {
+        guard accountSession?.userID == userID, repository.currentProfile.id == userID,
+              !Task.isCancelled else { return false }
+        // Reset any previous account's progress cache before applying this viewer's history.
+        _ = trainingProgressStore.bodyweightEntries
+        let requestID = UUID()
+        bodyweightHistoryRequestID = requestID
         do {
-            let entries = try await profileStore.synchronizeBodyweightEntries(
-                repository.bodyweightEntries,
-                knownSyncedIDs: repository.syncedBodyweightEntryIDs
-            )
-            guard accountSession?.userID == userID,
-                  repository.currentProfile.id == userID,
-                  accountStatus == .authenticated || accountStatus == .guest else {
-                throw LiftRankServiceError.sessionExpired
+            let history = try await profileStore.fetchBodyweightHistory(ownerID: userID)
+            guard accountSession?.userID == userID, repository.currentProfile.id == userID,
+                  accountStatus == .authenticated || accountStatus == .guest,
+                  !Task.isCancelled else { return false }
+            guard bodyweightHistoryRequestID == requestID else { return true }
+            if repository.bodyweightEntries != history.entries {
+                repository.bodyweightEntries = history.entries
             }
-            if repository.bodyweightEntries != entries {
-                repository.bodyweightEntries = entries
+            let currentPounds = history.currentPounds ?? 0
+            if repository.currentProfile.bodyweightPounds != currentPounds {
+                var profile = repository.currentProfile
+                profile.bodyweightPounds = currentPounds
+                profileStore.saveProfile(profile)
             }
-            repository.syncedBodyweightEntryIDs.formUnion(entries.map(\.id))
-            let currentWeight = repository.currentProfile.bodyweightPounds
-            let reconciledWeight = ProfileDataAuthority.latestLoggedBodyweight(
-                profilePounds: currentWeight,
-                entries: repository.bodyweightEntries
-            )
-            if reconciledWeight != currentWeight {
-                var localProfile = repository.currentProfile
-                localProfile.bodyweightPounds = reconciledWeight
-                repository.currentProfile = localProfile
-                profileStore.saveProfile(localProfile)
-            }
+            repository.persistWorkoutSnapshotWithoutBlockingUI()
+            if pendingBodyweightRefreshOwnerID == userID { pendingBodyweightRefreshOwnerID = nil }
+            return true
         } catch {
-            guard accountSession?.userID == userID,
-                  repository.currentProfile.id == userID,
-                  accountStatus == .authenticated || accountStatus == .guest else { return }
-            accountMessage = userMessage(error)
+            guard accountSession?.userID == userID, repository.currentProfile.id == userID,
+                  accountStatus == .authenticated || accountStatus == .guest,
+                  !Task.isCancelled else { return false }
+            guard bodyweightHistoryRequestID == requestID else { return true }
+            if reportsFailure { accountMessage = userMessage(error) }
+            return false
         }
     }
 
@@ -1059,6 +1319,80 @@ final class AppState: ObservableObject {
         _ = await (competitionRefresh, notificationRefresh, blockRefresh)
     }
 
+    var canPresentRemoteData: Bool {
+        isDemoMode || (isRemotePresentationActive && isAuthenticated
+            && remotePresentationViewerID == currentProfile.id && accountSession?.userID == currentProfile.id)
+    }
+
+    func setRemotePresentationActive(_ active: Bool) {
+        let shouldInvalidate = !isTrackingRemotePresentation || isRemotePresentationActive != active
+        isTrackingRemotePresentation = true
+        isRemotePresentationActive = active
+        if shouldInvalidate { invalidateRemotePresentation() }
+        if active { Task { await verifyRemotePresentation() } }
+    }
+
+    func invalidateRemotePresentation() {
+        remotePresentationCheck?.cancel()
+        remotePresentationCheck = nil
+        remotePresentationGeneration = UUID()
+        remotePresentationViewerID = nil
+        remotePresentationError = nil
+        notificationDestinationTask?.cancel()
+        notificationDestinationTask = nil
+        notificationDestinationLoading = false
+        clearPendingForumNotification()
+        profileStore.invalidateVisitorCardRequests()
+        competitionStore.invalidatePlaybackURLs()
+        notificationStore.suspendPresentation(retainingLocalItems: isDemoMode)
+        guard !isDemoMode else { return }
+        competitionStore.suspendRemotePresentation()
+    }
+
+    func verifyRemotePresentation() async {
+        guard isTrackingRemotePresentation, isRemotePresentationActive else { return }
+        if isDemoMode {
+            competitionStore.resumeRemotePresentation(isDemo: true)
+            notificationStore.resumePresentation()
+            return
+        }
+        guard accountStatus == .authenticated || accountStatus == .guest,
+              let viewerID = accountSession?.userID, viewerID == currentProfile.id,
+              pendingBlockChanges == 0, remotePresentationViewerID != viewerID,
+              remotePresentationCheck == nil else { return }
+        remotePresentationError = nil
+        let generation = remotePresentationGeneration
+        let check = Task { @MainActor in
+            defer {
+                if remotePresentationGeneration == generation { remotePresentationCheck = nil }
+            }
+            do {
+                let verifiedViewerID = try await serviceContainer.authentication.verifiedViewerID()
+                guard !Task.isCancelled, remotePresentationGeneration == generation,
+                      accountSession?.userID == viewerID, currentProfile.id == viewerID else { return }
+                guard verifiedViewerID == viewerID else {
+                    remotePresentationError = verifiedViewerID == nil
+                        ? "Sign in again to load account content."
+                        : "The signed-in account changed. Sign in again to load account content."
+                    return
+                }
+                competitionStore.resumeRemotePresentation()
+                notificationStore.resumePresentation()
+                remotePresentationViewerID = viewerID
+                // Ready with the same epoch as all subsequent view reads.
+                async let lifts: Void = refreshProductionLifts()
+                async let inbox: Void = notificationStore.refreshProductionData()
+                _ = await (lifts, inbox)
+            } catch {
+                guard !Task.isCancelled, remotePresentationGeneration == generation,
+                      accountSession?.userID == viewerID, currentProfile.id == viewerID else { return }
+                remotePresentationError = "Couldn’t verify your account. Check your connection and try again."
+            }
+        }
+        remotePresentationCheck = check
+        await check.value
+    }
+
     func isBlocked(_ userID: UUID) -> Bool { accountSocialStore.isBlocked(userID) }
 
     var suggestedTrainingRivals: [(profile: UserProfile, reason: String)] {
@@ -1109,27 +1443,55 @@ final class AppState: ObservableObject {
     }
 
     func searchAthletes(_ query: String, limit: Int = 20) async -> [UserProfile] {
-        let clean = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard clean.count >= 2 else { return [] }
-        let userID = currentProfile.id
         do {
-            let cards = try await serviceContainer.social.searchProfiles(query: clean, limit: limit)
-            guard currentProfile.id == userID else { return [] }
-            for card in cards { profileStore.mergePublicProfileCard(card) }
-            return cards.compactMap { profileStore.profile(id: $0.id) }
-                .filter { $0.id != currentProfile.id && !isBlocked($0.id) }
+            return try await findPublicAthletes(matching: query, limit: limit)
+        } catch is CancellationError {
+            return []
         } catch {
             accountMessage = userMessage(error)
             return []
         }
     }
 
+    func findPublicAthletes(matching query: String, limit: Int = 20) async throws -> [UserProfile] {
+        let clean = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard clean.count >= 2 else { return [] }
+        let userID = currentProfile.id
+        let generation = remotePresentationGeneration
+        guard !isTrackingRemotePresentation || canPresentRemoteData else { throw CancellationError() }
+        do {
+            let cards = try await serviceContainer.social.searchProfiles(query: clean, limit: limit, viewerID: userID)
+            guard currentProfile.id == userID, remotePresentationGeneration == generation, !Task.isCancelled else {
+                throw CancellationError()
+            }
+            for card in cards { profileStore.mergePublicProfileCard(card) }
+            return cards.compactMap { profileStore.profile(id: $0.id) }
+                .filter { $0.id != currentProfile.id && !isBlocked($0.id) }
+        } catch {
+            guard currentProfile.id == userID, remotePresentationGeneration == generation, !Task.isCancelled else {
+                throw CancellationError()
+            }
+            throw error
+        }
+    }
+
     func setBlocked(_ userID: UUID, blocked: Bool) {
         guard userID != currentProfile.id else { return }
+        competitionStore.invalidatePlaybackURLs()
+        let usesRemotePresentation = isTrackingRemotePresentation && !isDemoMode
+        if usesRemotePresentation {
+            pendingBlockChanges += 1
+            invalidateRemotePresentation()
+        }
         Task {
             do {
                 try await accountSocialStore.setBlocked(userID, blocked: blocked)
+                competitionStore.invalidatePlaybackURLs()
             } catch { accountMessage = userMessage(error) }
+            if usesRemotePresentation {
+                pendingBlockChanges -= 1
+                await verifyRemotePresentation()
+            }
         }
     }
 
@@ -1348,31 +1710,38 @@ final class AppState: ObservableObject {
         }
     }
 
-    func markAllNotificationsRead() {
-        notificationStore.markAllRead()
-    }
-
-    func refreshNotifications() async {
-        await notificationStore.refreshProductionData()
-    }
-
-    func openNotification(_ notification: NotificationItem) {
-        let route = notificationStore.open(notification)
-        if let message = notificationDestinationError(notification.destination) {
-            notificationNavigationMessage = message
-            router.selectedTab = .home
-            return
+    func openNotification(id: UUID, generation: UUID?) {
+        guard let item = notificationStore.currentNotification(id: id, generation: generation) else { return }
+        let destination = item.destination
+        openNotificationDestination(destination) { [weak self] in
+            self?.notificationStore.currentNotification(id: id, generation: generation)?.destination == destination
         }
-        openNotificationRoute(route)
     }
 
     func openNotificationDestination(_ destination: NotificationDestination) {
+        openNotificationDestination(destination, inboxIsCurrent: { true })
+    }
+
+    private func openNotificationDestination(
+        _ destination: NotificationDestination,
+        inboxIsCurrent: @escaping @MainActor () -> Bool
+    ) {
+        let ownerID = currentProfile.id
+        let accountGeneration = sessionStore.accountGeneration
+        let presentationGeneration = remotePresentationGeneration
+        let isCurrent: @MainActor () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return !Task.isCancelled && canPresentRemoteData
+                && (!isTrackingRemotePresentation || isRemotePresentationActive)
+                && currentProfile.id == ownerID && sessionStore.accountGeneration == accountGeneration
+                && remotePresentationGeneration == presentationGeneration && inboxIsCurrent()
+        }
+        guard isCurrent() else { return }
         if let message = notificationDestinationError(destination) {
             notificationNavigationMessage = message
-            router.selectedTab = .home
             return
         }
-        openNotificationRoute(notificationStore.route(for: destination))
+        openNotificationRoute(notificationStore.route(for: destination), ownerID: ownerID, isCurrent: isCurrent)
     }
 
     private func notificationDestinationError(_ destination: NotificationDestination) -> String? {
@@ -1381,11 +1750,14 @@ final class AppState: ObservableObject {
         return nil
     }
 
-    private func openNotificationRoute(_ route: NotificationRoute) {
+    private func openNotificationRoute(
+        _ route: NotificationRoute, ownerID: UUID, isCurrent: @escaping @MainActor () -> Bool
+    ) {
         notificationDestinationTask?.cancel()
         notificationDestinationTask = nil
         notificationDestinationLoading = false
         notificationNavigationMessage = nil
+        clearPendingForumNotification()
         switch route {
         case .friendRequests:
             router.sheet = .friendRequests
@@ -1395,21 +1767,23 @@ final class AppState: ObservableObject {
         case .profile(let targetID):
             guard let targetID else {
                 notificationNavigationMessage = "This profile is no longer available."
-                router.selectedTab = .home
                 break
             }
-            if let profile = profileStore.profile(id: targetID) {
+            if targetID == ownerID {
+                selectedProfile = currentProfile
+                selectedTab = AppTab.profile.rawValue
+            } else if isDemoMode, let profile = profileStore.profile(id: targetID) {
                 selectedProfile = profile
                 selectedTab = AppTab.profile.rawValue
             } else {
-                let accountID = currentProfile.id
                 notificationDestinationLoading = true
                 notificationDestinationTask = Task { [weak self] in
                     guard let self else { return }
                     defer { if !Task.isCancelled { notificationDestinationLoading = false } }
+                    guard isCurrent() else { return }
                     do {
                         let profile = try await profileStore.publicProfile(userID: targetID)
-                        guard !Task.isCancelled, currentProfile.id == accountID else { return }
+                        guard isCurrent() else { return }
                         if let profile {
                             selectedProfile = profile
                             selectedTab = AppTab.profile.rawValue
@@ -1417,7 +1791,7 @@ final class AppState: ObservableObject {
                             notificationNavigationMessage = "This profile is no longer available."
                         }
                     } catch {
-                        guard !Task.isCancelled, currentProfile.id == accountID else { return }
+                        guard isCurrent() else { return }
                         notificationNavigationMessage = "Could not open this profile. Check your connection and try again."
                     }
                 }
@@ -1425,21 +1799,20 @@ final class AppState: ObservableObject {
         case .gym(let targetID):
             guard let targetID else {
                 notificationNavigationMessage = "This gym is no longer available."
-                router.selectedTab = .home
                 break
             }
-            if let gym = gyms.first(where: { $0.id == targetID }) {
+            if isDemoMode, let gym = gyms.first(where: { $0.id == targetID }) {
                 selectedGym = gym
                 router.selectedTab = .home
             } else {
-                let accountID = currentProfile.id
                 notificationDestinationLoading = true
                 notificationDestinationTask = Task { [weak self] in
                     guard let self else { return }
                     defer { if !Task.isCancelled { notificationDestinationLoading = false } }
+                    guard isCurrent() else { return }
                     do {
-                        let gym = try await serviceContainer.gyms.gyms().first { $0.id == targetID }
-                        guard !Task.isCancelled, currentProfile.id == accountID else { return }
+                        let gym = try await serviceContainer.gyms.gyms(viewerID: ownerID).first { $0.id == targetID }
+                        guard isCurrent() else { return }
                         if let gym {
                             selectedGym = gym
                             router.selectedTab = .home
@@ -1447,7 +1820,7 @@ final class AppState: ObservableObject {
                             notificationNavigationMessage = "This gym is no longer available."
                         }
                     } catch {
-                        guard !Task.isCancelled, currentProfile.id == accountID else { return }
+                        guard isCurrent() else { return }
                         notificationNavigationMessage = "Could not open this gym. Check your connection and try again."
                     }
                 }
@@ -1464,13 +1837,44 @@ final class AppState: ObservableObject {
                 router.selectedTab = .track
             }
         case .forumPost(let postID, let commentID):
-            router.forumPostToOpen = postID
-            router.forumCommentToOpen = commentID
-            router.selectedTab = .forum
+            notificationDestinationLoading = true
+            notificationDestinationTask = Task { [weak self] in
+                guard let self else { return }
+                defer { if !Task.isCancelled { notificationDestinationLoading = false } }
+                guard isCurrent() else { return }
+                do {
+                    let thread = try await forumStore.thread(postID: postID, viewerID: ownerID)
+                    guard isCurrent() else { return }
+                    guard let thread, thread.post.id == postID else {
+                        notificationNavigationMessage = "This discussion is no longer available."
+                        return
+                    }
+                    pendingForumNotification = (thread.post, isCurrent)
+                    router.forumCommentToOpen = commentID
+                    router.forumPostToOpen = postID
+                    router.selectedTab = .forum
+                } catch {
+                    guard isCurrent() else { return }
+                    notificationNavigationMessage = "Could not open this discussion. Check your connection and try again."
+                }
+            }
         case .home:
             selectedTab = 0
         }
         Haptics.light()
+    }
+
+    func consumeForumNotification(postID: UUID, commentID: UUID?) -> ForumPost? {
+        guard router.forumPostToOpen == postID, router.forumCommentToOpen == commentID else { return nil }
+        defer { clearPendingForumNotification() }
+        guard let pending = pendingForumNotification, pending.post.id == postID, pending.isCurrent() else { return nil }
+        return pending.post
+    }
+
+    private func clearPendingForumNotification() {
+        pendingForumNotification = nil
+        router.forumPostToOpen = nil
+        router.forumCommentToOpen = nil
     }
 
     var currentUserLifts: [LiftSubmission] {
@@ -1507,12 +1911,12 @@ extension AppState {
         )
     }
 
-    func exerciseHistory(for exerciseID: String) -> [ExerciseHistoryEntry] {
-        trainingProgressStore.exerciseHistory(for: exerciseID)
+    func exerciseHistory(for exerciseID: String, setupFilter: ExerciseHistorySetupFilter = .all) -> [ExerciseHistoryEntry] {
+        trainingProgressStore.exerciseHistory(for: exerciseID, setupFilter: setupFilter)
     }
 
-    func exerciseRecords(for exerciseID: String) -> ExerciseRecords {
-        trainingProgressStore.exerciseRecords(for: exerciseID)
+    func exerciseRecords(for exerciseID: String, setupFilter: ExerciseHistorySetupFilter = .all) -> ExerciseRecords {
+        trainingProgressStore.exerciseRecords(for: exerciseID, setupFilter: setupFilter)
     }
 
     var plateauInsights: [PlateauInsight] {

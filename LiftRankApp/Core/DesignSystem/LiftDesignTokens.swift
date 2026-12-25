@@ -2,6 +2,7 @@ import SwiftUI
 import Observation
 
 enum LiftAccent: String, CaseIterable, Identifiable {
+    case periwinkle = "Periwinkle"
     case lime = "Lime", orange = "Orange", red = "Red", pink = "Pink"
     case purple = "Purple", blue = "Blue", teal = "Teal", green = "Green"
     case crimsonPink = "Crimson Pink", tropicalMint = "Tropical Mint", crestYellow = "Crest Yellow"
@@ -10,6 +11,7 @@ enum LiftAccent: String, CaseIterable, Identifiable {
 
     private var colors: (fill: UInt32, lightText: UInt32) {
         switch self {
+        case .periwinkle: (0xAEB7FF, 0x0054B6)
         case .lime: (0xC7FF00, 0x485D00)
         case .orange: (0xFFB27F, 0x914100)
         case .red: (0xFF9B9E, 0xA0162D)
@@ -26,6 +28,7 @@ enum LiftAccent: String, CaseIterable, Identifiable {
 
     var control: Color {
         let light: UInt32 = switch self {
+        case .periwinkle: 0x005BC4
         case .lime: 0x628000
         case .orange: 0xBD5200
         case .red: 0xCE3048

@@ -14,12 +14,12 @@ struct TrainingTrackerView: View {
     @State var selectedWeekID: UUID?
     @State var selectedSessionForAdd: WorkoutSession?
     @State var selectedSessionToRun: WorkoutSession?
-    @State var pendingSessionToStart: WorkoutSession?
-    @State var pendingFreestyleStart = false
-    @State var pendingWorkoutHistoryDate: Date?
+    @State var requestedWorkoutName = ""
     @State var workoutDateToLog = Date.now
     @State var showingWorkoutDatePicker = false
     @State var showingActiveWorkout = false
+    @State var sessionToRepeat: WorkoutSession?
+    @State var opensWorkoutAfterRepeat = false
     @State var showingWorkoutConflict = false
     @State var showingPlanSwitcher = false
     @State var showingCreatePlan = false
@@ -49,8 +49,17 @@ struct TrainingTrackerView: View {
     @State var workoutHistoryMonth = Calendar.current.dateInterval(of: .month, for: .now)?.start ?? .now
     @State var selectedWorkoutHistoryDate: Date?
     @State var selectedProgressExerciseID: String?
+    @State var progressSetupFilter: ExerciseHistorySetupFilter = .setup(.plateLoaded)
     @State var showingProgressExercisePicker = false
     @State var selectedProgressCategory: TrackerProgressCategory = .consistency
+    @AppStorage("liftrank.progress.pinnedExercises") var storedPinnedProgressExercises = "{}"
+    @State var progressOverviewDays = 30
+    @State var showAllProgressComparisons = false
+    @State var progressComparisonScope = "Period"
+    @State var progressComparisonStart = Calendar.current.date(byAdding: .day, value: -90, to: .now) ?? .now
+    @State var progressComparisonPlanID = ""
+    @State var progressComparisonSessionName: String?
+    @State var showingProgressPinPicker = false
     @AppStorage("liftrank.progress.exercise") var storedProgressExerciseID = ""
     @AppStorage("liftrank.rescheduleSuggestions.enabled") var rescheduleSuggestionsEnabled = true
     @State var rescheduleError: String?
@@ -64,19 +73,21 @@ struct TrainingTrackerView: View {
     @State var savingStrengthGoal = false
     @State var strengthGoalError: String?
     @State var showAllMuscleSetRows = false
-    @State var selectedBodyweightEntry: BodyweightEntry?
+    @State var selectedBodyweightEntry: BodyweightEditorPresentation?
     @State var showAllMuscleVolumeRows = false
     @State var muscleWorkloadFilter: MuscleWorkloadFilter = .logged
-    @State var selectedMuscleMapOrientation: ExerciseMuscleMapOrientation = .front
-    @State var selectedProgressMuscle: ExerciseMuscleRegion?
-    @State var selectedProgressMuscleDate = Date.now
+    struct MuscleSelection: Identifiable, Hashable {
+        let muscle: ExerciseMuscleRegion
+        let weekStart: Date
+        var id: Self { self }
+    }
+
+    @State var selectedProgressMuscle: MuscleSelection?
     @State var didOpenProgress = false
     @State var selectedExerciseWeightTrendDate: Date?
     @State var selectedExerciseStrengthTrendDate: Date?
     @State var selectedPlateauInsight: PlateauInsight?
-    @State var selectedVolumeWeek: VolumeWeekSelection = .thisWeek
-    @State var activityHeatmapPeriod = 90
-    @State var activityHeatmapMeasure = "Time"
+    @State var selectedVolumeWeek: Date?
     @State var selectedStrengthTrendPeriod = "3M"
     @State var selectedBodyProgressPeriod = "1Y"
     @AppStorage("liftrank.dismissedPlateauInsights") var dismissedPlateauInsightIDs = ""

@@ -13,6 +13,8 @@ final class MockAuthenticationService: AuthenticationService {
         self.repository = repository
     }
 
+    func verifiedViewerID() async throws -> UUID? { repository.currentProfile.id }
+
     func restoreSession() async throws -> AccountSession? {
 #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-uiTestingRestoredAuthenticatedAccount") {
@@ -68,12 +70,47 @@ final class MockAuthenticationService: AuthenticationService {
 final class MockProfileService: ProfileService {
     private let repository: DemoRepository
     private var savedPrivacy: ProfilePrivacySettings?
+    private var waistMeasurementsByOwner: [UUID: [WaistMeasurement]] = [:]
     private var shouldFailNextSettingsSave = ProcessInfo.processInfo.arguments.contains("-uiTestingSettingsSaveFailure")
     init(repository: DemoRepository) { self.repository = repository }
     func currentProfile() async throws -> UserProfile { repository.currentProfile }
-    func synchronizeBodyweightEntries(_ localEntries: [BodyweightEntry], knownSyncedIDs: Set<UUID>) async throws -> [BodyweightEntry] { localEntries }
-    func saveBodyweightEntry(_ entry: BodyweightEntry) async throws {}
-    func deleteBodyweightEntry(id: UUID) async throws {}
+    func fetchBodyweightHistory(ownerID: UUID) async throws -> BodyweightHistorySnapshot {
+        BodyweightHistorySnapshot(entries: repository.bodyweightEntries, currentPounds: repository.currentProfile.bodyweightPounds)
+    }
+    func saveBodyweightEntry(_ entry: BodyweightEntry, original: BodyweightEntry?, ownerID: UUID) async throws {}
+    func deleteBodyweightEntry(id: UUID, ownerID: UUID) async throws {}
+    func waistMeasurements(ownerID: UUID) async throws -> [WaistMeasurement] {
+        guard repository.currentProfile.id == ownerID else { throw LiftRankServiceError.sessionExpired }
+        return waistMeasurementsByOwner[ownerID] ?? []
+    }
+
+    func saveWaistMeasurement(_ measurement: WaistMeasurement, original: WaistMeasurement?, ownerID: UUID) async throws {
+        guard repository.currentProfile.id == ownerID, measurement.ownerID == ownerID,
+              original.map({ $0.ownerID == ownerID && $0.id == measurement.id }) ?? true else {
+            throw LiftRankServiceError.sessionExpired
+        }
+        guard measurement.isValid else { throw LiftRankServiceError.invalidInput("Enter 1–300 cm with up to one decimal place.") }
+        var records = waistMeasurementsByOwner[ownerID] ?? []
+        let existing = records.first { $0.id == measurement.id }
+        if existing == measurement { return }
+        guard existing == original else { throw WaistMeasurementConflict.changed }
+        guard !records.contains(where: { $0.id != measurement.id && $0.measuredOn == measurement.measuredOn }) else {
+            throw WaistMeasurementConflict.dateOccupied
+        }
+        records.removeAll { $0.id == measurement.id }
+        records.append(measurement)
+        waistMeasurementsByOwner[ownerID] = records
+    }
+
+    func deleteWaistMeasurement(_ original: WaistMeasurement, ownerID: UUID) async throws {
+        guard repository.currentProfile.id == ownerID, original.ownerID == ownerID else {
+            throw LiftRankServiceError.sessionExpired
+        }
+        guard let existing = waistMeasurementsByOwner[ownerID]?.first(where: { $0.id == original.id }) else { return }
+        guard existing == original else { throw WaistMeasurementConflict.changed }
+        waistMeasurementsByOwner[ownerID]?.removeAll { $0.id == original.id }
+    }
+
     func updateProfile(_ profile: UserProfile) async throws -> UserProfile {
         if shouldFailNextSettingsSave {
             shouldFailNextSettingsSave = false
@@ -130,6 +167,16 @@ final class MockProfileService: ProfileService {
         profile.profileAudience = draft.privacy.profileAudience
         profile.hideLiftVideos = !draft.privacy.showLiftVideos
         _ = try await updateProfile(profile)
+        if draft.updatesPrimaryGym {
+            if let gymID = draft.primaryGymID {
+                guard let gym = repository.gyms.first(where: { $0.id == gymID }) else {
+                    throw LiftRankServiceError.invalidInput("Choose a listed gym.")
+                }
+                guard repository.joinGym(gym, maximumMemberships: 3) else { throw LiftRankServiceError.gymLimitReached }
+            } else {
+                repository.currentProfile.primaryGymName = ""
+            }
+        }
         savedPrivacy = draft.privacy
         return try await authenticatedProfile()
     }
@@ -155,7 +202,7 @@ final class MockProfileService: ProfileService {
         }
         return normalized
     }
-    func profileCard(userID: UUID) async throws -> PublicProfileCard {
+    func profileCard(userID: UUID, viewerID: UUID?) async throws -> PublicProfileCard {
         guard let profile = repository.profiles.first(where: { $0.id == userID }) else {
             throw LiftRankServiceError.server("Profile not found.")
         }
@@ -200,11 +247,88 @@ final class MockProfileService: ProfileService {
 @MainActor
 final class MockLiftService: LiftService {
     private let repository: DemoRepository
+    private var workoutPRSources: [UUID: WorkoutPRCandidate] = [:]
+    private var comparisonFetchCount = 0
     init(repository: DemoRepository) { self.repository = repository }
     func submissions() async throws -> [LiftSubmission] { repository.lifts }
+    func comparisonRecords(with userID: UUID) async throws -> (lifts: [LiftSubmission], workoutSetsShared: Bool) {
+        if ProcessInfo.processInfo.arguments.contains("-uiTestingComparisonRefreshFailure") {
+            comparisonFetchCount += 1
+            if comparisonFetchCount == 2 {
+                try await Task.sleep(for: .seconds(2))
+                throw LiftRankServiceError.networkUnavailable
+            }
+        }
+        let own = try await submissions(forUserID: repository.currentProfile.id)
+        let rival = try await submissions(forUserID: userID)
+        return (own + rival, true)
+    }
+
+    func headToHeadComparison(targetID: UUID, viewerID: UUID, viewerIsFirst: Bool, settings: SavedComparisonSettings?) async throws
+        -> (lifts: [LiftSubmission], workoutSetsShared: Bool) {
+        guard viewerID == repository.currentProfile.id, targetID != viewerID, settings?.isValid ?? true else {
+            throw LiftRankServiceError.permissionDenied
+        }
+        let shared = try await comparisonRecords(with: targetID, viewerID: viewerID)
+        guard let settings else { return shared }
+        return (shared.lifts.filter { settings.includes($0.performedAt) }, shared.workoutSetsShared)
+    }
+
+    func rivalComparison(firstID: UUID, secondID: UUID, viewerID: UUID) async throws -> [RivalComparisonRecord] {
+        let pair = Set([firstID, secondID])
+        guard viewerID == repository.currentProfile.id, pair.count == 2,
+              pair.allSatisfy({ id in id == viewerID || repository.profiles.contains { $0.id == id && $0.profileAudience == .publicProfile } })
+        else { throw LiftRankServiceError.permissionDenied }
+        return repository.lifts.compactMap { lift in
+            guard pair.contains(lift.userID), lift.visibility == .publicLift, lift.resolvedModerationStatus == .clear,
+                  !lift.hasUnavailableStatus else { return nil }
+            let record = RivalComparisonRecord(
+                id: lift.id, userID: lift.userID, exerciseID: lift.exerciseID, exerciseName: lift.exerciseName,
+                kind: .weightReps, kilograms: lift.normalizedWeightKilograms, reps: lift.repetitions,
+                equipment: lift.equipmentType, variation: lift.variation, perHand: lift.weightPerHand ?? false,
+                performedAt: lift.performedAt, source: "Public lift submission", publishedProfile: false, comparisonSetup: nil
+            )
+            return record.isValid(for: pair, viewerID: viewerID) ? record : nil
+        }
+    }
+
+    func savedComparisons(viewerID: UUID, after: UUID?) async throws -> SavedComparisonPage {
+        guard viewerID == repository.currentProfile.id else { throw LiftRankServiceError.permissionDenied }
+        return .init(revision: "0", items: [], nextTargetID: nil)
+    }
+
+    func submissions(forUserID userID: UUID) async throws -> [LiftSubmission] {
+        return repository.lifts.filter { $0.userID == userID }
+    }
     func submit(_ submission: LiftSubmission) async throws -> LiftSubmission {
         repository.addLift(submission, refreshAchievements: false)
         return submission
+    }
+    func publishWorkoutPR(
+        _ candidate: WorkoutPRCandidate, submissionID: UUID, ownerID: UUID, submission: LiftSubmission?,
+        expectedCurrentAssetID: UUID?
+    ) async throws -> LiftSubmission {
+        guard repository.currentProfile.id == ownerID else { throw LiftRankServiceError.permissionDenied }
+        let saved = repository.lifts.first { $0.id == submissionID && $0.userID == ownerID }
+        if let expectedCurrentAssetID {
+            guard submission == nil, let saved, workoutPRSources[submissionID] == candidate,
+                  saved.videoAssetID == expectedCurrentAssetID else { throw LiftRankServiceError.permissionDenied }
+            return saved
+        }
+        guard let workout = repository.completedWorkouts.first(where: { $0.id == candidate.completedWorkoutID }),
+              workout.sets.contains(where: { $0.id == candidate.setID && $0.isPrivate != true }) else {
+            throw LiftRankServiceError.permissionDenied
+        }
+        if let saved {
+            guard let source = workoutPRSources[submissionID], source.completedWorkoutID == candidate.completedWorkoutID,
+                  source.setID == candidate.setID else { throw LiftRankServiceError.permissionDenied }
+            return saved
+        }
+        guard let submission, submission.id == submissionID, submission.userID == ownerID else {
+            throw LiftRankServiceError.permissionDenied
+        }
+        workoutPRSources[submissionID] = candidate
+        return try await submit(submission)
     }
     func removeSubmission(id: UUID) async throws {
         guard let lift = repository.lifts.first(where: { $0.id == id }),
@@ -212,6 +336,7 @@ final class MockLiftService: LiftService {
             throw LiftRankServiceError.invalidInput("Submission not found or no longer available.")
         }
         repository.lifts.removeAll { $0.id == id }
+        workoutPRSources[id] = nil
     }
     func vote(liftID: UUID, vote: LiftVoteValue?) async throws {}
     func report(liftID: UUID, reason: LiftReportReason, note: String) async throws {}
@@ -221,6 +346,30 @@ final class MockLiftService: LiftService {
 final class MockLeaderboardService: LeaderboardService {
     private let repository: DemoRepository
     init(repository: DemoRepository) { self.repository = repository }
+    func monthlySeason(viewerID: UUID) async throws -> RivalSeason {
+        let now = Date.now
+        guard repository.currentProfile.id == viewerID,
+              let month = RivalSeason.calendar.dateInterval(of: .month, for: now) else {
+            throw LiftRankServiceError.sessionExpired
+        }
+        // Standings are a demo fixture and never create submissions or workout history.
+        let others = repository.profiles.filter { $0.id != viewerID }.prefix(4)
+        var athletes = Array(others)
+        athletes.insert(repository.currentProfile, at: min(2, athletes.count))
+        let day = RivalSeason.calendar.component(.day, from: now)
+        var improvement: [RivalSeason.Standing] = []
+        var consistency: [RivalSeason.Standing] = []
+        for (index, athlete) in athletes.enumerated() {
+            improvement.append(.init(id: athlete.id, name: athlete.displayName, rank: index + 1,
+                                     score: [15, 12.5, 10, 7.5, 5][index], movement: .barbellBenchPress))
+            let days = max(1, min(day, 9) - index)
+            consistency.append(.init(id: athlete.id, name: athlete.displayName, rank: min(index + 1, day),
+                                     score: Double(days), movement: nil))
+        }
+        return RivalSeason(startsAt: month.start, endsAt: month.end, asOf: now,
+                           results: [.improvement: improvement, .consistency: consistency])
+    }
+
     func entries(filters: LeaderboardFilters, verifiedOnly: Bool) async throws -> [LeaderboardEntry] {
         var filtered = repository.lifts
         if let exerciseID = filters.exerciseID {
@@ -267,14 +416,44 @@ final class MockGymService: GymService {
 final class MockSocialService: SocialService {
     private let repository: DemoRepository
     private var blockRecords: [UserBlockRecord] = []
+    var friendshipRequests: [FriendRequest]?
+    private var shouldFailNextFriendshipChange = ProcessInfo.processInfo.arguments.contains("-uiTestingFriendshipRequestFailure")
     var shouldFailBlocksFetch = false
     init(repository: DemoRepository) { self.repository = repository }
-    func friendRequests() async throws -> [FriendRequest] { [] }
+    func friendRequests() async throws -> [FriendRequest] { friendshipRequests ?? [] }
     func requestFriendship(userID: UUID) async throws {
-        throw LiftRankServiceError.invalidInput("Friend requests require a signed-in account.")
+        guard friendshipRequests != nil else {
+            throw LiftRankServiceError.invalidInput("Friend requests require a signed-in account.")
+        }
+        if shouldFailNextFriendshipChange {
+            shouldFailNextFriendshipChange = false
+            throw LiftRankServiceError.server("Couldn't send the friend request. Try again.")
+        }
+        guard userID != repository.currentProfile.id,
+              let profile = repository.profiles.first(where: { $0.id == userID }),
+              friendshipRequests?.contains(where: { $0.userID == userID }) == false else {
+            throw LiftRankServiceError.invalidInput("A friendship or pending request already exists.")
+        }
+        friendshipRequests?.append(FriendRequest(
+            id: UUID(), userID: userID, displayName: profile.displayName,
+            isIncoming: false, isAccepted: false
+        ))
     }
     func respondToFriendship(id: UUID, accept: Bool) async throws {
-        throw LiftRankServiceError.invalidInput("Friend requests require a signed-in account.")
+        guard var requests = friendshipRequests else {
+            throw LiftRankServiceError.invalidInput("Friend requests require a signed-in account.")
+        }
+        guard let index = requests.firstIndex(where: { $0.id == id && $0.isIncoming && !$0.isAccepted }) else {
+            throw LiftRankServiceError.permissionDenied
+        }
+        let request = requests[index]
+        if accept {
+            requests[index] = FriendRequest(id: request.id, userID: request.userID,
+                displayName: request.displayName, isIncoming: true, isAccepted: true)
+        } else {
+            requests.remove(at: index)
+        }
+        friendshipRequests = requests
     }
     func searchProfiles(query: String, limit: Int) async throws -> [PublicProfileCard] {
         let clean = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -377,13 +556,9 @@ final class MockVerificationService: VerificationService {
 }
 
 struct MockMediaUploadService: MediaUploadService {
-    func upload(localURL: URL?) async throws -> URL? {
-        try await Task.sleep(for: .milliseconds(450))
-        return localURL ?? URL(fileURLWithPath: "/tmp/liftrank-demo-video.mov")
-    }
-    func uploadLiftVideo(localURL: URL, liftID: UUID, progress: @escaping @Sendable (Double) -> Void) async throws -> LiftMediaAsset {
+    func uploadLiftVideo(localURL: URL, liftID: UUID, ownerID: UUID, progress: @escaping @Sendable (Double) -> Void) async throws -> LiftMediaAsset {
         progress(1)
-        return LiftMediaAsset(id: UUID(), ownerID: MockData.demoUserID, storagePath: localURL.path, contentType: "video/quicktime", byteCount: 0, createdAt: .now)
+        return LiftMediaAsset(id: UUID(), ownerID: ownerID, storagePath: localURL.path, contentType: "video/quicktime", byteCount: 0, createdAt: .now)
     }
     func signedPlaybackURL(assetID: UUID) async throws -> URL { URL(fileURLWithPath: "/tmp/liftrank-demo-video.mov") }
 }
@@ -392,12 +567,12 @@ struct MockMediaUploadService: MediaUploadService {
 final class MockNotificationService: NotificationService {
     private let repository: DemoRepository
     init(repository: DemoRepository) { self.repository = repository }
-    func notifications() async throws -> [NotificationItem] { repository.notifications }
-    func markRead(notificationID: UUID) async throws {
+    func notifications(ownerID: UUID) async throws -> [NotificationItem] { repository.notifications }
+    func markRead(notificationID: UUID, ownerID: UUID) async throws {
         if let index = repository.notifications.firstIndex(where: { $0.id == notificationID }) { repository.notifications[index].isRead = true }
     }
     func registerDevice(_ registration: PushDeviceRegistration) async throws {}
-    func revokeDevice(deviceID: String) async throws {}
+    func revokeDevice(deviceID: String, ownerID: UUID) async throws {}
 }
 
 @MainActor
@@ -442,6 +617,9 @@ final class MockForumService: ForumService {
     func joinedCommunityIDs() async throws -> [UUID] { Array(joinedIDs.union(hasEditableTestFixture ? [testCommunityID] : [])) }
     func communityMembershipStatuses() async throws -> [UUID: String] {
         Dictionary(uniqueKeysWithValues: try await joinedCommunityIDs().map { ($0, "Joined") })
+    }
+    func watchedPosts(limit: Int, offset: Int, viewerID: UUID) async throws -> [ForumPost] {
+        Array(localPosts.filter { watchedPostIDs.contains($0.id) }.dropFirst(offset).prefix(limit).map(presentedPost))
     }
     func posts(communityID: UUID?, limit: Int, offset: Int) async throws -> [ForumPost] {
         var posts = localPosts.map(presentedPost)
@@ -580,6 +758,7 @@ final class MockForumService: ForumService {
         throw LiftRankServiceError.invalidInput("Reporting is unavailable in the simulator demo.")
     }
     func reports() async throws -> [ForumReport] { [] }
+    func isAdministrator() async throws -> Bool { false }
     func moderate(postID: UUID, action: String, reason: String) async throws {
         throw LiftRankServiceError.invalidInput("Moderation is unavailable in the simulator demo.")
     }
@@ -622,22 +801,18 @@ final class MockForumService: ForumService {
 @MainActor
 final class MockWorkoutSyncService: WorkoutSyncService {
     private var planDocuments: [WorkoutPlanDocument] = []
-    private(set) var deletedPlanIDs: Set<UUID> = []
     private var snapshots: [CompletedWorkoutSnapshot] = []
+    private var deletedWorkoutIDs: [UUID: Set<UUID>] = [:]
+    private var deletedPlanIDs: [UUID: Set<UUID>] = [:]
     var failNextPlanDeletion = false
     var failDeletedWorkoutPlanIDFetch = false
-    func plans() async throws -> [WorkoutPlanDocument] { planDocuments }
-    func deletedWorkoutPlanIDs() async throws -> Set<UUID> {
-        if failDeletedWorkoutPlanIDFetch {
-            failDeletedWorkoutPlanIDFetch = false
-            throw LiftRankServiceError.invalidInput("Simulated tombstone fetch failure")
-        }
-        return deletedPlanIDs
-    }
+    func plans(ownerID: UUID) async throws -> [WorkoutPlanDocument] { planDocuments.filter { $0.ownerID == ownerID } }
     func savePlan(_ document: WorkoutPlanDocument, expectedRevision: Int) async throws -> WorkoutSyncResult {
         guard !document.isSeededDemoData else { throw LiftRankServiceError.invalidInput("Demo data cannot be synced.") }
-        guard !deletedPlanIDs.contains(document.id) else { throw LiftRankServiceError.invalidInput("Workout plan has been deleted.") }
-        if let current = planDocuments.first(where: { $0.id == document.id }), current.revision != expectedRevision {
+        guard deletedPlanIDs[document.ownerID, default: []].contains(document.id) == false else {
+            throw LiftRankServiceError.invalidInput("This plan was deleted.")
+        }
+        if let current = planDocuments.first(where: { $0.id == document.id && $0.ownerID == document.ownerID }), current.revision != expectedRevision {
             let payload = try JSONDecoder().decode(WorkoutPlanSyncPayload.self, from: document.payload)
             let serverPayload = try JSONDecoder().decode(WorkoutPlanSyncPayload.self, from: current.payload)
             if payload.canonicalized == serverPayload.canonicalized { return .saved(current) }
@@ -649,16 +824,26 @@ final class MockWorkoutSyncService: WorkoutSyncService {
             return .conflict(server: current, localCopy: conflict)
         }
         var saved = document; saved.revision = expectedRevision + 1
-        planDocuments.removeAll { $0.id == saved.id }; planDocuments.append(saved)
+        planDocuments.removeAll { $0.id == saved.id && $0.ownerID == saved.ownerID }; planDocuments.append(saved)
         return .saved(saved)
     }
-    func deletePlan(id: UUID) async throws {
+    func deletePlan(id: UUID, ownerID: UUID) async throws -> Bool {
         if failNextPlanDeletion {
             failNextPlanDeletion = false
             throw LiftRankServiceError.invalidInput("Simulated plan deletion failure")
         }
-        deletedPlanIDs.insert(id)
-        planDocuments.removeAll { $0.id == id }
+        guard planDocuments.contains(where: { $0.id == id && $0.ownerID == ownerID })
+            || deletedPlanIDs[ownerID, default: []].contains(id) else { return false }
+        deletedPlanIDs[ownerID, default: []].insert(id)
+        planDocuments.removeAll { $0.id == id && $0.ownerID == ownerID }
+        return true
+    }
+    func workoutPlanDeletionIDs(ownerID: UUID) async throws -> Set<UUID> {
+        if failDeletedWorkoutPlanIDFetch {
+            failDeletedWorkoutPlanIDFetch = false
+            throw LiftRankServiceError.invalidInput("Simulated tombstone fetch failure")
+        }
+        return deletedPlanIDs[ownerID, default: []]
     }
     func deleteDuplicatePlan(_ document: WorkoutPlanDocument) async throws -> Bool {
         guard let current = planDocuments.first(where: { $0.id == document.id }),
@@ -667,17 +852,24 @@ final class MockWorkoutSyncService: WorkoutSyncService {
         guard !payload.plan.isActive, payload.plan.name.hasSuffix(" (Conflict copy)") else {
             throw LiftRankServiceError.invalidInput("Only an inactive conflict copy can be cleaned up.")
         }
-        try await deletePlan(id: document.id)
+        if failNextPlanDeletion {
+            failNextPlanDeletion = false
+            throw LiftRankServiceError.invalidInput("Simulated plan deletion failure")
+        }
+        planDocuments.removeAll { $0.id == document.id && $0.ownerID == document.ownerID }
         return true
     }
-    func completedWorkouts(since: Date?) async throws -> [CompletedWorkoutSnapshot] { snapshots.filter { since == nil || $0.completedAt > since! } }
+    func completedWorkoutDeletionIDs(ownerID: UUID) async throws -> Set<UUID> { deletedWorkoutIDs[ownerID, default: []] }
+    func completedWorkouts(since: Date?, ownerID: UUID) async throws -> [CompletedWorkoutSnapshot] { snapshots.filter { snapshot in snapshot.ownerID == ownerID && (since.map { snapshot.completedAt > $0 } ?? true) } }
     func uploadCompletedWorkout(_ snapshot: CompletedWorkoutSnapshot) async throws {
         guard !snapshot.isSeededDemoData else { return }
-        snapshots.removeAll { $0.id == snapshot.id }
+        guard !deletedWorkoutIDs[snapshot.ownerID, default: []].contains(snapshot.id) else { throw LiftRankServiceError.invalidInput("This workout was deleted.") }
+        snapshots.removeAll { $0.id == snapshot.id && $0.ownerID == snapshot.ownerID }
         snapshots.append(snapshot)
     }
-    func deleteCompletedWorkout(id: UUID) async throws {
-        snapshots.removeAll { $0.id == id }
+    func deleteCompletedWorkout(id: UUID, ownerID: UUID) async throws {
+        deletedWorkoutIDs[ownerID, default: []].insert(id)
+        snapshots.removeAll { $0.id == id && $0.ownerID == ownerID }
     }
 }
 
@@ -701,4 +893,4 @@ struct MockLegalAcceptanceService: LegalAcceptanceService {
     }
     func accept(documents: [LegalDocument]) async throws {}
 }
-struct MockAccountDeletionService: AccountDeletionService { func deleteAccount() async throws {} }
+struct MockAccountDeletionService: AccountDeletionService { func deleteAccount(ownerID: UUID, appleAuthorizationCode: String?) async throws {} }

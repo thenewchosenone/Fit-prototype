@@ -41,6 +41,62 @@ struct WeightClass: Identifiable, Codable, Hashable {
     let maxKilograms: Double?
 }
 
+struct WaistMeasurement: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let ownerID: UUID
+    let measuredOn: String
+    let tenthsOfCentimeter: Int
+
+    var centimeters: Decimal { Decimal(tenthsOfCentimeter) / 10 }
+    var isValid: Bool {
+        (10...3_000).contains(tenthsOfCentimeter) && Self.date(for: measuredOn, timeZone: .gmt) != nil
+    }
+
+    static func tenths(from centimeters: Decimal) -> Int? {
+        guard !centimeters.isNaN, (1...300).contains(centimeters) else { return nil }
+        let scaled = centimeters * 10
+        let tenths = NSDecimalNumber(decimal: scaled).intValue
+        return Decimal(tenths) == scaled ? tenths : nil
+    }
+
+    static func tenths(from text: String, locale: Locale) -> Int? {
+        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: locale.decimalSeparator ?? ".", with: ".")
+        var normalized = ""
+        for character in raw {
+            if character == "." { normalized.append(character); continue }
+            guard character.unicodeScalars.count == 1,
+                  character.unicodeScalars.allSatisfy(CharacterSet.decimalDigits.contains),
+                  let digit = character.wholeNumberValue else { return nil }
+            normalized += String(digit)
+        }
+        let parts = normalized.split(separator: ".", omittingEmptySubsequences: false)
+        guard (1...2).contains(parts.count), let whole = Int(parts[0]), (1...300).contains(whole),
+              parts.count == 1 || parts[1].count <= 1 else { return nil }
+        let value = whole * 10 + (parts.count == 2 ? Int(parts[1]) ?? 0 : 0)
+        return value <= 3_000 ? value : nil
+    }
+
+    static func day(for date: Date, timeZone: TimeZone = .current) -> String {
+        dayFormatter(timeZone: timeZone).string(from: date)
+    }
+
+    static func date(for day: String, timeZone: TimeZone = .current) -> Date? {
+        let formatter = dayFormatter(timeZone: timeZone)
+        guard let date = formatter.date(from: day), formatter.string(from: date) == day else { return nil }
+        return date
+    }
+
+    private static func dayFormatter(timeZone: TimeZone) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }
+}
+
 struct UserProfile: Identifiable, Codable, Hashable {
     var id: UUID
     var username: String
@@ -48,6 +104,7 @@ struct UserProfile: Identifiable, Codable, Hashable {
     var bio: String? = nil
     var ageGroup: String
     var sexCategory: SexCategory
+    var divisionUnavailable: Bool? = nil
     var heightInches: Double
     var bodyweightPounds: Double
     var bodyweightLastUpdatedAt: Date? = nil
@@ -78,6 +135,8 @@ struct Gym: Identifiable, Codable, Hashable {
     var state: String
     var memberCount: Int
     var verifiedLiftCount: Int
+    var brand: String? = nil
+    var countryCode: String? = nil
 }
 
 struct GymRequest: Identifiable, Codable, Hashable {
@@ -122,17 +181,25 @@ struct LiftSubmission: Identifiable, Codable, Hashable {
     var videoAssetID: UUID? = nil
     var weightPerHand: Bool? = nil
     var hasProtectedEvidence: Bool? = nil
+    var comparisonSource: String? = nil
+
+    var hasUnavailableStatus: Bool {
+        evidenceStatus == .unavailable || moderationStatus == .unavailable
+    }
 
     var resolvedEvidenceStatus: LiftEvidenceStatus {
+        if hasUnavailableStatus { return .unavailable }
         if let evidenceStatus { return evidenceStatus }
         return verificationStatus == .selfReported ? .selfReported : .videoBacked
     }
 
     var resolvedModerationStatus: LiftModerationStatus {
-        moderationStatus ?? (verificationStatus == .rejected ? .rejected : .clear)
+        if hasUnavailableStatus { return .unavailable }
+        return moderationStatus ?? (verificationStatus == .rejected ? .rejected : .clear)
     }
 
     var isLaunchLeaderboardEligible: Bool {
+        !hasUnavailableStatus &&
         visibility == .publicLift &&
         repetitions == 1 &&
         isActualOneRepMax &&
@@ -142,8 +209,29 @@ struct LiftSubmission: Identifiable, Codable, Hashable {
     }
 
     var requiresCoordinatedRemoval: Bool {
-        hasProtectedEvidence == true || videoAssetID != nil || resolvedEvidenceStatus == .videoBacked
+        hasUnavailableStatus || hasProtectedEvidence == true || videoAssetID != nil || resolvedEvidenceStatus == .videoBacked
     }
+
+    var playbackIdentity: LiftPlaybackIdentity {
+        LiftPlaybackIdentity(
+            liftID: id, ownerID: userID, assetID: videoAssetID, evidence: resolvedEvidenceStatus,
+            moderation: resolvedModerationStatus, visibility: visibility, updatedAt: updatedAt,
+            localURL: localVideoURL, remoteURL: remoteVideoURL, demoMediaID: demoMediaID
+        )
+    }
+}
+
+struct LiftPlaybackIdentity: Hashable {
+    let liftID: UUID
+    let ownerID: UUID
+    let assetID: UUID?
+    let evidence: LiftEvidenceStatus
+    let moderation: LiftModerationStatus
+    let visibility: LiftVisibility
+    let updatedAt: Date
+    let localURL: URL?
+    let remoteURL: URL?
+    let demoMediaID: String?
 }
 
 struct LiftMediaAsset: Identifiable, Codable, Hashable {

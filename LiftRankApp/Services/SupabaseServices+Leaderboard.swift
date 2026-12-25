@@ -4,8 +4,8 @@ import Supabase
 // MARK: - Leaderboard feed service
 
 struct LeaderboardParameters: Encodable {
-    let exerciseID: String?
-    let rankingType: String
+    var exerciseID: String?
+    var rankingType: String
     let gymID: UUID?
     let city: String?
     let region: String?
@@ -93,12 +93,104 @@ private struct RankedLiftIDDTO: Codable {
     }
 }
 
+struct RivalSeasonDTO: Decodable {
+    struct Row: Decodable {
+        let track: RivalSeason.Track
+        let athlete_id: UUID
+        let name: String
+        let rank: Int
+        let score: Double
+        let movement: String?
+    }
+
+    let viewer_id: UUID
+    let starts_at: Date
+    let ends_at: Date
+    let as_of: Date
+    let standings: [Row]
+
+    func season(for viewerID: UUID) throws -> RivalSeason {
+        guard viewer_id == viewerID else { throw LiftRankServiceError.sessionExpired }
+        let invalid = LiftRankServiceError.server("Season standings changed. Refresh to try again.")
+        guard let month = RivalSeason.calendar.dateInterval(of: .month, for: as_of),
+              month.start == starts_at, month.end == ends_at else { throw invalid }
+        let groups = Dictionary(grouping: standings, by: \.track)
+        let results = try groups.mapValues { rows in
+            var ids = Set<UUID>()
+            return try rows.map { row -> RivalSeason.Standing in
+                guard ids.insert(row.athlete_id).inserted, row.rank > 0, row.score.isFinite, row.score > 0,
+                      row.track != .consistency || (row.score <= 31 && row.score.rounded() == row.score) else { throw invalid }
+                return .init(id: row.athlete_id, name: row.name, rank: row.rank, score: row.score,
+                             movement: row.movement.flatMap(CompetitiveMovement.init(rawValue:)))
+            }.sorted { $0.rank < $1.rank }
+        }
+        return RivalSeason(startsAt: starts_at, endsAt: ends_at, asOf: as_of, results: results)
+    }
+}
+
 @MainActor
 final class SupabaseLeaderboardService: LeaderboardService {
     private let client: SupabaseClient
     init(client: SupabaseClient) { self.client = client }
 
+    func monthlySeason(viewerID: UUID) async throws -> RivalSeason {
+        do {
+            let database = try await client.ownerBoundDatabase(ownerID: viewerID)
+            let dto: RivalSeasonDTO = try await database.rpc("monthly_rival_season_v1").execute().value
+            try Task.checkCancellation()
+            guard client.auth.currentUser?.id == viewerID else { throw LiftRankServiceError.sessionExpired }
+            return try dto.season(for: viewerID)
+        } catch let error as PostgrestError where error.code == "PGRST202" && error.message.contains("monthly_rival_season_v1") {
+            throw LiftRankServiceError.configurationMissing
+        } catch { throw SupabaseServiceErrorMapper.map(error) }
+    }
+
+    func verifiedTotalStandings(viewerID: UUID) async throws -> [CompeteStanding] {
+        struct Parameters: Encodable {
+            let ranking_type = "total"
+            let verified_only = true
+        }
+        struct Row: Decodable {
+            let athlete_id: UUID
+            let public_display_name: String?
+            let handle: String?
+            let rank: Int
+            let score: Double
+            let latest_evidence_available: Bool
+        }
+        do {
+            let database = try await client.ownerBoundDatabase(ownerID: viewerID)
+            var rows: [Row] = []
+            let pageSize = 500
+            // The RPC orders by its returned rank and athlete ID.
+            while true {
+                try Task.checkCancellation()
+                let start = rows.count
+                let page: [Row] = try await database.rpc("get_public_leaderboard_v3", params: Parameters())
+                    .range(from: start, to: start + pageSize - 1).execute().value
+                rows += page
+                if page.count < pageSize { break }
+            }
+            return rows.filter { $0.latest_evidence_available && $0.score.isFinite && $0.score > 0 }.map { row in
+                let name = row.public_display_name?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return .init(id: row.athlete_id, name: name.flatMap { $0.isEmpty ? nil : $0 } ?? row.handle ?? "Athlete",
+                             rank: row.rank, totalKilograms: RankingCalculator.poundsToKilograms(row.score))
+            }
+        } catch { throw SupabaseServiceErrorMapper.map(error) }
+    }
+
     func entries(filters: LeaderboardFilters, verifiedOnly: Bool) async throws -> [LeaderboardEntry] {
+        try await entries(filters: filters, verifiedOnly: verifiedOnly, database: client.schema("public"), viewerID: nil)
+    }
+
+    func entries(filters: LeaderboardFilters, verifiedOnly: Bool, viewerID: UUID) async throws -> [LeaderboardEntry] {
+        do {
+            let database = try await client.ownerBoundDatabase(ownerID: viewerID)
+            return try await entries(filters: filters, verifiedOnly: verifiedOnly, database: database, viewerID: viewerID)
+        } catch { throw SupabaseServiceErrorMapper.map(error) }
+    }
+
+    private func entries(filters: LeaderboardFilters, verifiedOnly: Bool, database: PostgrestClient, viewerID: UUID?) async throws -> [LeaderboardEntry] {
         do {
             let weightClass = filters.weightClassID.flatMap { id in WeightClassCatalog.all.first { $0.id == id } }
             let selfReportedOnly = filters.verificationLevel == .selfReported && !verifiedOnly
@@ -127,21 +219,66 @@ final class SupabaseLeaderboardService: LeaderboardService {
             let pageSize = 200
             var offset = 0
             while true {
-                let rows: [RankedLiftIDDTO] = try await client
+                let rows: [RankedLiftIDDTO] = try await database
                     .rpc(selfReportedOnly ? "get_self_reported_ranked_lift_ids" : "get_ranked_lift_ids", params: params)
                     .range(from: offset, to: offset + pageSize - 1)
                     .execute()
                     .value
-                guard !rows.isEmpty else { break }
-
-                let submissions = try await SupabaseLiftService(client: client).submissions(ids: rows.map(\.liftID))
+                var breakdowns: [UUID: PowerliftingBreakdown] = [:]
+                if !rows.isEmpty && (filters.rankingType == .total || filters.rankingType == .relativeTotal) {
+                    let movements = ["back-squat", "barbell-bench-press", "conventional-deadlift", "sumo-deadlift"]
+                    let tasks = movements.map { movement in
+                        Task {
+                            var movementParams = params
+                            movementParams.exerciseID = movement
+                            movementParams.rankingType = RankingType.absolute.rawValue
+                            let result: [RankedLiftIDDTO] = try await database
+                                .rpc(selfReportedOnly ? "get_self_reported_ranked_lift_ids" : "get_ranked_lift_ids", params: movementParams)
+                                .in("user_id", values: rows.map { $0.userID.uuidString })
+                                .execute().value
+                            return result
+                        }
+                    }
+                    for (movement, task) in zip(movements, tasks) {
+                        for entry in try await task.value {
+                            var breakdown = breakdowns[entry.userID] ?? PowerliftingBreakdown(
+                                squatKilograms: nil, benchKilograms: nil, deadliftKilograms: nil
+                            )
+                            switch movement {
+                            case "back-squat": breakdown.squatKilograms = entry.score
+                            case "barbell-bench-press": breakdown.benchKilograms = entry.score
+                            default: breakdown.deadliftKilograms = max(breakdown.deadliftKilograms ?? 0, entry.score)
+                            }
+                            breakdowns[entry.userID] = breakdown
+                        }
+                    }
+                }
+                let submissions = try await SupabaseLiftService(client: client).submissions(ids: rows.map(\.liftID), database: database)
                 let lifts = Dictionary(uniqueKeysWithValues: submissions.map { ($0.id, $0) })
-                let profileCards = try await SupabaseProfileService(client: client)
-                    .profileCards(userIDs: Array(Set(rows.map(\.userID))))
-                let cardsByID = Dictionary(uniqueKeysWithValues: profileCards.map { ($0.id, $0) })
+
+                let profileService = SupabaseProfileService(client: client)
+                var seenUsers = Set<UUID>()
+                let userIDs = rows.filter { lifts[$0.liftID] != nil }.map(\.userID).filter { seenUsers.insert($0).inserted }
+                var cardsByUserID: [UUID: PublicProfileCard] = [:]
+                for start in stride(from: 0, to: userIDs.count, by: 8) {
+                    let batch = Array(userIDs[start..<min(start + 8, userIDs.count)])
+                    let tasks = batch.map { userID in
+                        Task { try await profileService.profileCard(userID: userID, viewerID: viewerID) }
+                    }
+                    var firstError: Error?
+                    for (userID, task) in zip(batch, tasks) {
+                        do {
+                            cardsByUserID[userID] = try await task.value
+                        } catch {
+                            firstError = firstError ?? error
+                        }
+                    }
+                    if let firstError { throw firstError }
+                }
 
                 for row in rows {
-                    guard let lift = lifts[row.liftID], let card = cardsByID[row.userID] else { continue }
+                    guard let lift = lifts[row.liftID], !lift.hasUnavailableStatus,
+                          lift.userID == row.userID, let card = cardsByUserID[row.userID] else { continue }
                     let profile = SupabaseProfileMapper.leaderboard(
                         card: card,
                         bodyweightPounds: lift.bodyweightAtLift,
@@ -155,16 +292,16 @@ final class SupabaseLeaderboardService: LeaderboardService {
                             lift: lift,
                             rankMovement: row.rankMovement,
                             score: row.score,
-                            powerliftingBreakdown: nil
+                            powerliftingBreakdown: breakdowns[row.userID]
                         )
                     )
                 }
-
                 guard rows.count == pageSize else { break }
                 offset += pageSize
             }
             return entries
         }
+        catch let error as LiftRankServiceError { throw error }
         catch { throw SupabaseServiceErrorMapper.map(error) }
     }
 }

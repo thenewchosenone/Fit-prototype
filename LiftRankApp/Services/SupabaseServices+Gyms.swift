@@ -7,14 +7,22 @@ final class SupabaseGymService: GymService {
     init(client: SupabaseClient) { self.client = client }
 
     func gyms() async throws -> [Gym] {
+        try await gyms(database: client.schema("public"))
+    }
+
+    func gyms(viewerID: UUID) async throws -> [Gym] {
+        do { return try await gyms(database: client.ownerBoundDatabase(ownerID: viewerID)) }
+        catch { throw SupabaseServiceErrorMapper.map(error) }
+    }
+
+    private func gyms(database: PostgrestClient) async throws -> [Gym] {
         do {
             let pageSize = 500
             var rows: [GymDTO] = []
             var offset = 0
             while true {
-                let page: [GymDTO] = try await client.from("gyms")
-                    .select("id,name,city,region")
-                    .neq("status", value: "archived")
+                let page: [GymDTO] = try await database.from("public_gyms")
+                    .select("id,name,brand,city,region,country_code,members,verified_lifts")
                     .order("name")
                     .order("id")
                     .range(from: offset, to: offset + pageSize - 1)
@@ -23,13 +31,20 @@ final class SupabaseGymService: GymService {
                 guard page.count == pageSize else { break }
                 offset += pageSize
             }
-            return rows.map { Gym(id: $0.id, name: $0.name, city: $0.city ?? "", state: $0.region ?? "", memberCount: 0, verifiedLiftCount: 0) }
+            return rows.map { Gym(id: $0.id, name: $0.name, city: $0.city ?? "", state: $0.region ?? "", memberCount: $0.members, verifiedLiftCount: $0.verifiedLifts, brand: $0.brand, countryCode: $0.countryCode) }
         } catch { throw SupabaseServiceErrorMapper.map(error) }
     }
 
     func memberships() async throws -> [GymMembershipRecord] {
+        do { return try await memberships(viewerID: client.auth.session.user.id) }
+        catch { throw SupabaseServiceErrorMapper.map(error) }
+    }
+
+    func memberships(viewerID: UUID) async throws -> [GymMembershipRecord] {
         do {
-            let rows: [MembershipDTO] = try await client.from("gym_memberships").select().is("left_at", value: nil).execute().value
+            let database = try await client.ownerBoundDatabase(ownerID: viewerID)
+            let rows: [MembershipDTO] = try await database.from("gym_memberships").select()
+                .eq("user_id", value: viewerID).is("left_at", value: nil).execute().value
             return rows.map { GymMembershipRecord(userID: $0.userID, gymID: $0.gymID, isPrimary: $0.isPrimary, joinedAt: $0.joinedAt, leftAt: $0.leftAt) }
         } catch { throw SupabaseServiceErrorMapper.map(error) }
     }
@@ -64,8 +79,16 @@ private struct GymDTO: Codable {
     let name: String
     let city: String?
     let region: String?
+    let brand: String?
+    let countryCode: String
+    let members: Int
+    let verifiedLifts: Int
 
-    enum CodingKeys: String, CodingKey { case id, name, city, region }
+    enum CodingKeys: String, CodingKey {
+        case id, name, city, region, brand, members
+        case countryCode = "country_code"
+        case verifiedLifts = "verified_lifts"
+    }
 }
 
 private struct MembershipDTO: Codable {

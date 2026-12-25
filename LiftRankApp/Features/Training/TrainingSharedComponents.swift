@@ -20,12 +20,12 @@ struct TrackerMessageCard: View {
 
 struct TodayWorkoutLaunchCard: View {
     @EnvironmentObject private var appState: AppState
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let planName: String
     let week: WorkoutWeek
     let session: WorkoutSession
     let eyebrow: String
     let actionTitle: String
+    let scheduledDate: Date?
     let onStart: () -> Void
 
     init(
@@ -34,6 +34,7 @@ struct TodayWorkoutLaunchCard: View {
         session: WorkoutSession,
         eyebrow: String = "TODAY'S WORKOUT",
         actionTitle: String = "Start Workout",
+        scheduledDate: Date? = nil,
         onStart: @escaping () -> Void
     ) {
         self.planName = planName
@@ -41,76 +42,52 @@ struct TodayWorkoutLaunchCard: View {
         self.session = session
         self.eyebrow = eyebrow
         self.actionTitle = actionTitle
+        self.scheduledDate = scheduledDate
         self.onStart = onStart
     }
 
     var body: some View {
         let prescriptions = appState.prescriptions(for: session)
+        let exerciseCount = prescriptions.count
+        let setCount = prescriptions.reduce(0) { $0 + $1.sets }
+        let day = scheduledDate.map { LiftTimeFormatter.shortDateNoTime($0) } ?? session.day
 
         return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "figure.strengthtraining.traditional")
-                    .font(LiftTypography.cardTitle)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(eyebrow)
+                    .font(.caption.weight(.bold))
+                    .tracking(0.6)
                     .foregroundStyle(Color.liftAccentText)
-                    .frame(width: 44, height: 44)
-                    .background(Color.liftBlue.opacity(0.12))
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(eyebrow)
-                        .font(.caption2.weight(.bold))
-                        .tracking(0.9)
-                        .foregroundStyle(Color.liftAccentText)
-                    Text(planName)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color.liftMuted)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text(session.name)
-                        .font(LiftTypography.cardTitle)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                if !dynamicTypeSize.isAccessibilitySize {
-                    Spacer()
-                }
-            }
-
-            if prescriptions.isEmpty {
-                Text("No exercises yet. Build the workout as you train.")
-                    .font(.caption)
-                    .foregroundStyle(Color.liftMuted)
-            } else {
-                Text("\(prescriptions.count) exercises • \(session.day) • \(week.title)")
-                    .font(.caption.weight(.semibold))
+                Text(session.name)
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(Color.liftText)
+                    .accessibilityAddTraits(.isHeader)
+                Text("\(planName) · \(week.title) · \(day)")
+                    .font(.subheadline)
                     .foregroundStyle(Color.liftMuted)
             }
+            .fixedSize(horizontal: false, vertical: true)
+
+            Text(exerciseCount == 0
+                 ? "No exercises yet. Build the workout as you train."
+                 : "\(exerciseCount) \(exerciseCount == 1 ? "exercise" : "exercises") · \(setCount) planned \(setCount == 1 ? "set" : "sets")")
+                .font(.caption)
+                .foregroundStyle(Color.liftMuted)
 
             Button(action: onStart) {
-                HStack {
+                HStack(spacing: 8) {
                     Text(actionTitle)
-                        .font(LiftTypography.rowEmphasis)
-                    Spacer()
                     Image(systemName: "arrow.right")
-                        .font(LiftTypography.rowEmphasis)
+                        .accessibilityHidden(true)
                 }
-                .foregroundStyle(Color.liftOnAccent)
-                .padding(.horizontal, 14)
-                .frame(minHeight: 44)
-                .background(Color.liftBlue)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .fixedSize(horizontal: false, vertical: true)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(LiftCompactProminentButtonStyle())
             .accessibilityIdentifier("training.today.startScheduledWorkout")
         }
-        .padding(14)
-        .background(Color.liftCard)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(Color.liftOverlay, lineWidth: 1)
-        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .liftSurface()
     }
 }
 

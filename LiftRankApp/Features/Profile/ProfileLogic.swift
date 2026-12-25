@@ -53,22 +53,87 @@ struct ProfileLiftPresentation {
 
     init(profileID: UUID, lifts: [LiftSubmission]) {
         self.lifts = lifts
-        let submittedTotal = RankingCalculator.powerliftingBreakdown(for: profileID, lifts: lifts)
+        let supportedLifts = lifts.filter { !$0.hasUnavailableStatus }
+        let submittedTotal = RankingCalculator.powerliftingBreakdown(for: profileID, lifts: supportedLifts)
         threeLiftTotalPounds = RankingCalculator.kilogramsToPounds(submittedTotal.totalKilograms)
         bestSubmittedOneRepMaxByExerciseID = [
             "bench": submittedTotal.benchKilograms,
             "squat": submittedTotal.squatKilograms,
             "deadlift": submittedTotal.deadliftKilograms
         ].compactMapValues { $0.map(RankingCalculator.kilogramsToPounds) }
-        let latestExerciseID = lifts.max { $0.performedAt < $1.performedAt }?.exerciseID
-        chartLifts = Array(lifts.filter { $0.exerciseID == latestExerciseID }
+        let latestExerciseID = supportedLifts.max { $0.performedAt < $1.performedAt }?.exerciseID
+        chartLifts = Array(supportedLifts.filter { $0.exerciseID == latestExerciseID }
             .sorted { $0.performedAt < $1.performedAt }.suffix(6))
-        bestSubmittedLift = lifts.max { $0.estimatedOneRepMax < $1.estimatedOneRepMax }
-        latestSubmittedLift = lifts.max { $0.performedAt < $1.performedAt }
+        bestSubmittedLift = supportedLifts.max { $0.estimatedOneRepMax < $1.estimatedOneRepMax }
+        latestSubmittedLift = supportedLifts.max { $0.performedAt < $1.performedAt }
     }
 }
 
 extension ProfileView {
+    var profileFriendshipButton: some View {
+        Button {
+            Task { await updateProfileFriendship(performAction: profileFriendshipError == nil) }
+        } label: {
+            HStack(spacing: 6) {
+                if isUpdatingProfileFriendship {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: profileFriendshipError != nil ? "arrow.clockwise"
+                          : profileFriendship?.isAccepted == true ? "person.crop.circle.badge.checkmark"
+                          : profileFriendship != nil ? "clock" : "person.badge.plus")
+                }
+                Text(profileFriendshipError != nil ? "Try again"
+                     : profileFriendship?.isAccepted == true ? "Friends"
+                     : profileFriendship?.isIncoming == true ? "Accept request"
+                     : profileFriendship != nil ? "Request sent" : "Add friend")
+            }
+            .font(.subheadline.weight(.semibold))
+        }
+        .buttonStyle(LiftSecondaryButtonStyle())
+        .disabled(isUpdatingProfileFriendship || (profileFriendshipError == nil
+                  && (profileFriendship?.isAccepted == true || profileFriendship?.isIncoming == false)))
+        .accessibilityIdentifier("profile.addFriend")
+    }
+
+    func updateProfileFriendship(performAction: Bool) async {
+        guard !isCurrentUser, !isOwnerPublicPreview, !appState.isBlocked(profile.id),
+              !performAction || !isUpdatingProfileFriendship else { return }
+        let accountID = appState.currentProfile.id
+        let accessKey = visitorProfileTaskID
+        let targetID = profile.id
+        let requestID = UUID()
+        profileFriendshipRequestID = requestID
+        isUpdatingProfileFriendship = true
+        profileFriendshipError = nil
+        if !performAction { profileFriendship = nil }
+        defer {
+            if profileFriendshipRequestID == requestID { isUpdatingProfileFriendship = false }
+        }
+        do {
+            if performAction {
+                if let request = profileFriendship {
+                    guard request.isIncoming, !request.isAccepted else { return }
+                    try await appState.accountSocialStore.respondToFriendship(id: request.id, accept: true)
+                } else {
+                    try await appState.accountSocialStore.requestFriendship(userID: targetID)
+                }
+            }
+            guard profileFriendshipRequestID == requestID, accessKey == visitorProfileTaskID, appState.currentProfile.id == accountID,
+                  !appState.isBlocked(targetID), !Task.isCancelled else { return }
+            let requests = try await appState.accountSocialStore.friendRequests()
+            guard profileFriendshipRequestID == requestID, accessKey == visitorProfileTaskID, appState.currentProfile.id == accountID,
+                  !appState.isBlocked(targetID), !Task.isCancelled else { return }
+            profileFriendship = requests.first { $0.userID == targetID }
+            if performAction && profileFriendship == nil {
+                throw LiftRankServiceError.server("Couldn't confirm the friend request. Try again to check its status.")
+            }
+        } catch {
+            guard profileFriendshipRequestID == requestID, accessKey == visitorProfileTaskID, appState.currentProfile.id == accountID,
+                  !appState.isBlocked(targetID), !Task.isCancelled else { return }
+            profileFriendshipError = appState.userMessage(error)
+        }
+    }
+
     var blockedProfileState: some View {
         return LiftEmptyState(
             title: "Athlete blocked",
@@ -107,44 +172,69 @@ extension ProfileView {
         .accessibilityIdentifier("profile.restrictedState")
     }
 
-    func refreshVisibleProfileLifts() async {
+    func refreshVisibleProfileLifts(authorizedSubmissions: [LiftSubmission]? = nil) async {
+        guard !needsVisitorProfileCard || verifiedVisitorProfile != nil else { return }
+        let requestID = profileDataRequestID
+        let accessKey = visitorProfileTaskID
+        let profileID = profile.id
         guard isCurrentUser || (!appState.isBlocked(profile.id) && appState.competitionStore.canViewProfile(
             profile,
-            viewerID: viewerID ?? appState.currentProfile.id
+            viewerID: effectiveViewerID
         )) else {
             liftPresentation = .empty
             return
         }
-        let lifts = await appState.competitionStore.visibleProfileLifts(
-            for: profile.id,
-            viewerID: viewerID ?? appState.currentProfile.id,
-            includeLiftsWithoutVideo: true
-        )
-        let profileID = profile.id
+        let viewer = effectiveViewerID
+        let lifts: [LiftSubmission]
+        if let authorizedSubmissions {
+            lifts = ProfileLiftVideoLibrary.visibleLifts(
+                for: profileID, viewerID: viewer, allLifts: authorizedSubmissions,
+                includeLiftsWithoutVideo: true
+            )
+        } else if needsVisitorProfileCard {
+            // An already open visitor view may lose a lift when another read
+            // establishes its current status. This path only removes rows.
+            lifts = liftPresentation.lifts.filter { appState.competitionStore.isSupportedLeaderboardLift($0) }
+            guard lifts.count != liftPresentation.lifts.count else { return }
+        } else {
+            lifts = await appState.competitionStore.visibleProfileLifts(
+                for: profileID, viewerID: viewer, includeLiftsWithoutVideo: true
+            )
+        }
         let presentation = await Task.detached(priority: .userInitiated) {
             ProfileLiftPresentation(profileID: profileID, lifts: lifts)
         }.value
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, visitorProfileTaskID == accessKey, profileDataRequestID == requestID,
+              !needsVisitorProfileCard || verifiedVisitorProfile != nil else { return }
         liftPresentation = presentation
     }
 
     var header: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
-                (dynamicTypeSize.isAccessibilitySize
+                (dynamicTypeSize >= .xxLarge
                  ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
                  : AnyLayout(HStackLayout(spacing: 12))) {
-                    Button {
-                        if isCurrentUser { showingPhotoManager = true }
-                    } label: {
-                        ProfileAvatar(profile: profile, size: 60, accent: .liftAccentText)
+                    Group {
+                        if isCurrentUser {
+                            Button { showingPhotoManager = true } label: {
+                                ProfileAvatar(profile: profile, size: 60, accent: .liftAccentText)
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            ProfileAvatar(profile: profile, size: 60, accent: .liftAccentText)
+                        }
                     }
-                    .buttonStyle(.plain)
+                    .overlay {
+                        Circle().strokeBorder(Color.liftAccentText.opacity(0.45), lineWidth: 1)
+                            .allowsHitTesting(false)
+                    }
                     VStack(alignment: .leading, spacing: 4) {
                         Text(profile.displayName.isEmpty
                              ? (isCurrentUser ? "Your profile" : "Athlete profile")
                              : profile.displayName)
-                            .font(.title2.weight(.bold))
+                            .font(.title.weight(.bold))
+                            .accessibilityAddTraits(.isHeader)
                         if !profile.username.isEmpty || isCurrentUser {
                             Text(profile.username.isEmpty
                                  ? "Add a username"
@@ -169,45 +259,11 @@ extension ProfileView {
                     Text(bio)
                         .font(.subheadline)
                         .foregroundStyle(Color.liftMuted)
-                        .lineLimit(showsProfileDetails ? nil : 2)
+                        .lineLimit(!isCurrentUser || showsProfileDetails || dynamicTypeSize.isAccessibilitySize ? nil : 2)
                 }
-                DisclosureGroup(isExpanded: $showsProfileDetails) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        if isCurrentUser || hasVisiblePublicLocation {
-                            Label(identityLocation, systemImage: profile.hideGym && profile.hideCity ? "eye.slash" : "location")
-                                .font(.subheadline)
-                                .foregroundStyle(Color.liftMuted)
-                                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
-                        }
-                        if isCurrentUser || profile.yearsExperience > 0 {
-                            let trainingDetails = displayedExperienceLevel.rawValue
-                            if !trainingDetails.isEmpty {
-                                Text("Verified experience · \(trainingDetails)")
-                                    .font(.caption)
-                                    .foregroundStyle(Color.liftMuted)
-                            }
-                            Text("\(profile.yearsExperience) \(profile.yearsExperience == 1 ? "year" : "years") training")
-                                .font(.caption)
-                                .foregroundStyle(Color.liftMuted)
-                        }
-                        if (isCurrentUser || !profile.hideBodyweight), let loggedWeight = displayedLoggedBodyweight {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Logged weight · \(MeasurementFormatting.formatBodyweight(loggedWeight.pounds, preferredUnit: profile.preferredUnit))")
-                                    .font(.caption)
-                                    .foregroundStyle(Color.liftMuted)
-                                Text("Last updated \(loggedWeight.date.formatted(date: .abbreviated, time: .omitted))")
-                                    .font(.caption2)
-                                    .foregroundStyle(Color.liftMuted)
-                            }
-                        }
-                    }
-                    .padding(.top, 6)
-                } label: {
-                    Text("Profile details")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color.liftMuted)
+                if isCurrentUser || hasVisiblePublicLocation || (!profile.hideBodyweight && displayedLoggedBodyweight != nil) {
+                    profileDetails
                 }
-                .tint(Color.liftAccentText)
                 if isCurrentUser && (profile.displayName.isEmpty || profile.username.isEmpty) {
                     Button("Complete profile") {
                         appState.showingEditProfile = true
@@ -218,6 +274,47 @@ extension ProfileView {
                 }
             }
         }
+    }
+
+    var profileDetails: some View {
+        DisclosureGroup(isExpanded: $showsProfileDetails) {
+            VStack(alignment: .leading, spacing: 8) {
+                if isCurrentUser || hasVisiblePublicLocation {
+                    Label(identityLocation, systemImage: profile.hideGym && profile.hideCity ? "eye.slash" : "location")
+                        .font(.subheadline)
+                        .foregroundStyle(Color.liftMuted)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                }
+                if isCurrentUser {
+                    let trainingDetails = displayedExperienceLevel.rawValue
+                    if !trainingDetails.isEmpty {
+                        Text("Verified experience · \(trainingDetails)")
+                            .font(.caption)
+                            .foregroundStyle(Color.liftMuted)
+                    }
+                    Text("\(profile.yearsExperience) \(profile.yearsExperience == 1 ? "year" : "years") training")
+                        .font(.caption)
+                        .foregroundStyle(Color.liftMuted)
+                }
+                if (isCurrentUser || !profile.hideBodyweight), let loggedWeight = displayedLoggedBodyweight {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Logged weight · \(MeasurementFormatting.formatBodyweight(loggedWeight.pounds, preferredUnit: profile.preferredUnit))")
+                            .font(.caption)
+                            .foregroundStyle(Color.liftMuted)
+                        Text("Last updated \(loggedWeight.date.formatted(date: .abbreviated, time: .omitted))")
+                            .font(.caption2)
+                            .foregroundStyle(Color.liftMuted)
+                    }
+                }
+            }
+            .padding(.top, 6)
+        } label: {
+            Text("Profile details")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color.liftAccentText)
+                .frame(minHeight: LiftDesign.minimumTouchTarget, alignment: .leading)
+        }
+        .tint(Color.liftAccentText)
     }
 
     func athleteDetails(presentation: ProfileLiftPresentation) -> some View {
@@ -232,6 +329,7 @@ extension ProfileView {
                 }
                 .frame(minHeight: LiftDesign.minimumTouchTarget)
             } else {
+                publicAchievements(presentation: presentation)
                 progress(presentation: presentation)
             }
             rankings
@@ -255,37 +353,6 @@ extension ProfileView {
         let gymVisible = !profile.hideGym && !profile.primaryGymName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let cityVisible = !profile.hideCity && (!profile.city.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !profile.state.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         return gymVisible || cityVisible
-    }
-
-    var publicTraining: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            CompactSectionHeader(title: "Completed workouts")
-            if isLoadingPublicWorkouts {
-                ProgressView("Loading workouts…")
-            } else if let publicWorkoutsError {
-                LiftEmptyState(title: "Couldn't load workouts", message: publicWorkoutsError,
-                               symbolName: "wifi.exclamationmark", compact: true)
-            } else if publicWorkouts.isEmpty {
-                LiftEmptyState(title: "No shared workouts", message: "Workouts kept private don’t appear here.",
-                               symbolName: "dumbbell", compact: true)
-            } else {
-                ForEach(publicWorkouts) { workout in
-                    LiftCard {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(workout.name).font(.headline)
-                            Text(workout.completedAt.formatted(date: .abbreviated, time: .omitted))
-                                .font(.caption).foregroundStyle(Color.liftMuted)
-                            Text("\(MeasurementFormatting.shortDurationText(workout.duration)) · \(workout.setCount) sets · \(workout.exerciseNames.count) exercises")
-                                .font(.subheadline)
-                            Text(workout.exerciseNames.joined(separator: " · "))
-                                .font(.caption).foregroundStyle(Color.liftMuted)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-            }
-        }
-        .accessibilityIdentifier("profile.completedWorkouts")
     }
 
     func publicOverview(presentation: ProfileLiftPresentation) -> some View {
@@ -321,12 +388,34 @@ extension ProfileView {
     func summary(presentation: ProfileLiftPresentation) -> some View {
         let totalPounds = presentation.threeLiftTotalPounds
         let profileTotalText = RankingFormatting.threeLiftTotalText(totalPounds: totalPounds, preferredUnit: profile.preferredUnit)
-        let relativeTotalText = RankingFormatting.ratioText(
-            RankingCalculator.relativeTotal(total: totalPounds, bodyweight: displayedBodyweightPounds)
-        )
+        let sharesWeight = (isCurrentUser || !profile.hideBodyweight) && displayedBodyweightPounds > 0
+        let sharesDivision = profile.divisionUnavailable != true &&
+            (!isOwnerPublicPreview || appState.authenticatedPrivacy.divisionAudience == .publicProfile)
+        let relativeTotalText = sharesWeight && totalPounds > 0
+            ? RankingFormatting.ratioText(totalPounds / displayedBodyweightPounds) : "—"
+        let groupCount = presentation.bestSubmittedOneRepMaxByExerciseID.count
+        let liftCount = presentation.lifts.count
+        let exerciseCount = Set(presentation.lifts.map(\.exerciseID)).count
+        let submissionLabel = liftCount == 1 ? "submission" : "submissions"
         return VStack(alignment: .leading, spacing: 10) {
             CompactSectionHeader(title: "Strength record")
-            Text("\(presentation.lifts.count) \(isCurrentUser ? "submissions" : "shared submissions") across \(Set(presentation.lifts.map(\.exerciseID)).count) exercises")
+            Text("\(liftCount) \(isCurrentUser ? "" : "shared ")\(submissionLabel) across \(exerciseCount) \(exerciseCount == 1 ? "exercise" : "exercises")")
+                .font(.caption)
+                .foregroundStyle(Color.liftMuted)
+            summaryMetric("Public rank", publicRankText, detail: "Verified total leaderboard", highlighted: true)
+            Divider()
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 16), count: dynamicTypeSize >= .xxLarge ? 1 : 2), spacing: 14) {
+                summaryMetric("1RM total", totalPounds > 0 ? profileTotalText : "—", detail: "\(groupCount)/3 lift groups")
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Submitted three-lift total, \(totalPounds > 0 ? profileTotalText : "unavailable")")
+                    .accessibilityValue("\(groupCount) of 3 lift groups")
+                summaryMetric("Total / BW", relativeTotalText)
+                summaryMetric("Bodyweight", sharesWeight
+                    ? MeasurementFormatting.formatBodyweight(displayedBodyweightPounds, preferredUnit: profile.preferredUnit)
+                    : "Not shared")
+                summaryMetric("Division", sharesDivision ? profile.sexCategory.rawValue : "Not shared")
+            }
+            Text("The total adds the best submitted single for each lift group in kilograms before rounding. Only eligible public lifts count toward rank.")
                 .font(.caption)
                 .foregroundStyle(Color.liftMuted)
             if totalPounds <= 0 {
@@ -343,23 +432,6 @@ extension ProfileView {
             } else {
                 LiftCard(padding: 20, radius: 18) {
                     VStack(alignment: .leading, spacing: 16) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("SUBMITTED THREE-LIFT TOTAL")
-                                .font(.caption2.weight(.bold))
-                                .tracking(0.8)
-                                .foregroundStyle(Color.liftAccentText)
-                            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                Text(RankingCalculator.format(MeasurementFormatting.convert(totalPounds, from: .pounds, to: profile.preferredUnit)))
-                                    .font(.largeTitle.weight(.bold))
-                                    .monospacedDigit()
-                                Text(profile.preferredUnit.shortLabel)
-                                    .font(.headline)
-                                    .foregroundStyle(Color.liftMuted)
-                            }
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel("Submitted three-lift total, \(profileTotalText)")
-                        }
-                        Divider().overlay(Color.liftSeparator)
                         Text("Best submitted 1RM")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(Color.liftMuted)
@@ -377,24 +449,125 @@ extension ProfileView {
                                 if index < benchmarks.count - 1 && !dynamicTypeSize.isAccessibilitySize { profileDivider }
                             }
                         }
-                        if !profile.hideBodyweight || isCurrentUser {
-                            Divider().overlay(Color.liftSeparator)
-                            HStack {
-                                Text("Relative total")
-                                    .font(.caption)
-                                    .foregroundStyle(Color.liftMuted)
-                                Spacer()
-                                Text(relativeTotalText)
-                                    .font(.subheadline.weight(.semibold))
-                            }
-                            Text("Three-lift total ÷ profile bodyweight (\(MeasurementFormatting.formatBodyweight(displayedBodyweightPounds, preferredUnit: profile.preferredUnit))). Reference measurement date is unavailable.")
-                                .font(.caption2).foregroundStyle(Color.liftMuted)
 
+                    }
+                }
+            }
+            if !isCurrentUser {
+                sharedActivity(lifts: presentation.lifts)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sharedActivity(lifts: [LiftSubmission]) -> some View {
+        let recent = lifts.lazy.filter {
+            $0.visibility == .publicLift && !$0.hasUnavailableStatus && $0.resolvedModerationStatus == .clear
+        }.prefix(3)
+        if !recent.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                CompactSectionHeader(title: "Recent shared activity")
+                VStack(spacing: 0) {
+                    ForEach(Array(recent.enumerated()), id: \.element.id) { index, lift in
+                        if index > 0 { Divider().overlay(Color.liftSeparator) }
+                        (dynamicTypeSize >= .xxLarge
+                         ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                         : AnyLayout(HStackLayout(alignment: .center, spacing: 10))) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(lift.exerciseName).font(.subheadline.weight(.semibold))
+                                Text(MeasurementFormatting.recordedLiftSetText(
+                                    weight: lift.weight, unit: lift.unit, repetitions: lift.repetitions, includeRepLabel: true
+                                ))
+                                .font(.subheadline)
+                                .foregroundStyle(Color.liftAccentText)
+                                VerificationBadge(evidenceStatus: lift.resolvedEvidenceStatus, compact: true)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            Text(lift.performedAt.formatted(date: .abbreviated, time: .omitted))
+                                .font(.caption)
+                                .foregroundStyle(Color.liftMuted)
+                        }
+                        .padding(.vertical, 10)
+                        .accessibilityElement(children: .combine)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .liftSurface()
+            }
+            .accessibilityIdentifier("profile.sharedActivity")
+        }
+    }
+
+    private func publicAchievements(presentation: ProfileLiftPresentation) -> some View {
+        let verifiedSingles = presentation.lifts.filter {
+            $0.visibility == .publicLift && !$0.hasUnavailableStatus && $0.resolvedModerationStatus == .clear
+                && $0.resolvedEvidenceStatus == .videoBacked && $0.repetitions == 1 && $0.isActualOneRepMax
+                && $0.normalizedWeightKilograms.isFinite && $0.normalizedWeightKilograms > 0
+        }
+        let breakdown = RankingCalculator.powerliftingBreakdown(for: profile.id, lifts: verifiedSingles)
+        let benchmarks = [("Bench press", breakdown.benchKilograms), ("Squat", breakdown.squatKilograms),
+                          ("Deadlift", breakdown.deadliftKilograms)].compactMap { title, weight in
+            weight.map { (title, $0) }
+        }
+        let rank = currentPublicRank
+        let unit = profile.preferredUnit
+        return VStack(alignment: .leading, spacing: 10) {
+            CompactSectionHeader(title: "Public achievements")
+            if rank == nil && verifiedSingles.isEmpty {
+                LiftEmptyState(title: "No public achievements yet",
+                               message: "Shared video-backed 1RMs and public leaderboard placement will appear here.",
+                               symbolName: "medal", compact: true)
+            } else {
+                LiftCard {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .top), count: dynamicTypeSize >= .xxLarge ? 1 : 2), spacing: 12) {
+                        if let rank {
+                            summaryMetric("Public rank", "#\(rank)", detail: "Verified total leaderboard", highlighted: true)
+                        }
+                        if !verifiedSingles.isEmpty {
+                            summaryMetric("Video-backed singles", verifiedSingles.count.formatted())
+                        }
+                        if benchmarks.count == 3 {
+                            summaryMetric("Video-backed three-lift total", MeasurementFormatting.formatDisplayedWeight(
+                                breakdown.totalKilograms, unit: unit
+                            ), highlighted: true)
+                        }
+                        ForEach(benchmarks, id: \.0) { title, kilograms in
+                            summaryMetric(title, MeasurementFormatting.formatDisplayedWeight(kilograms, unit: unit), detail: "Best video-backed 1RM")
                         }
                     }
                 }
             }
         }
+        .accessibilityIdentifier("profile.publicAchievements")
+    }
+
+    private func summaryMetric(_ title: String, _ value: String, detail: String? = nil, highlighted: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(highlighted ? Color.liftText : Color.liftMuted)
+            Text(value)
+                .font((highlighted ? Font.title2 : .title3).weight(.bold))
+                .foregroundStyle(highlighted ? Color.liftAccentText : Color.liftText)
+                .monospacedDigit()
+            if let detail {
+                Text(detail)
+                    .font(.caption2)
+                    .foregroundStyle(Color.liftMuted)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 54, alignment: .topLeading)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var publicRankText: String {
+        guard publicStanding?.requestKey == visitorProfileTaskID else { return "Unavailable" }
+        return currentPublicRank.map { "#\($0)" } ?? "Unranked"
+    }
+
+    var currentPublicRank: Int? {
+        guard let standing = publicStanding, standing.requestKey == visitorProfileTaskID else { return nil }
+        return standing.rank
     }
 
     var rankings: some View {
@@ -655,7 +828,7 @@ extension ProfileView {
                             .buttonStyle(.plain)
                             .accessibilityLabel("View \(lift.exerciseName) submission, \(MeasurementFormatting.recordedLiftSetText(weight: lift.weight, unit: lift.unit, repetitions: lift.repetitions, includeRepLabel: true)), \(LiftTimeFormatter.shortDateTime(lift.performedAt))")
                             .accessibilityHint("Shows lift details and verification status")
-                            if isCurrentUser {
+                            if isCurrentUser && !lift.hasUnavailableStatus {
                                 Menu {
                                     if lift.requiresCoordinatedRemoval {
                                         Button("Remove submission and video", role: .destructive) {
@@ -674,7 +847,7 @@ extension ProfileView {
                                 }
                                 .accessibilityLabel("Submission options")
                                 .accessibilityIdentifier("profile.ownLiftOptions.\(lift.id.uuidString)")
-                            } else if lift.userID != appState.currentProfile.id {
+                            } else if !isCurrentUser && !isOwnerPublicPreview {
                                 Menu {
                                     Button("Report lift", role: .destructive) {
                                         appState.selectedReportLift = lift
@@ -973,6 +1146,7 @@ extension ProfileView {
     }
 
     private var displayedBodyweightPounds: Double {
+        if isOwnerPublicPreview { return displayedLoggedBodyweight?.pounds ?? 0 }
         guard profile.id == appState.currentProfile.id else { return profile.bodyweightPounds }
         return ProfileDataAuthority.latestLoggedBodyweight(
             profilePounds: profile.bodyweightPounds,

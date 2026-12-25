@@ -14,7 +14,83 @@ enum MockData {
         Exercise(id: "dumbbell_bench_press", name: "Dumbbell bench press", symbolName: "figure.strengthtraining.traditional", isPowerlift: false)
     ]
 
+    // Keep new prescriptions out of production until the previous client can read them.
+    #if DEBUG && !LR_LEGACY_CATALOG
+    static let updatedTrainingWritesEnabled = true
+    #else
+    static let updatedTrainingWritesEnabled = false
+    #endif
+
+    private struct ExerciseCatalog: Decodable {
+        struct Row: Decodable {
+            let id, name, bodyPart, equipment, defaultReps, trackingType: String
+            let defaultSets, defaultRestSeconds: Int
+            let muscleProfile: ExerciseMuscleProfile
+            let searchAliases: [String]
+            let guide: String?
+            let frames: [String]?
+        }
+        let exercises: [Row]
+        let retired: [Row]
+    }
+
+    private static let catalog: ExerciseCatalog = {
+        do {
+            let url = Bundle.main.bundleURL.appendingPathComponent("ExerciseGuides/training-exercises-rep1.json")
+            return try JSONDecoder().decode(ExerciseCatalog.self, from: Data(contentsOf: url))
+        } catch {
+            preconditionFailure("Invalid bundled exercise catalog: \(error)")
+        }
+    }()
+
+    static let exerciseGuideFrames = Dictionary(uniqueKeysWithValues: catalog.exercises.map { row in
+        (row.id, (row.frames ?? []).map { "repdb-\(row.guide ?? "")-\($0).webp" })
+    })
+
+    private static let retiredIDs = Set(catalog.retired.map(\.id))
+    private static let originalIDs = Set(originalTrainingExercises.map(\.id))
+
+    static func isOriginalExercise(_ id: String) -> Bool {
+        originalIDs.contains(id)
+    }
+
+    static func canWriteExercise(_ id: String, updatedWrites: Bool = updatedTrainingWritesEnabled) -> Bool {
+        updatedWrites || originalIDs.contains(id) || exerciseGuideFrames[id] == nil
+    }
+
+    static func canSelectExercise(_ id: String) -> Bool {
+        !retiredIDs.contains(id) && canWriteExercise(id)
+    }
+
+    static let selectableTrainingExercises = trainingExerciseLibrary.filter { !retiredIDs.contains($0.id) }
+
     static let trainingExerciseLibrary: [TrainingExerciseCatalogItem] = {
+        // Existing IDs retain native competition mappings, movement patterns and search aliases.
+        let originals = Dictionary(uniqueKeysWithValues: originalTrainingExercises.map { ($0.id, $0) })
+        return (catalog.exercises + catalog.retired).map { row in
+            var item = originals[row.id] ?? TrainingExerciseCatalogItem(
+                id: row.id, name: row.name, bodyPart: row.bodyPart, workoutCategory: "Strength",
+                defaultSets: row.defaultSets, defaultReps: row.defaultReps, symbolName: "dumbbell.fill"
+            )
+            item.name = row.name
+            item.equipment = row.equipment
+            item.bodyPart = row.bodyPart
+            item.muscleProfile = row.muscleProfile
+            item.trackingType = row.trackingType
+            item.defaultSets = row.defaultSets
+            item.defaultReps = row.defaultReps
+            item.defaultRestSeconds = row.defaultRestSeconds
+            if originals[row.id] == nil {
+                item.movementPattern = movementPattern(for: item)
+                item.movementType = movementType(for: item)
+                item.difficulty = difficulty(for: item)
+            }
+            item.searchAliases = Array(Set(item.searchAliases + row.searchAliases)).sorted()
+            return item
+        }
+    }()
+
+    static let originalTrainingExercises: [TrainingExerciseCatalogItem] = {
         var exerciseIDs = Set<String>()
         let uniqueExercises = (coreTrainingExerciseLibrary + PopularExerciseCatalog.exercises)
             .filter { exerciseIDs.insert($0.id).inserted }

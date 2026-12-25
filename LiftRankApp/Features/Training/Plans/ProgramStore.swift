@@ -177,6 +177,9 @@ final class ProgramStore {
 
     func currentWeek(planID: UUID) -> WorkoutWeek? {
         let referenceDate = now()
+        if queueEnabled(planID: planID) {
+            return repository.currentProgramWeek(planID: planID, at: referenceDate)
+        }
         let signature = ProgramCurrentWeekSignature(
             planID: planID,
             referenceDay: Calendar.current.startOfDay(for: referenceDate),
@@ -244,20 +247,6 @@ final class ProgramStore {
 
     func prescriptions(session: WorkoutSession) -> [WorkoutExercisePrescription] {
         repository.resolvedWorkoutPrescriptions(sessionID: session.id, at: now())
-    }
-
-    func nextPrescription(after workout: CompletedWorkout, exercise: WorkoutExerciseSnapshot, completedWorkouts: [CompletedWorkout]) -> WorkoutExercisePrescription? {
-        guard let planID = workout.sourcePlanID, let sessionID = workout.sourceSessionID else { return nil }
-        let ordered = queueEnabled(planID: planID) ? queuedSessions(planID: planID)
-            : weeks(planID: planID).flatMap { sessions(week: $0) }
-        guard let index = ordered.firstIndex(where: { $0.id == sessionID }) else { return nil }
-        let completed = Set(completedWorkouts.compactMap(\.sourceSessionID))
-        for session in ordered.dropFirst(index + 1) where session.outcome == nil && !completed.contains(session.id) {
-            if let prescription = prescriptions(session: session).first(where: {
-                $0.exerciseID == exercise.exerciseID && $0.reps == exercise.targetReps
-            }) { return prescription }
-        }
-        return nil
     }
 
     func weekPresentation(
@@ -364,6 +353,7 @@ final class ProgramStore {
         let weekdays = assignments.map(\.weekday)
         guard (1...52).contains(durationWeeks),
               !assignments.isEmpty,
+              assignments.allSatisfy({ $0.workout.exercises.allSatisfy { MockData.canWriteExercise($0.exerciseID) } }),
               Set(weekdays).count == weekdays.count,
               weekdays.allSatisfy({ (1...7).contains($0) }),
               let plan = createPlan(name: name, isActive: false, schedule: schedule) else { return nil }
@@ -464,6 +454,7 @@ final class ProgramStore {
               let data = trimmed.data(using: .utf8),
               let shared = try? JSONDecoder().decode(WorkoutPlanSyncPayload.self, from: data),
               isValidSharedPlan(shared) else { return nil }
+        guard canCopyPlan(version: shared.progression?.sourceTemplateVersion, prescriptions: shared.prescriptions) else { return nil }
 
         let newPlanID = makeID()
         var payload = shared.conflictCopy(documentID: newPlanID, makeUUID: makeID)
@@ -558,6 +549,7 @@ final class ProgramStore {
 
     @discardableResult
     func saveWorkoutAsRoutine(_ workout: CompletedWorkout, name: String? = nil) -> WorkoutPlan? {
+        guard workout.exercises.allSatisfy({ MockData.canWriteExercise($0.exerciseID) }) else { return nil }
         let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let routineName = trimmedName.isEmpty ? "\(workout.name) Routine" : trimmedName
         return createPlan(fromWorkouts: [workout], name: routineName)
@@ -634,9 +626,22 @@ final class ProgramStore {
         return true
     }
 
+    private func canCopyPlan(version: Int?, prescriptions: [WorkoutExercisePrescription]) -> Bool {
+        if MockData.updatedTrainingWritesEnabled { return true }
+        return (version ?? 1) <= 1 && prescriptions.allSatisfy { item in
+            MockData.canWriteExercise(item.exerciseID) &&
+                (item.substitutionExerciseIDs ?? []).allSatisfy { MockData.canWriteExercise($0) }
+        }
+    }
+
     @discardableResult
     func duplicatePlan(id: UUID) -> WorkoutPlan? {
         guard let plan = plan(id: id) else { return nil }
+        if !MockData.updatedTrainingWritesEnabled {
+            let version = repository.workoutPlanProgressionSettings.first { $0.planID == id }?.sourceTemplateVersion
+            let items = weeks(planID: id).flatMap { sessions(week: $0) }.flatMap { prescriptions(session: $0) }
+            guard canCopyPlan(version: version, prescriptions: items) else { return nil }
+        }
         return repository.duplicateWorkoutPlan(plan)
     }
 
@@ -685,7 +690,8 @@ final class ProgramStore {
     }
 
     func duplicateSession(_ session: WorkoutSession, day: String, weekID: UUID? = nil) -> WorkoutSession? {
-        guard let sourceWeek = repository.workoutWeeks.first(where: { $0.id == session.weekID }),
+        guard canCopyPlan(version: nil, prescriptions: prescriptions(session: session)),
+              let sourceWeek = repository.workoutWeeks.first(where: { $0.id == session.weekID }),
               let week = repository.workoutWeeks.first(where: { $0.id == (weekID ?? session.weekID) && $0.planID == sourceWeek.planID }),
               !sessions(week: week).contains(where: { $0.day.caseInsensitiveCompare(day) == .orderedSame }) else { return nil }
         var copy = repository.addWorkoutSession(weekID: week.id, day: day, name: session.name)
@@ -910,7 +916,10 @@ final class ProgramStore {
                 prescription.restSeconds = edited.restSeconds
                 prescription.targetRIR = edited.targetRIR
                 prescription.targetLoadKilograms = edited.targetLoadKilograms
-                prescription.substitutionExerciseIDs = edited.substitutionExerciseIDs
+                let existingSubstitutions = Set(prescription.substitutionExerciseIDs ?? [])
+                prescription.substitutionExerciseIDs = edited.substitutionExerciseIDs?.filter {
+                    existingSubstitutions.contains($0) || MockData.canSelectExercise($0)
+                }
                 repository.updateWorkoutPrescription(prescription)
                 updatedCount += 1
             }
@@ -927,15 +936,11 @@ final class ProgramStore {
         preferredUnit: UnitSystem,
         trainingMaxKilograms: [String: Double]
     ) -> WorkoutPlan? {
-        guard method != .linear || template.defaultProgression == .linear,
+        guard WorkoutProgramCatalog.canEnroll(template),
+              template.acceptsProgression(method, trainingMaxKilograms: trainingMaxKilograms),
               scheduledWeekdays.count == template.sessions.count,
               Set(scheduledWeekdays).count == scheduledWeekdays.count,
               scheduledWeekdays.allSatisfy({ (1...7).contains($0) }) else { return nil }
-        if method == .percentage {
-            guard template.requiredTrainingMaxExerciseIDs.allSatisfy({ (trainingMaxKilograms[$0] ?? 0) > 0 }) else {
-                return nil
-            }
-        }
         return repository.startWorkoutProgram(
             template: template,
             startDate: startDate,
@@ -952,7 +957,10 @@ final class ProgramStore {
         method: WorkoutProgressionMethod,
         trainingMaxKilograms: [String: Double]
     ) -> Bool {
-        repository.changeWorkoutProgramProgression(
+        guard let settings = repository.workoutPlanProgressionSettings.first(where: { $0.planID == planID }),
+              let template = WorkoutProgramCatalog.template(id: settings.sourceTemplateID, version: settings.sourceTemplateVersion),
+              template.acceptsProgression(method, trainingMaxKilograms: trainingMaxKilograms) else { return false }
+        return repository.changeWorkoutProgramProgression(
             planID: planID,
             method: method,
             trainingMaxKilograms: trainingMaxKilograms,

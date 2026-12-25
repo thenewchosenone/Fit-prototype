@@ -21,8 +21,16 @@ struct PrescriptionTrackView: View {
     @State private var activeLogIDs: [UUID] = []
     @State private var cachedPreviousLogsBySetNumber: [Int: WorkoutSetLog] = [:]
     @State private var pendingSubstitute: TrainingExerciseCatalogItem?
+    @State private var showingSubstitutePicker = false
+    @State private var didSubstituteFromPicker = false
     @State private var completionRequest: UUID?
+    @State private var pendingMachineLoadType: MachineLoadType?
+    @State private var confirmingMachineSetupChange = false
     @FocusState private var focusedInput: WorkoutSetInputFocus?
+
+    private var currentExercise: WorkoutExerciseSnapshot {
+        appState.activeWorkout?.exercises.first { $0.id == exercise.id } ?? exercise
+    }
 
     private var usesAdaptiveProgression: Bool {
         trackingKind == .weightReps && appState.workoutPlanProgressionSettings.contains {
@@ -38,10 +46,11 @@ struct PrescriptionTrackView: View {
                 ScrollViewReader { proxy in
                     let logs = activeLogs
                     let completedLogs = completedLogs(in: logs)
+                    let nextSetID = logs.first { !$0.isComplete }?.id
                     let previousLogs = cachedPreviousLogsBySetNumber
                     let progress = appState.activeWorkoutDisplayState.progressByExerciseID[exercise.id]
                         ?? appState.activeWorkoutExerciseProgress(for: exercise)
-                    let restMetric = "\(exercise.restSeconds)s"
+                    let restMetric = "\(currentExercise.restSeconds)s"
                     let activeUnit = appState.activeWorkout?.unit ?? appState.currentProfile.preferredUnit
                     let volumeMetric = "Volume · \(MeasurementFormatting.formatRecordedVolume(completedVolume(in: completedLogs), recordedUnit: activeUnit, preferredUnit: activeUnit) { $0.formatted(.number.precision(.fractionLength(0...1))) })"
                     let targetLoad = exercise.targetLoadKilograms.map {
@@ -52,114 +61,112 @@ struct PrescriptionTrackView: View {
                         exercise.trainingMaxPercentage.map { "\(Int(($0 * 100).rounded()))% of training max" },
                         targetLoad
                     ].compactMap { $0 }.joined(separator: " · ")
-                    let targetSummary = "Today's sets: \(progress.plannedWorkingSets) × \(exercise.targetReps)" +
+                    let targetSummary = "Plan target: \(exercise.targetSets) × \(exercise.targetReps)" +
                         (targetDetails.isEmpty ? "" : " · \(targetDetails)")
                     List {
-                            VStack(alignment: .leading, spacing: 12) {
-                                if dynamicTypeSize.isAccessibilitySize {
-                                    HStack(alignment: .center, spacing: 12) {
-                                        Spacer(minLength: 0)
-                                        Text("\(progress.completedWorkingSets)/\(progress.plannedWorkingSets)")
-                                            .font(.headline.weight(.bold).monospacedDigit())
-                                            .foregroundStyle(progress.isComplete ? Color.liftGreen : Color.liftAccentText)
+                            VStack(alignment: .leading, spacing: 8) {
+                                (dynamicTypeSize.isAccessibilitySize
+                                 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
+                                 : AnyLayout(HStackLayout(alignment: .top, spacing: 12))) {
+                                    ExerciseCatalogIcon(exercise: catalogExercise)
+                                        .accessibilityHidden(true)
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        Text(exercise.exerciseName)
+                                            .font(LiftTypography.sectionTitle)
+                                            .foregroundStyle(Color.liftText)
+                                            .accessibilityAddTraits(.isHeader)
+                                        Text(targetSummary)
+                                            .font(.caption)
+                                            .foregroundStyle(Color.liftMuted)
+                                        Label(
+                                            "\(progress.completedWorkingSets)/\(progress.plannedWorkingSets) sets logged",
+                                            systemImage: progress.isComplete ? "checkmark.circle.fill" : "circle.lefthalf.filled"
+                                        )
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(progress.isComplete ? Color.liftGreen : Color.liftAccentText)
                                     }
-                                    Text(exercise.exerciseName)
-                                        .font(LiftTypography.sectionTitle)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                    Text(targetSummary)
-                                        .font(.caption)
-                                        .foregroundStyle(Color.liftMuted)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                                } else {
-                                    HStack(spacing: 12) {
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            Text(exercise.exerciseName)
-                                                .font(LiftTypography.sectionTitle)
-                                            Text(targetSummary)
-                                                .font(.caption)
-                                                .foregroundStyle(Color.liftMuted)
-                                        }
-                                        Spacer()
-                                        Text("\(progress.completedWorkingSets)/\(progress.plannedWorkingSets)")
-                                            .font(.headline.weight(.bold).monospacedDigit())
-                                            .foregroundStyle(progress.isComplete ? Color.liftGreen : Color.liftAccentText)
-                                    }
-
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                 }
 
-                                if showsMachineLoadChoice { machineLoadTypeSelector }
-                                DisclosureGroup("History, form & rest") {
-                                Text("RPE is effort out of 10: 7 means about 3 reps left; 8 means 2; 9 means 1; 10 means none.")
-                                    .font(.caption)
-                                    .foregroundStyle(Color.liftMuted)
+                                if let personalBest = personalBestText(unit: activeUnit) {
+                                    Label(personalBest, systemImage: "trophy.fill")
+                                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                                        .foregroundStyle(Color.liftText)
+                                        .accessibilityIdentifier("workout.exercise.personalBest")
+                                }
+
                                 (dynamicTypeSize.isAccessibilitySize
                                  ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
                                  : AnyLayout(HStackLayout(spacing: 12))) {
+                                    Button {
+                                        showingExerciseInfo = true
+                                    } label: {
+                                        Label("Guide", systemImage: "book.closed")
+                                            .frame(maxWidth: .infinity, minHeight: LiftDesign.minimumTouchTarget)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .accessibilityLabel("Exercise guide")
+                                    .accessibilityIdentifier("workout.exercise.details")
                                     Button {
                                         showingExerciseHistory = true
                                     } label: {
                                         Label("History", systemImage: "clock.arrow.circlepath")
                                             .frame(maxWidth: .infinity, minHeight: LiftDesign.minimumTouchTarget)
+                                            .contentShape(Rectangle())
                                     }
                                     .accessibilityIdentifier("workout.exercise.history")
-                                    Button {
-                                        showingExerciseInfo = true
-                                    } label: {
-                                        Label("Form & details", systemImage: "info.circle")
-                                            .frame(maxWidth: .infinity, minHeight: LiftDesign.minimumTouchTarget)
-                                    }
-                                    .accessibilityIdentifier("workout.exercise.details")
                                 }
-                                .font(.caption.weight(.semibold))
+                                .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(Color.liftAccentText)
                                 .buttonStyle(.plain)
 
+                                if showsMachineLoadChoice { machineLoadTypeSelector }
                                 DisclosureGroup("Rest & progression") {
-                                if let guidance = catalogExercise.guidance {
-                                    DisclosureGroup("Form cues") {
-                                        Text(guidance.summary)
-                                        ForEach(guidance.cues, id: \.self) { cue in
-                                            Text("• \(cue)")
+                                    if !trackingKind.usesDuration {
+                                        Text("RPE is effort out of 10: 7 means about 3 reps left; 8 means 2; 9 means 1; 10 means none.")
+                                            .font(.caption)
+                                            .foregroundStyle(Color.liftMuted)
+                                    }
+                                    if let guidance = catalogExercise.guidance {
+                                        DisclosureGroup("Form cues") {
+                                            Text(guidance.summary)
+                                            ForEach(guidance.cues, id: \.self) { cue in
+                                                Text("• \(cue)")
+                                            }
+                                        }
+                                        .font(.caption)
+                                        .tint(Color.liftAccentText)
+                                    }
+                                    if let settings = appState.workoutPlanProgressionSettings.first(where: {
+                                        $0.planID == appState.activeWorkout?.sourcePlanID
+                                    }) {
+                                        DisclosureGroup("How your target weight is chosen") {
+                                            Text(settings.method.guidance)
+                                            if !exercise.notes.isEmpty { Text(exercise.notes) }
+                                            Text("Suggested targets are training guidance. You can change the weight you log.")
+                                        }
+                                        .font(.caption)
+                                        .tint(Color.liftAccentText)
+                                    }
+                                    Toggle("Adjust rest to logged effort", isOn: Binding(
+                                        get: { appState.workoutPreferences.adaptiveRestTimerEnabled == true },
+                                        set: { appState.setAdaptiveRestTimerEnabled($0) }
+                                    ))
+                                    .font(.caption)
+                                    .tint(Color.liftAccentText)
+                                    .accessibilityHint("RPE 9–10 adds 30 seconds; RPE 1–6 removes up to 15 seconds. Without effort, prescribed rest is used.")
+                                    if appState.workoutPreferences.adaptiveRestTimerEnabled == true {
+                                        Text("RPE 9–10: +30s · RPE 1–6: up to −15s. No effort logged: prescribed rest.")
+                                            .font(.caption)
+                                            .foregroundStyle(Color.liftMuted)
+                                    }
+
+                                    if !dynamicTypeSize.isAccessibilitySize {
+                                        HStack(spacing: 8) {
+                                            compactExerciseMetric(restMetric, "timer")
+                                            compactExerciseMetric(volumeMetric, "scalemass")
                                         }
                                     }
-                                    .font(.caption)
-                                    .tint(Color.liftAccentText)
-                                }
-                                if let settings = appState.workoutPlanProgressionSettings.first(where: {
-                                    $0.planID == appState.activeWorkout?.sourcePlanID
-                                }) {
-                                    DisclosureGroup("How your target weight is chosen") {
-                                        Text(settings.method.guidance)
-                                        if !exercise.notes.isEmpty { Text(exercise.notes) }
-                                        Text("Suggested targets are training guidance. You can change the weight you log.")
-                                    }
-                                    .font(.caption)
-                                    .tint(Color.liftAccentText)
-                                }
-                                Toggle("Adjust rest to logged effort", isOn: Binding(
-                                    get: { appState.workoutPreferences.adaptiveRestTimerEnabled == true },
-                                    set: { appState.setAdaptiveRestTimerEnabled($0) }
-                                ))
-                                .font(.caption)
-                                .tint(Color.liftAccentText)
-                                .accessibilityHint("RPE 9–10 adds 30 seconds; RPE 1–6 removes up to 15 seconds. Without effort, prescribed rest is used.")
-                                if appState.workoutPreferences.adaptiveRestTimerEnabled == true {
-                                    Text("RPE 9–10: +30s · RPE 1–6: up to −15s. No effort logged: prescribed rest.")
-                                        .font(.caption)
-                                        .foregroundStyle(Color.liftMuted)
-                                }
-
-                                if !dynamicTypeSize.isAccessibilitySize {
-                                    HStack(spacing: 8) {
-                                        compactExerciseMetric(restMetric, "timer")
-                                        compactExerciseMetric(volumeMetric, "scalemass")
-                                    }
-                                }
-
-                                }
-                                .font(.caption)
-                                .tint(Color.liftAccentText)
                                 }
                                 .font(.caption)
                                 .tint(Color.liftMuted)
@@ -170,6 +177,7 @@ struct PrescriptionTrackView: View {
                             .overlay {
                                 RoundedRectangle(cornerRadius: 16, style: .continuous)
                                     .stroke(Color.liftOverlay, lineWidth: 1)
+                                    .allowsHitTesting(false)
                             }
                             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                             .listRowInsets(EdgeInsets(top: 8, leading: 18, bottom: 8, trailing: 18))
@@ -180,14 +188,14 @@ struct PrescriptionTrackView: View {
                                !substitutionIDs.isEmpty {
                                 DisclosureGroup("Specific substitutions") {
                                     ForEach(Array(substitutionIDs.prefix(2).enumerated()), id: \.element) { index, exerciseID in
-                                        if let substitute = appState.trainingExerciseLibrary.first(where: { $0.id == exerciseID }) {
+                                        if MockData.canSelectExercise(exerciseID), let substitute = appState.trainingExerciseLibrary.first(where: { $0.id == exerciseID }) {
                                             Button {
                                                 if activeLogs.contains(where: {
                                                     !$0.isComplete && ($0.weight != nil || $0.reps != nil || $0.rpe != nil)
                                                 }) {
                                                     pendingSubstitute = substitute
                                                 } else {
-                                                    _ = appState.substituteActiveWorkoutExercise(exercise, with: substitute)
+                                                    applySpecificSubstitute(substitute)
                                                 }
                                             } label: {
                                                 HStack {
@@ -215,18 +223,25 @@ struct PrescriptionTrackView: View {
                                 .listRowBackground(Color.clear)
                             }
 
-                            if !dynamicTypeSize.isAccessibilitySize {
-                                setColumnHeader
-                                    .listRowInsets(EdgeInsets(top: 8, leading: 18, bottom: 4, trailing: 18))
+                            if let previous = previousReferenceText {
+                                Text(previous)
+                                    .font(.caption)
+                                    .foregroundStyle(Color.liftMuted)
                                     .listRowSeparator(.hidden)
                                     .listRowBackground(Color.clear)
                             }
+
+                            setColumnHeader
+                                .listRowInsets(EdgeInsets(top: 8, leading: 18, bottom: 4, trailing: 18))
+                                .listRowSeparator(.hidden)
+                                .listRowBackground(Color.clear)
 
                             ForEach(logs) { log in
                                 WorkoutSetLogRow(
                                     log: log,
                                     trackingKind: trackingKind,
                                     previousLog: previousLogs[log.setNumber],
+                                    isNextSet: log.id == nextSetID,
                                     lastCompletedLog: logs.last(where: { $0.setNumber < log.setNumber && $0.isComplete && !$0.isWarmup }),
                                     showsEffortControls: usesAdaptiveProgression || appState.workoutPreferences.adaptiveRestTimerEnabled == true,
                                     focusedInput: $focusedInput,
@@ -305,7 +320,7 @@ struct PrescriptionTrackView: View {
 
                 if focusedInput == nil, appState.activeWorkoutExerciseProgress(for: exercise).isComplete {
                     PrimaryButton(
-                        title: nextExerciseName.map { "Next: \($0)" } ?? (onFinishWorkout == nil ? "Back to workout" : "Finish workout"),
+                        title: nextExerciseName.map { "Next unfinished exercise: \($0)" } ?? (onFinishWorkout == nil ? "Back to workout" : "Finish workout"),
                         symbolName: nextExerciseName == nil ? "checkmark" : "arrow.right"
                     ) {
                         if let onNextExercise { onNextExercise() }
@@ -330,11 +345,28 @@ struct PrescriptionTrackView: View {
                         appState.persistLocalWorkoutSnapshot()
                     }
                     .disabled(!activeLogs.contains { $0.isComplete && !$0.isWarmup })
+                    Button("Substitute exercise", systemImage: "arrow.triangle.swap") {
+                        focusedInput = nil
+                        showingSubstitutePicker = true
+                    }
+                    .accessibilityIdentifier("workout.exercise.substitute")
                 } label: {
                     Image(systemName: "ellipsis")
                 }
                 .accessibilityLabel("Set actions")
             }
+        }
+        .sheet(isPresented: $showingSubstitutePicker, onDismiss: {
+            if didSubstituteFromPicker {
+                didSubstituteFromPicker = false
+                dismiss()
+            }
+        }) {
+            ActiveWorkoutSubstitutePickerView(exercise: currentExercise) {
+                didSubstituteFromPicker = true
+            }
+            .environmentObject(appState)
+            .presentationDetents([.large])
         }
         .confirmationDialog(
             "Clear unfinished set entries?",
@@ -343,13 +375,25 @@ struct PrescriptionTrackView: View {
         ) {
             Button("Clear entries and substitute") {
                 if let pendingSubstitute {
-                    _ = appState.substituteActiveWorkoutExercise(exercise, with: pendingSubstitute)
+                    applySpecificSubstitute(pendingSubstitute)
                 }
                 pendingSubstitute = nil
             }
             Button("Keep editing", role: .cancel) { pendingSubstitute = nil }
         } message: {
             Text("Unfinished weight, reps, and effort for \(exercise.exerciseName) will be cleared. Completed sets stay in this workout.")
+        }
+        .confirmationDialog(
+            pendingMachineLoadType == nil ? "Clear machine setup for this exercise?" : "Correct machine setup for this exercise?",
+            isPresented: $confirmingMachineSetupChange,
+            titleVisibility: .visible
+        ) {
+            Button(pendingMachineLoadType == nil ? "Clear setup for all sets" : "Correct setup for all sets") {
+                applyMachineSetup(pendingMachineLoadType)
+            }
+            Button("Keep current setup", role: .cancel) {}
+        } message: {
+            Text("This changes the setup on all sets of \(exercise.exerciseName), including \(activeLogs.filter(\.isComplete).count) completed sets. Weights and reps stay unchanged. To browse other setups, use History instead.")
         }
         .navigationDestination(isPresented: $showingExerciseInfo) {
             ExerciseLibraryDetailView(exercise: catalogExercise)
@@ -359,7 +403,7 @@ struct PrescriptionTrackView: View {
             ExerciseLibraryDetailView(
                 exercise: catalogExercise,
                 startsOnHistory: true,
-                machineLoadType: exercise.machineLoadType,
+                machineLoadType: currentExercise.machineLoadType,
                 filtersByMachineLoadType: showsMachineLoadChoice
             )
                 .environmentObject(appState)
@@ -376,7 +420,7 @@ struct PrescriptionTrackView: View {
             }
         }
         .onChange(of: appState.activeWorkout?.restTimerEndsAt) { _, end in
-            if end == nil { restEndsAt = nil }
+            restEndsAt = end.flatMap { $0 > .now ? $0 : nil }
         }
         .onChange(of: appState.workoutSetLogsRevision) {
             let previousSetNumbers = activeLogs.map(\.setNumber)
@@ -387,7 +431,7 @@ struct PrescriptionTrackView: View {
         .onChange(of: appState.completedWorkoutsRevision) {
             refreshPreviousLogs(for: activeLogs)
         }
-        .onChange(of: exercise.machineLoadType) {
+        .onChange(of: currentExercise.machineLoadType) {
             refreshPreviousLogs(for: activeLogs)
         }
     }
@@ -440,7 +484,7 @@ struct PrescriptionTrackView: View {
 
     private func refreshPreviousLogs(for logs: [WorkoutSetLog]) {
         cachedPreviousLogsBySetNumber = appState.previousSetLogsBySetNumber(
-            for: exercise,
+            for: currentExercise,
             setNumbers: logs.map(\.setNumber)
         )
     }
@@ -450,28 +494,109 @@ struct PrescriptionTrackView: View {
     }
 
     private var showsMachineLoadChoice: Bool {
-        catalogExercise.equipment.localizedCaseInsensitiveContains("machine") ||
-            catalogExercise.name.localizedCaseInsensitiveContains("pullover")
+        MachineLoadType.applies(to: catalogExercise.equipment, trackingType: catalogExercise.trackingType)
     }
 
     private var machineLoadTypeSelector: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(exercise.machineLoadType.map { "Machine setup · \($0.rawValue)" } ?? "Choose machine setup")
+        let currentSetup = currentExercise.machineLoadType
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(currentSetup.map { "Machine setup · \($0.rawValue)" } ?? "Machine setup · Setup not recorded")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(Color.liftMuted)
-            HStack(spacing: 8) {
-                ForEach(MachineLoadType.allCases) { type in
-                    Button(type.rawValue) {
-                        appState.setActiveWorkoutMachineLoadType(for: exercise.id, type: type)
-                        refreshPreviousLogs(for: activeLogs)
+                .accessibilityIdentifier("workout.machine.currentSetup")
+            if let last = appState.activeWorkoutStore.lastRecordedMachineSetup(for: currentExercise.exerciseID) {
+                if currentSetup == nil {
+                    Button("Use last setup: \(last.type.rawValue) · \(last.date.formatted(date: .abbreviated, time: .omitted))") {
+                        requestMachineSetup(last.type)
                     }
-                    .font(.caption.weight(.semibold))
-                    .buttonStyle(.borderedProminent)
-                    .tint(exercise.machineLoadType == type ? Color.liftAccentText : Color.liftCardRaised)
-                    .foregroundStyle(exercise.machineLoadType == type ? Color.liftBackground : Color.liftText)
-                    .accessibilityAddTraits(exercise.machineLoadType == type ? .isSelected : [])
+                    .font(.caption)
+                    .accessibilityIdentifier("workout.machine.useLastSetup")
+                } else if currentSetup == last.type {
+                    Text("Last used \(last.type.rawValue) on \(last.date.formatted(date: .abbreviated, time: .omitted))")
+                        .font(.caption)
+                        .foregroundStyle(Color.liftMuted)
                 }
             }
+            (dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))) {
+                ForEach(MachineLoadType.allCases) { type in
+                    Button(type.rawValue) {
+                        requestMachineSetup(type)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .frame(minHeight: LiftDesign.minimumTouchTarget)
+                    .buttonStyle(.borderedProminent)
+                    .tint(currentSetup == type ? Color.liftAccentText : Color.liftCardRaised)
+                    .foregroundStyle(currentSetup == type ? Color.liftBackground : Color.liftText)
+                    .accessibilityAddTraits(currentSetup == type ? .isSelected : [])
+                    .accessibilityIdentifier("workout.machine.setup.\(type.rawValue)")
+                }
+            }
+            if currentSetup != nil {
+                Button("Clear setup") { requestMachineSetup(nil) }
+                    .font(.caption.weight(.semibold))
+                    .frame(minHeight: LiftDesign.minimumTouchTarget)
+                    .accessibilityIdentifier("workout.machine.clearSetup")
+            }
+            Text("Plate-loaded: add plates. Stack-loaded: select a weight stack. Other: a different setup. This labels all sets for this exercise; it does not convert the weight.")
+                .font(.caption)
+                .foregroundStyle(Color.liftMuted)
+            if currentSetup == .other {
+                Text("Other may include different machines. Previous entries are a reference, not a directly comparable record.")
+                    .font(.caption)
+                    .foregroundStyle(Color.liftMuted)
+            }
+        }
+    }
+
+    private func requestMachineSetup(_ type: MachineLoadType?) {
+        guard type != currentExercise.machineLoadType else { return }
+        if appState.setLogs(for: currentExercise).contains(where: \.isComplete) {
+            pendingMachineLoadType = type
+            confirmingMachineSetupChange = true
+        } else {
+            applyMachineSetup(type)
+        }
+    }
+
+    private func applyMachineSetup(_ type: MachineLoadType?) {
+        appState.activeWorkoutStore.setMachineLoadType(for: exercise.id, type: type)
+        appState.persistLocalWorkoutSnapshot()
+    }
+
+    private func applySpecificSubstitute(_ substitute: TrainingExerciseCatalogItem) {
+        if appState.substituteActiveWorkoutExercise(currentExercise, with: substitute) != nil { dismiss() }
+    }
+
+    private var previousReferenceText: String? {
+        guard let log = cachedPreviousLogsBySetNumber.values.first else {
+            return showsMachineLoadChoice ? "No previous sets for \(currentExercise.machineLoadType?.rawValue ?? "Setup not recorded"). Open History to check all setups." : nil
+        }
+        let date = appState.completedWorkouts.first { $0.id == log.workoutID }?.completedAt ?? log.performedAt
+        return "Previous · \(date.formatted(date: .abbreviated, time: .omitted))" +
+            (showsMachineLoadChoice ? " · \(currentExercise.machineLoadType?.rawValue ?? "Setup not recorded")" : "")
+    }
+
+    private func personalBestText(unit: UnitSystem) -> String? {
+        let setupFilter: ExerciseHistorySetupFilter
+        if showsMachineLoadChoice {
+            guard let setup = currentExercise.machineLoadType, setup != .other else { return nil }
+            setupFilter = .setup(setup)
+        } else {
+            setupFilter = .all
+        }
+        let records = appState.exerciseRecords(for: currentExercise.exerciseID, setupFilter: setupFilter)
+        switch trackingKind {
+        case .weightReps:
+            guard let kilograms = records.bestEstimatedOneRepMaxKilograms else { return nil }
+            return "Personal best · \(MeasurementFormatting.formatDisplayedWeight(kilograms, unit: unit)) estimated 1RM"
+        case .bodyweightReps, .repsOnly:
+            guard let reps = records.mostRepetitions else { return nil }
+            return "Personal best · \(reps) reps"
+        case .time:
+            guard let seconds = records.mostRepetitions else { return nil }
+            return "Personal best · \(MeasurementFormatting.shortClockText(TimeInterval(seconds)))"
+        case .assistedBodyweight, .weightTime:
+            return nil
         }
     }
 
@@ -539,39 +664,44 @@ struct PrescriptionTrackView: View {
                 } label: {
                     Label(
                         remaining.map { "Rest · \(MeasurementFormatting.shortClockText(TimeInterval($0)))" }
-                            ?? "Rest · \(MeasurementFormatting.shortClockText(TimeInterval(exercise.restSeconds)))",
+                            ?? "Rest · \(MeasurementFormatting.shortClockText(TimeInterval(currentExercise.restSeconds)))",
                         systemImage: "timer"
                     )
                     .font(.subheadline.weight(.semibold).monospacedDigit())
                     .frame(minHeight: LiftDesign.minimumTouchTarget)
                 }
                 .accessibilityLabel(remaining == nil ? "Rest between sets" : "Rest remaining")
-                .accessibilityValue(remaining.map { "\($0) seconds" } ?? "\(exercise.restSeconds) seconds")
+                .accessibilityValue(remaining.map { "\($0) seconds" } ?? "\(currentExercise.restSeconds) seconds")
                 .accessibilityHint(restAlertStatusText)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 HStack(spacing: 12) {
-                Button("+30s") {
-                    guard let endsAt else { return }
-                    let end = endsAt.addingTimeInterval(30)
-                    restEndsAt = end
-                    appState.updateActiveRestTimer(endsAt: end, exerciseID: appState.activeWorkout?.restTimerExerciseID)
-                    if let restExerciseName {
-                        restNotificationScheduler.schedule(endsAt: end, exerciseName: restExerciseName)
+                    Button("+30s") {
+                        guard let currentEnd = appState.activeWorkout?.restTimerEndsAt,
+                              let exerciseID = appState.activeWorkout?.restTimerExerciseID,
+                              currentEnd > .now else { return }
+                        let end = currentEnd.addingTimeInterval(30)
+                        restEndsAt = end
+                        appState.updateActiveRestTimer(endsAt: end, exerciseID: exerciseID)
+                        if let restExerciseName {
+                            restNotificationScheduler.schedule(endsAt: end, exerciseName: restExerciseName)
+                        }
                     }
+                    .accessibilityLabel("Add 30 seconds of rest")
+                    .frame(minWidth: LiftDesign.minimumTouchTarget, minHeight: LiftDesign.minimumTouchTarget)
+                    .background(Color.liftAccentText.opacity(0.10), in: Capsule())
+                    .disabled(remaining == nil || remaining == 0)
+                    .opacity(endsAt == nil ? 0 : 1)
+
+                    Button("Skip") {
+                        restEndsAt = nil
+                        appState.updateActiveRestTimer(endsAt: nil, exerciseID: nil)
+                    }
+                    .accessibilityLabel("Skip rest")
+                    .frame(minWidth: LiftDesign.minimumTouchTarget, minHeight: LiftDesign.minimumTouchTarget)
+                    .disabled(endsAt == nil)
+                    .opacity(endsAt == nil ? 0 : 1)
                 }
-                .accessibilityLabel("Add 30 seconds of rest")
-                .frame(minWidth: 44, minHeight: 44)
-                .disabled(endsAt == nil)
-                .opacity(endsAt == nil ? 0 : 1)
-                Button("Skip") {
-                    restEndsAt = nil
-                    appState.updateActiveRestTimer(endsAt: nil, exerciseID: nil)
-                }
-                .accessibilityLabel("Skip rest")
-                .frame(minWidth: 44, minHeight: 44)
-                .disabled(endsAt == nil)
-                .opacity(endsAt == nil ? 0 : 1)
-                }
+                .frame(height: endsAt == nil && dynamicTypeSize.isAccessibilitySize ? 0 : nil)
                 .accessibilityHidden(endsAt == nil)
             }
             .buttonStyle(.plain)
@@ -582,13 +712,12 @@ struct PrescriptionTrackView: View {
             .background(Color.liftCardRaised)
             .onChange(of: remaining) { _, value in
                 guard value == 0, self.restEndsAt == endsAt else { return }
-                let needsSound = restNotificationScheduler.status != .scheduled && restNotificationScheduler.status != .quiet
+                let notificationScheduled = restNotificationScheduler.status == .scheduled || restNotificationScheduler.status == .quiet
                 Task { @MainActor in
-                    if !needsSound { try? await Task.sleep(for: .seconds(2)) }
+                    if notificationScheduled { try? await Task.sleep(for: .seconds(2)) }
                     guard self.restEndsAt == endsAt else { return }
                     restEndsAt = nil
                     appState.updateActiveRestTimer(endsAt: nil, exerciseID: nil)
-                    if needsSound { WorkoutRestTimerAlertSound.shared.play() }
                     Haptics.success()
                 }
             }
@@ -616,6 +745,7 @@ struct PrescriptionTrackView: View {
 
     private func startRestTimer() {
         guard appState.activeWorkout?.automaticRestTimerEnabled ?? appState.workoutPreferences.defaultRestTimerEnabled else { return }
+        let exercise = currentExercise
         let latest = appState.setLogs(for: exercise)
             .filter { $0.isComplete }
             .max { $0.performedAt < $1.performedAt }

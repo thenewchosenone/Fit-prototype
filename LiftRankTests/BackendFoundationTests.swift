@@ -11,6 +11,7 @@ private final class TestSessionAuthenticationService: AuthenticationService {
     var isDemoMode = false
     var restoredSession: AccountSession?
     var signInSession: AccountSession
+    var restoreRequest: (() async throws -> AccountSession?)?
     private(set) var signOutCount = 0
 
     init(session: AccountSession) {
@@ -18,7 +19,10 @@ private final class TestSessionAuthenticationService: AuthenticationService {
         restoredSession = session
     }
 
-    func restoreSession() async throws -> AccountSession? { restoredSession }
+    func restoreSession() async throws -> AccountSession? {
+        if let restoreRequest { return try await restoreRequest() }
+        return restoredSession
+    }
     func signUp(email: String, password: String) async throws -> AccountSession { signInSession }
     func signIn(email: String, password: String) async throws -> AccountSession { signInSession }
     func requestPasswordReset(email: String) async throws {}
@@ -70,14 +74,11 @@ private final class GatedSessionLegalAcceptanceService: LegalAcceptanceService {
 
 @MainActor
 private final class TestAccountDeletionService: AccountDeletionService {
-    private(set) var deleteCount = 0
-    var failNextDeletion = false
-    func deleteAccount() async throws {
-        deleteCount += 1
-        if failNextDeletion {
-            failNextDeletion = false
-            throw LiftRankServiceError.networkUnavailable
-        }
+    private(set) var deletedOwnerIDs: [UUID] = []
+    var request: (() async throws -> Void)?
+    func deleteAccount(ownerID: UUID, appleAuthorizationCode: String?) async throws {
+        deletedOwnerIDs.append(ownerID)
+        try await request?()
     }
 }
 
@@ -85,20 +86,24 @@ private final class TestAccountDeletionService: AccountDeletionService {
 private final class TestPushNotificationService: NotificationService {
     private(set) var registrations: [PushDeviceRegistration] = []
     private(set) var revokedDeviceIDs: [String] = []
+    private(set) var markedIDs: [UUID] = []
     var registrationError: Error?
-    func notifications() async throws -> [NotificationItem] { [] }
-    func markRead(notificationID: UUID) async throws {}
+    var items: [NotificationItem] = []
+    func notifications(ownerID: UUID) async throws -> [NotificationItem] { items }
+    func markRead(notificationID: UUID, ownerID: UUID) async throws { markedIDs.append(notificationID) }
     func registerDevice(_ registration: PushDeviceRegistration) async throws {
         if let registrationError { throw registrationError }
         registrations.append(registration)
     }
-    func revokeDevice(deviceID: String) async throws { revokedDeviceIDs.append(deviceID) }
+    func revokeDevice(deviceID: String, ownerID: UUID) async throws { revokedDeviceIDs.append(deviceID) }
 }
 
 @MainActor
 private final class GatedNotificationService: NotificationService {
     var requestStarted = false
     var shouldFail = false
+    private(set) var markedIDs: [UUID] = []
+    var markRequest: (() async -> Void)?
     private let notificationsToReturn: [NotificationItem]
     private var continuation: CheckedContinuation<Void, Never>?
 
@@ -106,7 +111,7 @@ private final class GatedNotificationService: NotificationService {
         notificationsToReturn = notifications
     }
 
-    func notifications() async throws -> [NotificationItem] {
+    func notifications(ownerID: UUID) async throws -> [NotificationItem] {
         requestStarted = true
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             self.continuation = continuation
@@ -120,9 +125,12 @@ private final class GatedNotificationService: NotificationService {
         continuation = nil
     }
 
-    func markRead(notificationID: UUID) async throws {}
+    func markRead(notificationID: UUID, ownerID: UUID) async throws {
+        markedIDs.append(notificationID)
+        await markRequest?()
+    }
     func registerDevice(_ registration: PushDeviceRegistration) async throws {}
-    func revokeDevice(deviceID: String) async throws {}
+    func revokeDevice(deviceID: String, ownerID: UUID) async throws {}
 }
 
 @MainActor
@@ -185,11 +193,25 @@ final class BackendFoundationTests: XCTestCase {
         let cases = [
             (country: "US", region: "Florida", query: "", expectedCity: "Miami"),
             (country: "US", region: "Florida", query: "mi", expectedCity: "Miami"),
+            (country: "US", region: "New Mexico", query: "alb", expectedCity: "Albuquerque"),
+            (country: "US", region: "Puerto Rico", query: "pon", expectedCity: "Ponce"),
             (country: "US", region: "Florida", query: "cut", expectedCity: "Cutler Bay"),
             (country: "US", region: "Florida", query: "hom", expectedCity: "Homestead"),
             (country: "CA", region: "Ontario", query: "tor", expectedCity: "Toronto"),
             (country: "GB", region: "England", query: "lon", expectedCity: "London"),
             (country: "AU", region: "Victoria", query: "mel", expectedCity: "Melbourne"),
+            (country: "IN", region: "Maharashtra", query: "mum", expectedCity: "Mumbai"),
+            (country: "BD", region: "Dhaka Division", query: "dha", expectedCity: "Dhaka"),
+            (country: "NZ", region: "Wellington Region", query: "wel", expectedCity: "Wellington"),
+            (country: "IE", region: "Leinster", query: "dub", expectedCity: "Dublin"),
+            (country: "PH", region: "National Capital Region", query: "man", expectedCity: "Manila"),
+            (country: "AE", region: "Dubai", query: "dub", expectedCity: "Dubai"),
+            (country: "BR", region: "São Paulo", query: "sao", expectedCity: "São Paulo"),
+            (country: "MX", region: "Mexico City", query: "mex", expectedCity: "Mexico City"),
+            (country: "DE", region: "State of Berlin", query: "ber", expectedCity: "Berlin"),
+            (country: "PK", region: "Punjab", query: "lah", expectedCity: "Lahore"),
+            (country: "ID", region: "Jakarta", query: "jak", expectedCity: "Jakarta"),
+            (country: "SA", region: "Riyadh Region", query: "riy", expectedCity: "Riyadh"),
             (country: "ZA", region: "Gauteng", query: "joh", expectedCity: "Johannesburg")
         ]
 
@@ -207,6 +229,27 @@ final class BackendFoundationTests: XCTestCase {
                 $0.countryCode == testCase.country && $0.region == testCase.region
             })
         }
+    }
+
+    func testProfileLocationPrefersCanonicalCityAndRestrictsDirectoryOnlyMatches() throws {
+        var profile = MockData.emptyProfile
+        profile.city = "Montreal"
+        profile.state = "Quebec"
+        profile.countryCode = "CA"
+        profile.cityID = UUID()
+        let gym = Gym(id: UUID(), name: "Éconofitness", city: "Montréal", state: "Quebec", memberCount: 0, verifiedLiftCount: 0, countryCode: "CA")
+        let canonical = LocationCitySuggestion(canonicalID: UUID(), city: "Montréal", region: "Quebec", countryCode: "CA", countryName: "Canada", population: nil)
+        XCTAssertEqual(AppState.resolvedProfileCity(for: profile, suggestions: [canonical], gyms: [gym]), canonical)
+        let locality = try XCTUnwrap(AppState.resolvedProfileCity(for: profile, suggestions: [], gyms: [gym]))
+        XCTAssertEqual(locality.city, "Montréal")
+        XCTAssertNil(locality.canonicalID)
+        XCTAssertEqual(LaunchLocationCatalog.localGymOptionIDs([gym], profile: profile, noneID: "none"), ["none", gym.id.uuidString])
+        profile.state = "Ontario"
+        XCTAssertTrue(LaunchLocationCatalog.localGymOptionIDs([gym], profile: profile, noneID: "none").isEmpty)
+        XCTAssertNil(AppState.resolvedProfileCity(for: profile, suggestions: [canonical], gyms: [gym]))
+        profile.state = "Quebec"
+        profile.countryCode = "US"
+        XCTAssertNil(AppState.resolvedProfileCity(for: profile, suggestions: [canonical], gyms: [gym]))
     }
 
     func testBundledCitySearchDoesNotLeakAcrossRegions() async throws {
@@ -240,13 +283,6 @@ final class BackendFoundationTests: XCTestCase {
         XCTAssertFalse(LiftVideoPolicy.allows(duration: .infinity))
     }
 
-    func testLiftVideoFileSizePolicyMatchesStorageBucketLimit() {
-        XCTAssertTrue(LiftVideoPolicy.allows(fileSizeBytes: LiftVideoPolicy.maximumFileSizeBytes))
-        XCTAssertFalse(LiftVideoPolicy.allows(fileSizeBytes: LiftVideoPolicy.maximumFileSizeBytes + 1))
-        XCTAssertFalse(LiftVideoPolicy.allows(fileSizeBytes: 0))
-        XCTAssertFalse(LiftVideoPolicy.allows(fileSizeBytes: -1))
-    }
-
     func testWorkoutVideoStorePersistsFileBackedPickerResult() async throws {
         let fileManager = FileManager.default
         let sourceURL = fileManager.temporaryDirectory
@@ -264,6 +300,175 @@ final class BackendFoundationTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: try XCTUnwrap(persistedURL)), contents)
         XCTAssertNotEqual(persistedURL, sourceURL)
         XCTAssertFalse(fileManager.fileExists(atPath: sourceURL.path))
+    }
+
+    func testProofVideoSizePolicyAllowsExactlyFiftyMBAndRejectsEmptyOrOversizeFiles() {
+        let limit = 52_428_800
+        XCTAssertNoThrow(try LiftVideoPolicy.validateFileSize(1))
+        XCTAssertNoThrow(try LiftVideoPolicy.validateFileSize(limit))
+        XCTAssertThrowsError(try LiftVideoPolicy.validateFileSize(0)) { error in
+            XCTAssertEqual(error.localizedDescription, "That video is empty. Choose another video.")
+        }
+        XCTAssertThrowsError(try LiftVideoPolicy.validateFileSize(limit + 1)) { error in
+            XCTAssertEqual(error.localizedDescription, "Videos must be 50 MB or smaller.")
+        }
+    }
+
+    func testProofVideoUploadRejectsAnEmptyFileBeforeAuthentication() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).mov")
+        try Data().write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let client = SupabaseClient(
+            supabaseURL: try XCTUnwrap(URL(string: "https://proof-video.example.test")),
+            supabaseKey: "offline-public-key",
+            options: SupabaseClientOptions(auth: .init(storage: InMemorySupabaseAuthStorage(), autoRefreshToken: false))
+        )
+        let service = SupabaseMediaUploadService(client: client)
+
+        do {
+            _ = try await service.uploadLiftVideo(localURL: file, liftID: UUID(), ownerID: UUID()) { _ in
+                XCTFail("The upload must not start for an empty file.")
+            }
+            XCTFail("An empty proof video must be rejected.")
+        } catch {
+            XCTAssertEqual(error as? LiftRankServiceError, .invalidInput("That video is empty. Choose another video."))
+        }
+    }
+
+    func testLiftInsertKeepsTheInitiatingAccountAndRejectsAForeignReceipt() async throws {
+        let repository = DemoRepository()
+        let ownerID = repository.currentProfile.id
+        let otherID = UUID()
+        let store = CompetitionStore(repository: repository)
+        let submission = try XCTUnwrap(store.makeSubmission(
+            exercise: MockData.exercises[0], weight: 225, unit: .pounds, reps: 1,
+            isActual: true, bodyweight: 200, date: .now, gymID: nil,
+            equipment: .raw, visibility: .privateLift, videoURL: nil, caption: "",
+            requestVerification: false
+        ))
+        let auth = InMemorySupabaseAuthStorage()
+        let key = "proof-insert"
+        let original = Session(
+            accessToken: "offline-proof-owner", tokenType: "bearer", expiresIn: 3_600,
+            expiresAt: Date.now.addingTimeInterval(3_600).timeIntervalSince1970,
+            refreshToken: "offline-refresh-token",
+            user: User(id: ownerID, appMetadata: [:], userMetadata: [:], aud: "authenticated",
+                       createdAt: .now, updatedAt: .now)
+        )
+        let client = SupabaseClient(
+            supabaseURL: try XCTUnwrap(URL(string: "https://proof-insert.example.test")),
+            supabaseKey: "offline-public-key",
+            options: SupabaseClientOptions(auth: .init(
+                storage: auth, storageKey: key, autoRefreshToken: false, emitLocalSessionAsInitialSession: true
+            ))
+        )
+        var other = original
+        other.user.id = otherID
+        other.accessToken = "offline-proof-other"
+        let switched = try JSONEncoder().encode(other)
+        let ownerSession = try JSONEncoder().encode(original)
+        try auth.store(key: key, value: switched)
+        let service = SupabaseLiftService(client: client) { request in
+            try auth.store(key: key, value: switched)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer offline-proof-owner")
+            XCTAssertEqual(request.url?.lastPathComponent, "lift_submissions")
+            XCTAssertEqual(request.httpMethod, "POST")
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+            XCTAssertEqual((body["user_id"] as? String).flatMap(UUID.init(uuidString:)), ownerID)
+            var receipt = body
+            receipt["id"] = submission.id.uuidString
+            receipt["user_id"] = otherID.uuidString
+            receipt["created_at"] = "2026-12-01T12:00:00Z"
+            receipt["updated_at"] = "2026-12-01T12:00:00Z"
+            receipt["evidence_status"] = "self_reported"
+            receipt["moderation_status"] = "clear"
+            receipt["weight_per_hand"] = false
+            let response = try XCTUnwrap(HTTPURLResponse(url: XCTUnwrap(request.url), statusCode: 201,
+                                                       httpVersion: nil, headerFields: nil))
+            return (try JSONSerialization.data(withJSONObject: receipt), response)
+        }
+        do {
+            _ = try await service.submit(submission)
+            XCTFail("A different active account must not dispatch this insert.")
+        } catch let error as LiftRankServiceError {
+            XCTAssertEqual(error, .sessionExpired)
+        }
+
+        try auth.store(key: key, value: ownerSession)
+        do {
+            _ = try await service.submit(submission)
+            XCTFail("A receipt naming a different owner must not confirm the lift.")
+        } catch let error as LiftRankServiceError {
+            XCTAssertEqual(error, .server("The saved lift could not be confirmed."))
+        }
+        let activeOwner = try await client.auth.session.user.id
+        XCTAssertEqual(activeOwner, otherID)
+    }
+
+    func testProofUploadPinsStorageAndSameAssetFinalizationAcrossAccountSwitch() async throws {
+        let ownerID = UUID()
+        let otherID = UUID()
+        let liftID = UUID()
+        let auth = InMemorySupabaseAuthStorage()
+        let key = "proof-attach"
+        let original = Session(
+            accessToken: "offline-proof-owner", tokenType: "bearer", expiresIn: 3_600,
+            expiresAt: Date.now.addingTimeInterval(3_600).timeIntervalSince1970,
+            refreshToken: "offline-refresh-token",
+            user: User(id: ownerID, appMetadata: [:], userMetadata: [:], aud: "authenticated",
+                       createdAt: .now, updatedAt: .now)
+        )
+        var other = original
+        other.user.id = otherID
+        other.accessToken = "offline-proof-other"
+        let switched = try JSONEncoder().encode(other)
+        try auth.store(key: key, value: JSONEncoder().encode(original))
+        let client = SupabaseClient(
+            supabaseURL: try XCTUnwrap(URL(string: "https://proof-attach.example.test")),
+            supabaseKey: "offline-public-key",
+            options: SupabaseClientOptions(auth: .init(
+                storage: auth, storageKey: key, autoRefreshToken: false, emitLocalSessionAsInitialSession: true
+            ))
+        )
+        let forum = MockForumService(repository: DemoRepository())
+        let posts = try await forum.posts(communityID: nil, limit: 20, offset: 0)
+        let video = try XCTUnwrap(posts.first { $0.title == "Video test · App recording" }?.attachments.first)
+        let file = try await forum.mediaURL(for: video)
+        let wire = ProofFinalizationRequestCapture(ownerID: ownerID, liftID: liftID)
+        let service = SupabaseMediaUploadService(
+            client: client,
+            fetch: { try await wire.finalize($0) },
+            storageSession: StorageHTTPSession(
+                fetch: { request in
+                    // Switch accounts while the upload is in flight, before the finalizer dispatches.
+                    try auth.store(key: key, value: switched)
+                    return try await wire.upload(request)
+                },
+                upload: { _, _ in throw LiftRankServiceError.configurationMissing }
+            )
+        )
+        let asset = try await service.uploadLiftVideo(localURL: file, liftID: liftID, ownerID: ownerID) { _ in }
+        XCTAssertEqual(asset.ownerID, ownerID)
+        let activeOwner = try await client.auth.session.user.id
+        XCTAssertEqual(activeOwner, otherID)
+        let requests = await wire.requests
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertTrue(requests.allSatisfy {
+            $0.value(forHTTPHeaderField: "Authorization") == "Bearer offline-proof-owner"
+        })
+        guard requests.count == 3 else { return }
+        XCTAssertTrue(requests[0].url?.path.hasSuffix("/lift-videos/\(asset.storagePath)") == true)
+        XCTAssertEqual(requests[1].httpBody, requests[2].httpBody)
+        XCTAssertTrue(asset.storagePath.hasPrefix("\(ownerID.uuidString.lowercased())/\(liftID.uuidString.lowercased())/"))
+
+        do {
+            _ = try await service.uploadLiftVideo(localURL: file, liftID: liftID, ownerID: ownerID) { _ in }
+            XCTFail("The next account cannot upload to the first owner's lift.")
+        } catch let error as LiftRankServiceError {
+            XCTAssertEqual(error, .sessionExpired)
+        }
+        let requestsAfterWrongOwner = await wire.requests
+        XCTAssertEqual(requestsAfterWrongOwner.count, 3)
     }
 
     func testProfileThumbnailLoadsFromDiskWithoutRenderPathIO() async throws {
@@ -627,18 +832,15 @@ final class BackendFoundationTests: XCTestCase {
         await appState.signIn(email: "avatar-race@example.test", password: "password")
         let image = try XCTUnwrap(UIImage(systemName: "person.crop.circle.fill"))
 
-        let upload = Task { try await appState.saveProfilePhoto(image) }
+        let upload = Task { await appState.saveProfilePhoto(image) }
         for _ in 0..<20 where !service.avatarUploadStarted {
             try await Task.sleep(nanoseconds: 25_000_000)
         }
         appState.removeProfilePhoto()
+        XCTAssertTrue(service.avatarUploadStarted)
         service.releaseAvatarUpload()
-        do {
-            try await upload.value
-            XCTFail("A superseded photo upload should fail")
-        } catch {
-            XCTAssertEqual(error as? LiftRankServiceError, .sessionExpired)
-        }
+        let saved = await upload.value
+        XCTAssertFalse(saved, "A superseded photo upload should fail")
         for _ in 0..<20 where service.updateProfileCount < 1 {
             try await Task.sleep(nanoseconds: 25_000_000)
         }
@@ -666,18 +868,15 @@ final class BackendFoundationTests: XCTestCase {
         await appState.signIn(email: "avatar-account-race@example.test", password: "password")
         let image = try XCTUnwrap(UIImage(systemName: "person.crop.circle.fill"))
 
-        let upload = Task { try await appState.saveProfilePhoto(image) }
+        let upload = Task { await appState.saveProfilePhoto(image) }
         for _ in 0..<20 where !service.avatarUploadStarted {
             try await Task.sleep(nanoseconds: 25_000_000)
         }
         repository.currentProfile.id = UUID()
+        XCTAssertTrue(service.avatarUploadStarted)
         service.releaseAvatarUpload()
-        do {
-            try await upload.value
-            XCTFail("A superseded photo upload should fail")
-        } catch {
-            XCTAssertEqual(error as? LiftRankServiceError, .sessionExpired)
-        }
+        let saved = await upload.value
+        XCTAssertFalse(saved, "A superseded photo upload should fail")
         try await Task.sleep(nanoseconds: 100_000_000)
 
         XCTAssertEqual(service.updateProfileCount, 0)
@@ -756,6 +955,183 @@ final class BackendFoundationTests: XCTestCase {
         XCTAssertEqual(store.route(for: friendDestination), .friendRequests)
     }
 
+    func testComparisonGroupsUseCatalogAccessoriesAndSeparateMainMovements() {
+        let catalogIDs = Set(MockData.trainingExerciseLibrary.map(\.id))
+        for group in LiftComparisonGroup.allCases {
+            XCTAssertEqual(group.suggestedAccessories.count, Set(group.suggestedAccessories).count)
+            XCTAssertTrue(Set(group.suggestedAccessories).isSubset(of: catalogIDs), group.title)
+        }
+        XCTAssertEqual(LiftComparisonGroup.deadlift.movements, [.conventionalDeadlift, .sumoDeadlift])
+        XCTAssertFalse(LiftComparisonGroup.bench.movements.contains(.dumbbellBenchPress))
+        XCTAssertFalse(LiftComparisonGroup.deadlift.movements.contains(.bentOverBarbellRow))
+    }
+
+    func testRivalComparisonMatchesSetupsAndUsesCanonicalWeight() throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        repository.seedDemoLeaderboardDataIfNeeded()
+        let ownID = UUID()
+        let rivalID = UUID()
+        var own = try XCTUnwrap(repository.lifts.first)
+        own.id = UUID()
+        own.userID = ownID
+        own.exerciseID = "bench"
+        own.visibility = .publicLift
+        own.moderationStatus = .clear
+        own.unit = .pounds
+        own.weight = RankingCalculator.kilogramsToPounds(100)
+        own.normalizedWeightKilograms = 100
+        own.repetitions = 6
+        own.variation = " Standard "
+        own.weightPerHand = false
+        var rival = own
+        rival.id = UUID()
+        rival.userID = rivalID
+        rival.unit = .kilograms
+        rival.weight = 125
+        rival.normalizedWeightKilograms = 125
+        rival.repetitions = 1
+        rival.variation = "standard"
+        var olderOwn = own
+        olderOwn.id = UUID()
+        olderOwn.normalizedWeightKilograms = 80
+        let row = try XCTUnwrap(RankingCalculator.rivalLiftComparisons(
+            ownID: ownID, rivalID: rivalID, lifts: [olderOwn, own, rival]).first)
+        XCTAssertEqual(row.ownLift.id, own.id)
+        XCTAssertEqual(RivalLiftComparison.oneRepMaxKilograms(row.ownLift), 120, accuracy: 0.001)
+        XCTAssertEqual(row.differenceKilograms, -5, accuracy: 0.001)
+
+        for change in [
+            { (lift: inout LiftSubmission) in lift.visibility = .privateLift },
+            { $0.visibility = .friendsLift },
+            { $0.moderationStatus = .underReview },
+            { $0.repetitions = 11 },
+            { $0.repetitions = 0 },
+            { $0.normalizedWeightKilograms = .nan },
+            { $0.normalizedWeightKilograms = .infinity },
+            { $0.normalizedWeightKilograms = .greatestFiniteMagnitude; $0.repetitions = 10 },
+            { $0.normalizedWeightKilograms = .greatestFiniteMagnitude; $0.repetitions = 1 },
+            { $0.normalizedWeightKilograms = 0 },
+            { $0.exerciseID = "squat" },
+            { $0.equipmentType = own.equipmentType == .raw ? .equipped : .raw },
+            { $0.variation = "Paused" },
+            { $0.weightPerHand = true }
+        ] {
+            var excluded = rival
+            change(&excluded)
+            XCTAssertTrue(RankingCalculator.rivalLiftComparisons(
+                ownID: ownID, rivalID: rivalID, lifts: [own, excluded]).isEmpty)
+        }
+        own.visibility = .privateLift
+        XCTAssertTrue(RankingCalculator.rivalLiftComparisons(
+            ownID: ownID, rivalID: rivalID, lifts: [own, rival]).isEmpty)
+    }
+
+    func testRivalComparisonMatchesKnownAliasesWithoutMergingSetups() throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        repository.seedDemoLeaderboardDataIfNeeded()
+        var own = try XCTUnwrap(repository.lifts.first)
+        own.userID = UUID()
+        own.exerciseID = "bench"
+        own.variation = "Standard"
+        own.visibility = .publicLift
+        own.moderationStatus = .clear
+        own.weightPerHand = false
+        var rival = own
+        rival.id = UUID()
+        rival.userID = UUID()
+        rival.exerciseID = "barbell-bench-press"
+        XCTAssertEqual(RankingCalculator.rivalLiftComparisons(
+            ownID: own.userID, rivalID: rival.userID, lifts: [own, rival]).count, 1)
+
+        own.exerciseID = "leg_press"
+        rival.exerciseID = "leg_press"
+        own.variation = "Plate-loaded"
+        rival.variation = "Stack"
+        XCTAssertTrue(RankingCalculator.rivalLiftComparisons(
+            ownID: own.userID, rivalID: rival.userID, lifts: [own, rival]).isEmpty)
+
+        own.exerciseID = "deadlift"
+        rival.exerciseID = "sumo-deadlift"
+        own.variation = "Standard"
+        rival.variation = "Standard"
+        XCTAssertTrue(RankingCalculator.rivalLiftComparisons(
+            ownID: own.userID, rivalID: rival.userID, lifts: [own, rival]).isEmpty)
+    }
+
+    func testRivalComparisonBreaksEqualResultsByDateThenID() throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        repository.seedDemoLeaderboardDataIfNeeded()
+        var own = try XCTUnwrap(repository.lifts.first)
+        own.id = UUID(uuidString: "A0000000-0000-0000-0000-000000000001")!
+        own.userID = UUID()
+        own.visibility = .publicLift
+        own.moderationStatus = .clear
+        var duplicate = own
+        duplicate.id = UUID(uuidString: "A0000000-0000-0000-0000-000000000002")!
+        var rival = own
+        rival.id = UUID()
+        rival.userID = UUID()
+        for lifts in [[own, duplicate, rival], [rival, duplicate, own]] {
+            XCTAssertEqual(RankingCalculator.rivalLiftComparisons(
+                ownID: own.userID, rivalID: rival.userID, lifts: lifts).first?.ownLift.id, own.id)
+        }
+        duplicate.performedAt = own.performedAt.addingTimeInterval(60)
+        XCTAssertEqual(RankingCalculator.rivalLiftComparisons(
+            ownID: own.userID, rivalID: rival.userID, lifts: [own, duplicate, rival]).first?.ownLift.id, duplicate.id)
+    }
+
+    @MainActor
+    func testCancelledPublicProfileRefreshDoesNotReportSessionExpired() async {
+        let repository = DemoRepository()
+        let store = CompetitionStore(repository: repository, liftService: MockLiftService(repository: repository))
+        let originalLifts = repository.lifts
+        let refresh = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            do {
+                try await store.refreshProfileSubmissions(for: repository.currentProfile.id)
+                XCTFail("A canceled refresh must not complete")
+            } catch is CancellationError {
+                // Cancellation is not a sign-in or training-data failure.
+            } catch {
+                XCTFail("Expected cancellation, got \(error)")
+            }
+        }
+        await refresh.value
+        XCTAssertEqual(repository.lifts, originalLifts)
+    }
+
+    func testLegacyWorkoutComparisonSharingRemainsIndependentAndPrivate() {
+        let defaults = ProfilePrivacySettings()
+        XCTAssertFalse(defaults.shareWorkoutComparisons ?? false)
+        let baseline = ProfileSettingsSnapshot(preferredUnit: .pounds, trainingFocus: nil, privacy: defaults)
+        var optedIn = defaults
+        optedIn.shareWorkoutComparisons = true
+        let update = ProfileSettingsSnapshot(preferredUnit: .pounds, trainingFocus: nil, privacy: optedIn)
+        XCTAssertEqual(update.changes(from: baseline), ["share_workout_comparisons": "true"])
+        XCTAssertEqual(optedIn.workoutStatsAudience, defaults.workoutStatsAudience)
+        XCTAssertEqual(optedIn.profileAudience, defaults.profileAudience)
+    }
+
+    func testRivalComparisonLoadsBothProfilesAndRejectsPrivateProfiles() async throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        repository.seedDemoLeaderboardDataIfNeeded()
+        let store = CompetitionStore(repository: repository, liftService: MockLiftService(repository: repository))
+        var rival = try XCTUnwrap(repository.profiles.first { $0.id != repository.currentProfile.id })
+        rival.profileAudience = .publicProfile
+        var matchingLift = try XCTUnwrap(repository.lifts.first { $0.userID == repository.currentProfile.id })
+        matchingLift.id = UUID()
+        matchingLift.userID = rival.id
+        repository.lifts.append(matchingLift)
+        let comparisons = try await store.compareLifts(with: rival)
+        XCTAssertFalse(comparisons.comparisons.isEmpty)
+        XCTAssertTrue(comparisons.comparisons.allSatisfy { $0.ownLift.userID == repository.currentProfile.id && $0.rivalLift.userID == rival.id })
+        rival.profileAudience = .privateProfile
+        let privateComparisons = try await store.compareLifts(with: rival)
+        XCTAssertTrue(privateComparisons.comparisons.isEmpty)
+        let selfComparisons = try await store.compareLifts(with: repository.currentProfile)
+        XCTAssertTrue(selfComparisons.comparisons.isEmpty)
+    }
+
     func testSuggestedRivalsCompareBestPublicLiftsAndRespectPrivacy() throws {
         let repository = DemoRepository()
         repository.seedDemoLeaderboardDataIfNeeded()
@@ -807,7 +1183,7 @@ final class BackendFoundationTests: XCTestCase {
         XCTAssertTrue(appState.suggestedTrainingRivals.isEmpty)
     }
 
-    func testNotificationStoreOwnsReadStateAndTypedLeaderboardRoute() throws {
+    func testOpeningNotificationPreservesUnreadStateAndTypedLeaderboardRoute() throws {
         let repository = DemoRepository()
         let store = NotificationStore(repository: repository)
         let gymID = UUID()
@@ -827,7 +1203,8 @@ final class BackendFoundationTests: XCTestCase {
         )
         store.replaceNotifications([notification])
 
-        let route = store.open(notification)
+        let item = try XCTUnwrap(store.currentNotification(id: notification.id, generation: store.readyGeneration))
+        let route = store.route(for: item.destination)
 
         guard case .leaderboard(let filters) = route else {
             return XCTFail("Expected a typed leaderboard route")
@@ -835,8 +1212,8 @@ final class BackendFoundationTests: XCTestCase {
         XCTAssertEqual(filters.exerciseID, "deadlift")
         XCTAssertEqual(filters.gymID, gymID)
         XCTAssertEqual(filters.rankingType, .poundForPound)
-        XCTAssertEqual(store.unreadCount, 0)
-        XCTAssertTrue(try XCTUnwrap(store.notifications.first).isRead)
+        XCTAssertEqual(store.unreadCount, 1)
+        XCTAssertFalse(try XCTUnwrap(store.notifications.first).isRead)
     }
 
     func testForumReplyNotificationRoutesToExactPost() throws {
@@ -849,7 +1226,7 @@ final class BackendFoundationTests: XCTestCase {
             destination: NotificationDestination(kind: .forumPost, targetID: postID)
         )
 
-        let route = store.open(notification)
+        let route = store.route(for: notification.destination)
 
         guard case .forumPost(let routedPostID, let routedCommentID) = route else {
             return XCTFail("Expected a forum-post route")
@@ -886,13 +1263,37 @@ final class BackendFoundationTests: XCTestCase {
             destination: NotificationDestination(kind: .forumPost, targetID: postID, commentID: commentID)
         )
 
-        let route = store.open(notification)
+        let route = store.route(for: notification.destination)
 
         guard case .forumPost(let routedPostID, let routedCommentID) = route else {
             return XCTFail("Expected a forum-post route")
         }
         XCTAssertEqual(routedPostID, postID)
         XCTAssertEqual(routedCommentID, commentID)
+    }
+
+    func testWatchingShowsOnlyCurrentWatchesAndPreservesReplies() async throws {
+        let repo = DemoRepository()
+        let store = ForumStore(service: MockForumService(repository: repo))
+        let viewer = repo.currentProfile.id
+        let groups = try await store.directory(viewerID: viewer).communities
+        let group = try XCTUnwrap(groups.first)
+        let status = try await store.setMembership(communityID: group.id, joined: true, viewerID: viewer)
+        XCTAssertEqual(status, "Joined")
+        let post = try await store.createPost(ForumPostDraft(
+            communityID: group.id, kind: "Discussion", title: "Weekend lifting club", body: "Who is training?",
+            tag: nil, liftID: nil
+        ))
+        try await store.watch(postID: post.id, watched: true)
+        let reply = try await store.createComment(postID: post.id, body: "Saturday", parentCommentID: nil)
+        let watched = try await store.watchedPosts(limit: 50, offset: 0, viewerID: viewer)
+        XCTAssertEqual(watched.map(\.id), [post.id])
+        let reopened = try await store.thread(postID: post.id, viewerID: viewer)
+        XCTAssertEqual(reopened?.isWatching, true)
+        XCTAssertEqual(reopened?.comments.first?.id, reply.id)
+        try await store.watch(postID: post.id, watched: false)
+        let remaining = try await store.watchedPosts(limit: 50, offset: 0, viewerID: viewer)
+        XCTAssertTrue(remaining.isEmpty)
     }
 
     func testForumStoreVoteToggleTracksDirectionAndRejectsInvalidAction() async throws {
@@ -927,7 +1328,7 @@ final class BackendFoundationTests: XCTestCase {
         let service = MockForumService(repository: DemoRepository())
         let posts = try await service.posts(communityID: nil, limit: 20, offset: 0)
         let photo = try XCTUnwrap(posts.first { $0.title == "Photo test · Lift Rivals" }?.attachments.first)
-        let video = try XCTUnwrap(posts.first { $0.title == "Video test · Workout screen" }?.attachments.first)
+        let video = try XCTUnwrap(posts.first { $0.title == "Video test · App recording" }?.attachments.first)
         XCTAssertEqual(photo.kind.rawValue, ForumAttachment.Kind.photo.rawValue)
         XCTAssertEqual(video.kind.rawValue, ForumAttachment.Kind.video.rawValue)
 
@@ -1083,7 +1484,7 @@ final class BackendFoundationTests: XCTestCase {
         )
         store.replaceNotifications([notification])
 
-        let route = store.open(notification)
+        let route = store.route(for: notification.destination)
 
         guard case .profile(let profileID) = route else {
             return XCTFail("Expected lift notification to open a profile")
@@ -1092,23 +1493,73 @@ final class BackendFoundationTests: XCTestCase {
     }
 
     @MainActor
-    func testGymNotificationOpensTheTargetGym() throws {
+    func testExternalGymNotificationOpensAuthorizedGymWithoutAnInboxRow() async throws {
         let repository = DemoRepository()
         let gym = Gym(
             id: UUID(), name: "Downtown Strength", city: "Austin", state: "Texas",
             memberCount: 0, verifiedLiftCount: 0
         )
-        repository.gyms = [gym]
-        let appState = AppState(repository: repository)
-        let notification = NotificationItem(
-            id: UUID(), title: "Gym update", message: "Your gym has a new update.", kind: "Gym",
-            createdAt: .now, isRead: false,
-            destination: NotificationDestination(kind: .gym, gymID: gym.id)
-        )
-        appState.openNotification(notification)
+        let gymService = GatedGymService(gym: gym)
+        let appState = notificationTestState(repository: repository, gyms: gymService)
+        await appState.verifyRemotePresentation()
+        while !appState.canPresentRemoteData { await Task.yield() }
+        XCTAssertTrue(appState.canPresentRemoteData)
+        XCTAssertTrue(appState.notifications.isEmpty)
+
+        appState.openNotificationDestination(NotificationDestination(kind: .gym, gymID: gym.id))
+        while !gymService.requestStarted { await Task.yield() }
+        XCTAssertNil(appState.selectedGym)
+        gymService.release()
+        while appState.notificationDestinationLoading { await Task.yield() }
 
         XCTAssertEqual(appState.selectedGym?.id, gym.id)
         XCTAssertEqual(appState.selectedTab, 0)
+    }
+
+    func testNotificationCannotOpenGymAfterRowRemovalOrRetargetDuringLookup() async {
+        for removeRow in [false, true] {
+            let repository = DemoRepository()
+            let gym = Gym(id: UUID(), name: "Gym test", city: "Austin", state: "Texas", memberCount: 0, verifiedLiftCount: 0)
+            let gymService = GatedGymService(gym: gym)
+            let app = notificationTestState(repository: repository, gyms: gymService)
+            await app.verifyRemotePresentation()
+            while !app.canPresentRemoteData { await Task.yield() }
+            var notice = NotificationItem(id: UUID(), title: "Gym", message: "", kind: "Gym", createdAt: .now, isRead: false,
+                                          destination: NotificationDestination(kind: .gym, gymID: gym.id))
+            app.notificationStore.replaceNotifications([notice])
+            app.selectedTab = AppTab.track.rawValue
+
+            app.openNotification(id: notice.id, generation: app.notificationStore.readyGeneration)
+            while !gymService.requestStarted { await Task.yield() }
+            notice.destination = .home
+            app.notificationStore.replaceNotifications(removeRow ? [] : [notice])
+            gymService.release()
+            while app.notificationDestinationLoading { await Task.yield() }
+
+            XCTAssertNil(app.selectedGym)
+            XCTAssertEqual(app.selectedTab, AppTab.track.rawValue)
+            XCTAssertNil(app.notificationNavigationMessage)
+            if !removeRow {
+                app.openNotification(id: notice.id, generation: app.notificationStore.readyGeneration)
+                XCTAssertEqual(app.selectedTab, AppTab.home.rawValue)
+            }
+        }
+    }
+
+    private func notificationTestState(repository: DemoRepository, gyms: any GymService,
+                                       notifications: TestPushNotificationService? = nil,
+                                       authentication: TestSessionAuthenticationService? = nil) -> AppState {
+        let currentSession = AccountSession(userID: repository.currentProfile.id, email: nil, expiresAt: .now.addingTimeInterval(3_600))
+        let authentication = authentication ?? TestSessionAuthenticationService(session: currentSession)
+        let unavailable = UnavailableAccountDataService()
+        let app = AppState(repository: repository, serviceContainer: AppServiceContainer(
+            authentication: authentication, profile: unavailable, gyms: gyms, gymMemberships: unavailable,
+            exercises: unavailable, notifications: notifications ?? TestPushNotificationService()
+        ))
+        app.sessionStore.updateSession(currentSession)
+        app.sessionStore.transition(to: .authenticated)
+        app.setRemotePresentationActive(true)
+        return app
     }
 
 
@@ -1153,6 +1604,29 @@ final class BackendFoundationTests: XCTestCase {
         XCTAssertFalse(privacy.showLiftVideos)
         XCTAssertNil(privacy.workoutStatsAudience)
         XCTAssertEqual(privacy.workoutStatsAudience ?? .privateProfile, .privateProfile)
+    }
+
+    func testPublicWorkoutStatsRequireBothAudiencesWithoutChangingOtherSharing() {
+        for profileAudience in PrivacyAudience.allCases {
+            for statsAudience in PrivacyAudience.allCases.map(Optional.some) + [nil] {
+                var privacy = ProfilePrivacySettings(
+                    profileAudience: profileAudience,
+                    showLiftVideos: false,
+                    workoutStatsAudience: statsAudience,
+                    shareWorkoutStartsWithFriends: true,
+                    sharePRsWithFriends: true,
+                    gymOvertakeAlerts: true
+                )
+                let expected = profileAudience == .publicProfile && statsAudience == .publicProfile
+                XCTAssertEqual(privacy.sharesWorkoutStatsPublicly, expected)
+                privacy.showLiftVideos = true
+                privacy.shareWorkoutStartsWithFriends = false
+                privacy.sharePRsWithFriends = false
+                privacy.gymOvertakeAlerts = false
+                XCTAssertEqual(privacy.sharesWorkoutStatsPublicly, expected,
+                               "Video, activity, and alert choices must not change workout-stat visibility")
+            }
+        }
     }
 
     func testProfileSettingsSnapshotNormalizesDefaultsAndSendsOnlyChangedFields() throws {
@@ -1590,6 +2064,32 @@ final class BackendFoundationTests: XCTestCase {
         XCTAssertEqual(draft.privacy, privacy)
     }
 
+    private func waitForInitialBodyweightRead(_ service: TestProfileService, ownerID: UUID) async throws {
+        let deadline = Date.now.addingTimeInterval(2)
+        while !service.bodyweightReadOwners.contains(ownerID), Date.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        _ = try XCTUnwrap(service.bodyweightReadOwners.first { $0 == ownerID }, "Expected initial history refresh")
+    }
+
+    func testBodyweightOutsideServerAcceptedRangeIsRejectedBeforeMutation() async throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        let appState = AppState(repository: repository, serviceContainer: AppServiceContainer.make(repository: repository))
+
+        for weight in [39.9, 1500.1] {
+            do {
+                try await appState.saveBodyweight(BodyweightEntry(
+                    id: UUID(), week: 1, targetDate: .now, actual: weight, notes: "Invalid weight"
+                ), original: nil, ownerID: repository.currentProfile.id)
+                XCTFail("Expected \(weight) lb to be rejected")
+            } catch LiftRankServiceError.invalidInput("Bodyweight must be between 40 and 1500 pounds.") {
+                // The server's accepted range is enforced before local state changes.
+            }
+        }
+
+        XCTAssertTrue(appState.bodyweightEntries.isEmpty)
+    }
+
     func testBodyweightLogUpdatesLocalProfileAndAuthenticatedProfileService() async throws {
         let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
         let userID = UUID()
@@ -1619,23 +2119,19 @@ final class BackendFoundationTests: XCTestCase {
             gyms: MockGymService(repository: repository),
             gymMemberships: MockGymMembershipService(repository: repository),
             exercises: MockExerciseCatalogService(),
-            legalAcceptances: TestSessionLegalAcceptanceService(userID: userID)
+            legalAcceptances: TestLegalAcceptanceService(userID: userID, accepted: true)
         ))
         await appState.signIn(email: session.email ?? "bodyweight@example.test", password: "password")
+        XCTAssertEqual(appState.accountStatus, .authenticated)
+        try await waitForInitialBodyweightRead(service, ownerID: userID)
 
-        let entryID = UUID()
-        try await appState.updateBodyweight(BodyweightEntry(
-            id: entryID,
+        try await appState.saveBodyweight(BodyweightEntry(
+            id: UUID(),
             week: 1,
             targetDate: Date(timeIntervalSince1970: 1_800_000_000),
             actual: 211,
             notes: "Home log"
-        ))
-
-        let deadline = Date().addingTimeInterval(1)
-        while service.savedBodyweightEntries.isEmpty && Date() < deadline {
-            try await Task.sleep(nanoseconds: 20_000_000)
-        }
+        ), original: nil, ownerID: userID)
 
         XCTAssertEqual(appState.currentProfile.bodyweightPounds, 211)
         XCTAssertEqual(appState.bodyweightEntries.last?.actual, 211)
@@ -1645,24 +2141,462 @@ final class BackendFoundationTests: XCTestCase {
 
         let savedEntry = try XCTUnwrap(service.savedBodyweightEntries.last)
         service.bodyweightDeleteError = LiftRankServiceError.server("Bodyweight delete unavailable")
-        appState.deleteBodyweight(savedEntry)
-        let failureDeadline = Date().addingTimeInterval(1)
-        while appState.accountMessage == nil && Date() < failureDeadline {
-            try await Task.sleep(nanoseconds: 20_000_000)
+        do {
+            try await appState.deleteBodyweight(savedEntry, ownerID: userID)
+            XCTFail("Expected deletion to report its failure")
+        } catch let error as LiftRankServiceError {
+            XCTAssertEqual(error, .server("Bodyweight delete unavailable"))
         }
         XCTAssertTrue(appState.bodyweightEntries.contains(where: { $0.id == savedEntry.id }))
         XCTAssertTrue(service.deletedBodyweightIDs.isEmpty)
 
         service.bodyweightDeleteError = nil
-        appState.deleteBodyweight(savedEntry)
-        let deleteDeadline = Date().addingTimeInterval(1)
-        while service.deletedBodyweightIDs.isEmpty && Date() < deleteDeadline {
-            try await Task.sleep(nanoseconds: 20_000_000)
-        }
+        try await appState.deleteBodyweight(savedEntry, ownerID: userID)
         XCTAssertEqual(service.deletedBodyweightIDs, [savedEntry.id])
         XCTAssertFalse(appState.bodyweightEntries.contains(where: { $0.id == savedEntry.id }))
         XCTAssertEqual(appState.currentProfile.bodyweightPounds, 0)
         XCTAssertEqual(service.profile.bodyweightPounds, 0)
+    }
+
+    func testAuthenticatedBodyweightHistoryUsesServerCorrectionsAndAnEmptyHistory() async throws {
+        let persistence = InMemoryWorkoutPersistenceStore()
+        let repository = DemoRepository(workoutPersistenceStore: persistence)
+        let userID = UUID()
+        repository.currentProfile.id = userID
+        let retainedID = UUID()
+        let removedID = UUID()
+        let legacyUnsentID = UUID()
+        let date = Date.now
+        repository.bodyweightEntries = [
+            BodyweightEntry(id: retainedID, week: 1, targetDate: date, actual: 220, notes: "Old"),
+            BodyweightEntry(id: removedID, week: 2, targetDate: date, actual: 230, notes: "Deleted elsewhere"),
+            BodyweightEntry(id: legacyUnsentID, week: 3, targetDate: date, actual: 210, notes: "Legacy local entry")
+        ]
+        let session = AccountSession(userID: userID, email: nil, expiresAt: date.addingTimeInterval(3_600))
+        let service = TestProfileService(profile: AuthenticatedProfile(
+            id: userID, username: "remote_weight", displayName: "Remote Weight", bio: "",
+            avatarPath: nil, onboardingCompleted: true, preferredUnit: .pounds, birthDate: nil,
+            sexCategory: .male, heightCentimeters: nil, bodyweightPounds: nil, city: nil,
+            region: nil, countryCode: "US", yearsExperience: nil, experienceLevel: .beginner,
+            privacy: ProfilePrivacySettings()
+        ))
+        let corrected = BodyweightEntry(id: retainedID, week: 1, targetDate: date, actual: 215, notes: "Corrected")
+        service.remoteBodyweightEntries = [corrected]
+        let appState = AppState(repository: repository, serviceContainer: AppServiceContainer(
+            authentication: TestSessionAuthenticationService(session: session),
+            profile: service,
+            gyms: MockGymService(repository: repository),
+            gymMemberships: MockGymMembershipService(repository: repository),
+            exercises: MockExerciseCatalogService(),
+            legalAcceptances: TestLegalAcceptanceService(userID: userID, accepted: true)
+        ))
+        await appState.signIn(email: "remote-weight@example.test", password: "password")
+        XCTAssertEqual(appState.accountStatus, .authenticated)
+        try await waitForInitialBodyweightRead(service, ownerID: userID)
+        await appState.synchronizeAuthenticatedBodyweightEntries(for: userID)
+        XCTAssertEqual(repository.bodyweightEntries, [corrected])
+        XCTAssertTrue(service.savedBodyweightEntries.isEmpty,
+                      "Refreshing server-authoritative history must not silently replay local records.")
+        XCTAssertEqual(appState.currentProfile.bodyweightPounds, 0)
+
+        service.remoteBodyweightEntries = []
+        await appState.synchronizeAuthenticatedBodyweightEntries(for: userID)
+        XCTAssertTrue(repository.bodyweightEntries.isEmpty)
+        XCTAssertTrue(service.savedBodyweightEntries.isEmpty)
+        XCTAssertTrue(service.deletedBodyweightIDs.isEmpty)
+        XCTAssertEqual(appState.currentProfile.bodyweightPounds, 0)
+
+        let (started, markStarted) = AsyncStream<Void>.makeStream()
+        let (released, finishRead) = AsyncStream<Void>.makeStream()
+        var gateNextRead = true
+        service.bodyweightFetchHandler = { _ in
+            guard gateNextRead else { return [] }
+            gateNextRead = false
+            markStarted.yield()
+            var release = released.makeAsyncIterator()
+            _ = await release.next()
+            return []
+        }
+        let pendingRead = Task { await appState.synchronizeAuthenticatedBodyweightEntries(for: userID) }
+        var start = started.makeAsyncIterator()
+        _ = await start.next()
+        let newCheckIn = BodyweightEntry(id: UUID(), week: 1, targetDate: date, actual: 216, notes: "New check-in")
+        service.bodyweightFetchHandler = nil
+        service.remoteBodyweightEntries = nil
+        try await appState.saveBodyweight(newCheckIn, original: nil, ownerID: userID)
+        finishRead.finish()
+        _ = await pendingRead.value
+        XCTAssertEqual(repository.bodyweightEntries.map(\.id), [newCheckIn.id])
+        XCTAssertEqual(appState.currentProfile.bodyweightPounds, 216)
+    }
+
+    func testWaistMeasurementsPageAndReconcileConditionalWritesForCapturedOwner() async throws {
+        let ownerID = UUID()
+        let entryID = UUID(uuidString: "13000000-0000-4000-8000-000000000001")!
+        let otherID = UUID(uuidString: "13000000-0000-4000-8000-000000000002")!
+        let original = WaistMeasurement(id: entryID, ownerID: ownerID, measuredOn: "2026-12-01", tenthsOfCentimeter: 815)
+        let edited = WaistMeasurement(id: entryID, ownerID: ownerID, measuredOn: "2026-12-02", tenthsOfCentimeter: 819)
+        let other = WaistMeasurement(id: otherID, ownerID: ownerID, measuredOn: "2026-11-30", tenthsOfCentimeter: 799)
+        let draft = WaistMeasurement(id: UUID(), ownerID: ownerID, measuredOn: "2026-12-03", tenthsOfCentimeter: 822)
+        let duplicate = WaistMeasurement(id: UUID(), ownerID: ownerID, measuredOn: original.measuredOn, tenthsOfCentimeter: 811)
+        XCTAssertEqual(WaistMeasurement.tenths(from: 81.5), 815)
+        XCTAssertNil(WaistMeasurement.tenths(from: 81.55))
+        XCTAssertNil(WaistMeasurement.date(for: "2026-02-30", timeZone: .gmt))
+        let date = try XCTUnwrap(WaistMeasurement.date(for: original.measuredOn, timeZone: .gmt))
+        XCTAssertEqual(WaistMeasurement.day(for: date, timeZone: .gmt), original.measuredOn)
+        XCTAssertEqual(WaistMeasurement.day(for: date, timeZone: TimeZone(secondsFromGMT: -8 * 3_600)!), "2026-11-30")
+
+        let storage = InMemorySupabaseAuthStorage()
+        let storageKey = "waist-wire-test"
+        try storage.store(key: storageKey, value: JSONEncoder().encode(Session(
+            accessToken: "offline-waist-token", tokenType: "bearer", expiresIn: 3_600,
+            expiresAt: Date.now.addingTimeInterval(3_600).timeIntervalSince1970,
+            refreshToken: "offline-refresh-token",
+            user: User(id: ownerID, appMetadata: [:], userMetadata: [:], aud: "authenticated",
+                       createdAt: .now, updatedAt: .now)
+        )))
+        let client = SupabaseClient(
+            supabaseURL: try XCTUnwrap(URL(string: "https://waist.example.test")),
+            supabaseKey: "offline-public-key",
+            options: SupabaseClientOptions(auth: .init(
+                storage: storage, storageKey: storageKey,
+                autoRefreshToken: false, emitLocalSessionAsInitialSession: true
+            ))
+        )
+        let transport = WaistMeasurementRequestCapture(replies: [
+            .rows([original]), .rows([other]), .rows([]),
+            .timeout, .rows([draft]),
+            .rows([]), .rows([edited]),
+            .rows([]), .rows([edited]),
+            .duplicate, .rows([]),
+            .timeout, .rows([]),
+            .timeout, .denied
+        ])
+        let service = SupabaseProfileService(client: client) { try await transport.fetch($0) }
+
+        let history = try await service.waistMeasurements(ownerID: ownerID)
+        XCTAssertEqual(history, [original, other])
+        try await service.saveWaistMeasurement(draft, original: nil, ownerID: ownerID)
+        try await service.saveWaistMeasurement(edited, original: original, ownerID: ownerID)
+        do {
+            try await service.saveWaistMeasurement(original, original: original, ownerID: ownerID)
+            XCTFail("A stale update must not overwrite the saved edit")
+        } catch let error as WaistMeasurementConflict {
+            XCTAssertEqual(error, .changed)
+        }
+        do {
+            try await service.saveWaistMeasurement(duplicate, original: nil, ownerID: ownerID)
+            XCTFail("An occupied date must keep the new draft unsaved")
+        } catch let error as WaistMeasurementConflict {
+            XCTAssertEqual(error, .dateOccupied)
+        }
+        try await service.deleteWaistMeasurement(edited, ownerID: ownerID)
+        do {
+            try await service.deleteWaistMeasurement(draft, ownerID: ownerID)
+            XCTFail("Deletion requires a confirmed read after a timeout")
+        } catch let error as LiftRankServiceError {
+            XCTAssertEqual(error, .permissionDenied)
+        }
+        do {
+            _ = try await service.waistMeasurements(ownerID: UUID())
+            XCTFail("The active token must not be used for a different owner")
+        } catch let error as LiftRankServiceError {
+            XCTAssertEqual(error, .sessionExpired)
+        }
+
+        let requests = await transport.requests
+        guard requests.count == 15 else { return XCTFail("Expected 15 requests, received \(requests.count)") }
+        XCTAssertEqual(requests.compactMap(\.httpMethod),
+                       ["GET", "GET", "GET", "POST", "GET", "PATCH", "GET", "PATCH", "GET",
+                        "POST", "GET", "DELETE", "GET", "DELETE", "GET"])
+        XCTAssertTrue(requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == "Bearer offline-waist-token" })
+        XCTAssertTrue(requests.allSatisfy { $0.url?.lastPathComponent == "waist_measurements" })
+        let filters = try requests.map { request -> [String: String] in
+            let url = try XCTUnwrap(request.url)
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            return Dictionary(uniqueKeysWithValues: items.map { ($0.name, ($0.value ?? "").lowercased()) })
+        }
+        XCTAssertEqual(filters[1]["id"], "gt.\(entryID.uuidString.lowercased())")
+        XCTAssertEqual(filters[2]["id"], "gt.\(otherID.uuidString.lowercased())")
+        XCTAssertTrue(filters.prefix(3).allSatisfy { $0["limit"] == "500" })
+        for (requestIndex, expected) in [(5, original), (7, original), (11, edited), (13, draft)] {
+            let query = filters[requestIndex]
+            XCTAssertEqual(query["owner_id"], "eq.\(ownerID.uuidString.lowercased())")
+            XCTAssertEqual(query["id"], "eq.\(expected.id.uuidString.lowercased())")
+            XCTAssertEqual(query["measured_on"], "eq.\(expected.measuredOn)")
+            XCTAssertEqual(query["waist_cm"], "eq.\(expected.centimeters)")
+        }
+        for (requestIndex, expected) in [(4, draft), (6, edited), (8, original), (10, duplicate), (12, edited), (14, draft)] {
+            XCTAssertEqual(filters[requestIndex]["owner_id"], "eq.\(ownerID.uuidString.lowercased())")
+            XCTAssertEqual(filters[requestIndex]["id"], "eq.\(expected.id.uuidString.lowercased())")
+        }
+        let insert = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(requests[3].httpBody)) as? [String: Any])
+        XCTAssertEqual((insert["id"] as? String)?.lowercased(), draft.id.uuidString.lowercased())
+        XCTAssertEqual(insert["measured_on"] as? String, draft.measuredOn)
+        XCTAssertEqual(insert["waist_cm"] as? Double, 82.2)
+        let patch = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(requests[5].httpBody)) as? [String: Any])
+        XCTAssertEqual(Set(patch.keys), ["measured_on", "waist_cm"])
+        XCTAssertEqual(patch["measured_on"] as? String, edited.measuredOn)
+        XCTAssertEqual(patch["waist_cm"] as? Double, 81.9)
+    }
+
+    func testBodyweightPatchSendsOnlyChangedFieldsAndPreservesWireDatePrecision() async throws {
+        let ownerID = UUID()
+        let entryID = UUID()
+        let storage = InMemorySupabaseAuthStorage()
+        let storageKey = "check-in-wire-test"
+        try storage.store(key: storageKey, value: JSONEncoder().encode(Session(
+            accessToken: "offline-check-in-token", tokenType: "bearer", expiresIn: 3_600,
+            expiresAt: Date.now.addingTimeInterval(3_600).timeIntervalSince1970,
+            refreshToken: "offline-refresh-token",
+            user: User(id: ownerID, appMetadata: [:], userMetadata: [:], aud: "authenticated",
+                       createdAt: .now, updatedAt: .now)
+        )))
+        let client = SupabaseClient(
+            supabaseURL: try XCTUnwrap(URL(string: "https://check-in.example.test")),
+            supabaseKey: "offline-public-key",
+            options: SupabaseClientOptions(auth: .init(
+                storage: storage, storageKey: storageKey,
+                autoRefreshToken: false, emitLocalSessionAsInitialSession: true
+            ))
+        )
+        let transport = BodyweightRequestCapture(ownerID: ownerID, entryID: entryID)
+        let service = SupabaseProfileService(client: client) { try await transport.fetch($0) }
+        let history = try await service.fetchBodyweightHistory(ownerID: ownerID)
+        let serverEntry = try XCTUnwrap(history.entries.first)
+        var olderDraft = serverEntry
+        olderDraft.actual = 180  // Its weight was edited on the other device after this editor opened.
+        var notesEdit = olderDraft
+        notesEdit.notes = ""
+        try await service.saveBodyweightEntry(notesEdit, original: olderDraft, ownerID: ownerID)
+        let latest = try await service.fetchBodyweightHistory(ownerID: ownerID)
+        XCTAssertEqual(latest.entries.first?.actual, 190)
+        XCTAssertEqual(latest.entries.first?.notes, "")
+        var redate = serverEntry
+        redate.targetDate = redate.targetDate.addingTimeInterval(-86_400)
+        try await service.saveBodyweightEntry(redate, original: serverEntry, ownerID: ownerID)
+
+        for (code, expectedError) in [("40001", BodyweightCheckInConflict.changed), ("P0002", .unavailable)] {
+            await transport.failNextPatch(with: code)
+            do {
+                try await service.saveBodyweightEntry(redate, original: serverEntry, ownerID: ownerID)
+                XCTFail("Expected a stale measurement edit to fail")
+            } catch let error as BodyweightCheckInConflict {
+                XCTAssertEqual(error, expectedError)
+            }
+        }
+        let newEntry = BodyweightEntry(id: UUID(), week: 2, targetDate: .now, actual: 188, notes: "New")
+        try await service.saveBodyweightEntry(newEntry, original: nil, ownerID: ownerID)
+
+        let mutations = await transport.requests.filter { $0.httpMethod == "POST" }
+        XCTAssertEqual(mutations.compactMap { $0.url?.lastPathComponent },
+                       Array(repeating: "patch_own_bodyweight_checkin", count: 4) + ["save_bodyweight_checkin"])
+        let notesBody = try XCTUnwrap(mutations.first?.httpBody)
+        let notesPayload = try XCTUnwrap(JSONSerialization.jsonObject(with: notesBody) as? [String: Any])
+        XCTAssertEqual(notesPayload["changes"] as? [String: String], ["notes": ""])
+        XCTAssertEqual(notesPayload["expected"] as? [String: String], ["notes": "Before edit"])
+        let datePayload = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(mutations[1].httpBody)) as? [String: Any])
+        XCTAssertEqual(datePayload["expected"] as? [String: String], ["recorded_at": "2026-10-10T12:13:14.123456Z"])
+        XCTAssertEqual(datePayload["changes"] as? [String: String], ["recorded_at": "2026-10-09T12:13:14.123456Z"])
+        XCTAssertTrue(mutations.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == "Bearer offline-check-in-token" })
+    }
+
+    func testBodyweightDeleteUsesNewerServerWeightAndReadFailureDoesNotReplaySave() async throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        let ownerID = UUID()
+        let session = AccountSession(userID: ownerID, email: nil, expiresAt: .now.addingTimeInterval(3_600))
+        let service = TestProfileService(profile: AuthenticatedProfile(
+            id: ownerID, username: "checkin", displayName: "Check-In", bio: "", avatarPath: nil,
+            onboardingCompleted: true, preferredUnit: .pounds, birthDate: nil, sexCategory: .male,
+            heightCentimeters: nil, bodyweightPounds: 180, city: nil, region: nil, countryCode: nil,
+            yearsExperience: nil, experienceLevel: .beginner, privacy: ProfilePrivacySettings()
+        ))
+        let appState = AppState(repository: repository, serviceContainer: AppServiceContainer(
+            authentication: TestSessionAuthenticationService(session: session), profile: service,
+            gyms: MockGymService(repository: repository), gymMemberships: MockGymMembershipService(repository: repository),
+            exercises: MockExerciseCatalogService(), legalAcceptances: TestLegalAcceptanceService(userID: ownerID, accepted: true)
+        ))
+        await appState.signIn(email: "member@example.test", password: "password")
+        XCTAssertEqual(appState.accountStatus, .authenticated)
+        try await waitForInitialBodyweightRead(service, ownerID: ownerID)
+        let older = BodyweightEntry(id: UUID(), week: 1, targetDate: .now.addingTimeInterval(-86_400), actual: 180, notes: "")
+        try await appState.saveBodyweight(older, original: nil, ownerID: ownerID)
+        let newer = BodyweightEntry(id: UUID(), week: 2, targetDate: .now, actual: 189, notes: "Another device")
+        service.remoteBodyweightEntries = [older, newer]
+        try await appState.deleteBodyweight(older, ownerID: ownerID)
+        XCTAssertEqual(repository.bodyweightEntries, [newer])
+        XCTAssertEqual(appState.currentProfile.bodyweightPounds, 189)
+
+        service.bodyweightSyncError = LiftRankServiceError.networkUnavailable
+        let newEntry = BodyweightEntry(id: UUID(), week: 3, targetDate: .now.addingTimeInterval(1), actual: 191, notes: "")
+        try await appState.saveBodyweight(newEntry, original: nil, ownerID: ownerID)
+        XCTAssertEqual(service.savedBodyweightEntries.filter { $0.id == newEntry.id }.count, 1)
+        XCTAssertEqual(appState.currentProfile.bodyweightPounds, 189)
+        XCTAssertEqual(repository.bodyweightEntries, [newer])
+        XCTAssertEqual(appState.pendingBodyweightRefreshOwnerID, ownerID)
+        let wrongOwner = UUID()
+        let wrongOwnerRefreshed = await appState.retryPendingBodyweightRefresh(for: wrongOwner)
+        XCTAssertFalse(wrongOwnerRefreshed)
+        XCTAssertFalse(service.bodyweightReadOwners.contains(wrongOwner))
+        let failedRetry = await appState.retryPendingBodyweightRefresh(for: ownerID)
+        XCTAssertFalse(failedRetry)
+        XCTAssertEqual(appState.pendingBodyweightRefreshOwnerID, ownerID)
+        service.bodyweightSyncError = nil
+        let refreshed = await appState.retryPendingBodyweightRefresh(for: ownerID)
+        XCTAssertTrue(refreshed)
+        XCTAssertNil(appState.pendingBodyweightRefreshOwnerID)
+        XCTAssertEqual(appState.currentProfile.bodyweightPounds, 191)
+        XCTAssertEqual(service.savedBodyweightEntries.filter { $0.id == newEntry.id }.count, 1)
+    }
+
+    func testPublicProfileLinkRequiresSeparatePermissionAndMatchingViewer() async throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        let viewerID = repository.currentProfile.id
+        let service = TestProfileService(profile: AuthenticatedProfile(
+            id: viewerID, username: "viewer", displayName: "Viewer", bio: "",
+            avatarPath: nil, onboardingCompleted: true, preferredUnit: .pounds, birthDate: nil,
+            sexCategory: .male, heightCentimeters: nil, bodyweightPounds: nil, city: nil,
+            region: nil, countryCode: nil, yearsExperience: nil, experienceLevel: .beginner,
+            privacy: ProfilePrivacySettings()
+        ))
+        let targetID = UUID()
+        let store = ProfileStore(repository: repository, profileService: service)
+        let card = try await store.publicProfile(userID: targetID)
+        XCTAssertEqual(card?.id, targetID)
+        let restricted = try await store.hasPublicProfileLink(userID: targetID)
+        XCTAssertFalse(restricted)
+        service.publicLinkHandler = { target, viewer in
+            XCTAssertEqual(viewer, viewerID)
+            return target == targetID
+        }
+        let allowed = try await store.hasPublicProfileLink(userID: targetID)
+        XCTAssertTrue(allowed)
+        let otherTarget = try await store.hasPublicProfileLink(userID: UUID())
+        XCTAssertFalse(otherTarget)
+        service.publicLinkHandler = { _, _ in
+            repository.currentProfile.id = UUID()
+            return true
+        }
+        let stale = try await store.hasPublicProfileLink(userID: targetID)
+        XCTAssertFalse(stale)
+    }
+
+    func testVisitorProfileDenialEvictsPreviouslyVisibleFields() async throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        let viewerID = repository.currentProfile.id
+        let service = TestProfileService(profile: AuthenticatedProfile(
+            id: viewerID, username: "viewer", displayName: "Viewer", bio: "",
+            avatarPath: nil, onboardingCompleted: true, preferredUnit: .pounds, birthDate: nil,
+            sexCategory: .male, heightCentimeters: nil, bodyweightPounds: nil, city: nil,
+            region: nil, countryCode: nil, yearsExperience: nil, experienceLevel: .beginner,
+            privacy: ProfilePrivacySettings()
+        ))
+        let targetID = UUID()
+        let card = PublicProfileCard(
+            id: targetID, username: "athlete", displayName: "Athlete", bio: "", avatarPath: nil,
+            ageBand: "25-29", sexCategory: .male, city: "Miami", region: "Florida", countryCode: "US",
+            primaryGymID: UUID(), primaryGymName: "Example Gym", bodyweightPounds: 190,
+            bodyweightLastUpdatedAt: .now
+        )
+        service.profileCardHandler = { target, viewer in
+            XCTAssertEqual(target, targetID)
+            XCTAssertEqual(viewer, viewerID)
+            return card
+        }
+        let store = ProfileStore(repository: repository, profileService: service)
+        let permitted = try await store.publicProfile(userID: targetID)
+        XCTAssertEqual(permitted?.city, "Miami")
+
+        service.profileCardHandler = { _, _ in throw LiftRankServiceError.permissionDenied }
+        do {
+            _ = try await store.publicProfile(userID: targetID)
+            XCTFail("Expected access denial")
+        } catch let error as LiftRankServiceError { XCTAssertEqual(error, .permissionDenied) }
+        let redacted = try XCTUnwrap(store.profile(id: targetID))
+        XCTAssertTrue(redacted.hideCity)
+        XCTAssertTrue(redacted.hideBodyweight)
+        XCTAssertTrue(redacted.hideGym)
+        XCTAssertEqual(redacted.city, "")
+        XCTAssertEqual(redacted.bodyweightPounds, 0)
+
+        // A late response cannot restore fields after a newer request denied access.
+        let (started, markStarted) = AsyncStream<Void>.makeStream()
+        let (released, finishRead) = AsyncStream<Void>.makeStream()
+        service.profileCardHandler = { _, _ in
+            markStarted.yield()
+            var release = released.makeAsyncIterator()
+            _ = await release.next()
+            return card
+        }
+        let oldRequest = Task { try await store.publicProfile(userID: targetID) }
+        var start = started.makeAsyncIterator()
+        _ = await start.next()
+        service.profileCardHandler = { _, _ in throw LiftRankServiceError.permissionDenied }
+        do {
+            _ = try await store.publicProfile(userID: targetID)
+            XCTFail("Expected the current request to deny access")
+        } catch let error as LiftRankServiceError { XCTAssertEqual(error, .permissionDenied) }
+        finishRead.finish()
+        do {
+            _ = try await oldRequest.value
+            XCTFail("Expected a superseded response to be ignored")
+        } catch is CancellationError {}
+        XCTAssertEqual(store.profile(id: targetID)?.city, "")
+
+        let (switchStarted, markSwitchStarted) = AsyncStream<Void>.makeStream()
+        let (switchReleased, finishSwitchRead) = AsyncStream<Void>.makeStream()
+        service.profileCardHandler = { _, _ in
+            markSwitchStarted.yield()
+            var release = switchReleased.makeAsyncIterator()
+            _ = await release.next()
+            return card
+        }
+        let previousViewerRequest = Task { try await store.publicProfile(userID: targetID) }
+        var switchStart = switchStarted.makeAsyncIterator()
+        _ = await switchStart.next()
+        repository.currentProfile.id = UUID()
+        repository.profiles = []
+        finishSwitchRead.finish()
+        do {
+            _ = try await previousViewerRequest.value
+            XCTFail("Expected the previous viewer's response to be ignored")
+        } catch is CancellationError {}
+        XCTAssertNil(store.profile(id: targetID))
+    }
+
+    func testPlaybackRefreshesExpiredAssetURLsAndDoesNotReuseThemOnDenial() async throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        repository.seedDemoLeaderboardDataIfNeeded()
+        let media = PlaybackSigningService()
+        var now = Date.now
+        let store = CompetitionStore(repository: repository, mediaUploadService: media, now: { now })
+        var lift = try XCTUnwrap(repository.lifts.first)
+        lift.videoAssetID = UUID()
+        lift.localVideoURL = nil
+        lift.remoteVideoURL = URL(string: "https://example.test/expired")
+        repository.lifts = [lift]
+
+        let first = await store.playbackURL(for: lift)
+        let cached = await store.playbackURL(for: lift)
+        XCTAssertEqual(first?.lastPathComponent, "1")
+        XCTAssertEqual(cached, first)
+        XCTAssertEqual(media.viewers, [repository.currentProfile.id])
+        XCTAssertEqual(repository.lifts.first?.remoteVideoURL, lift.remoteVideoURL)
+
+        now = now.addingTimeInterval(301)
+        let renewed = await store.playbackURL(for: lift)
+        XCTAssertEqual(renewed?.lastPathComponent, "2")
+
+        let newViewerID = UUID()
+        repository.currentProfile.id = newViewerID
+        let newViewerURL = await store.playbackURL(for: lift)
+        XCTAssertEqual(newViewerURL?.lastPathComponent, "3")
+        XCTAssertEqual(media.viewers.last, newViewerID)
+
+        now = now.addingTimeInterval(301)
+        media.denied = true
+        let denied = await store.playbackURL(for: lift)
+        XCTAssertNil(denied)
     }
 
     func testBodyweightHistorySyncFailureDoesNotSignOutAuthenticatedAccount() async {
@@ -1687,10 +2621,11 @@ final class BackendFoundationTests: XCTestCase {
             gyms: MockGymService(repository: repository),
             gymMemberships: MockGymMembershipService(repository: repository),
             exercises: MockExerciseCatalogService(),
-            legalAcceptances: TestSessionLegalAcceptanceService(userID: userID)
+            legalAcceptances: TestLegalAcceptanceService(userID: userID, accepted: true)
         ))
 
         await appState.signIn(email: session.email ?? "bodyweight-sync@example.test", password: "password")
+        XCTAssertEqual(appState.accountStatus, .authenticated)
 
         XCTAssertTrue(appState.isAuthenticated)
         XCTAssertNotNil(appState.accountSession)
@@ -1719,41 +2654,25 @@ final class BackendFoundationTests: XCTestCase {
             gyms: MockGymService(repository: repository),
             gymMemberships: MockGymMembershipService(repository: repository),
             exercises: MockExerciseCatalogService(),
-            legalAcceptances: TestSessionLegalAcceptanceService(userID: userID)
+            legalAcceptances: TestLegalAcceptanceService(userID: userID, accepted: true)
         ))
         await appState.signIn(email: session.email ?? "bodyweight-write@example.test", password: "password")
+        XCTAssertEqual(appState.accountStatus, .authenticated)
+        try await waitForInitialBodyweightRead(service, ownerID: userID)
 
         let entry = BodyweightEntry(
             id: UUID(), week: 1, targetDate: .now, actual: 212, notes: "Should not drift"
         )
         do {
-            try await appState.updateBodyweight(entry)
-            XCTFail("Expected the failed save to be returned to the editor")
-        } catch LiftRankServiceError.server("Bodyweight check-in unavailable") {
-            // The caller keeps the draft open and renders this error inline.
+            try await appState.saveBodyweight(entry, original: nil, ownerID: userID)
+            XCTFail("Expected save to report its failure")
+        } catch let error as LiftRankServiceError {
+            XCTAssertEqual(error, .server("Bodyweight check-in unavailable"))
         }
 
         XCTAssertEqual(appState.currentProfile.bodyweightPounds, 205)
         XCTAssertFalse(appState.bodyweightEntries.contains(where: { $0.id == entry.id }))
         XCTAssertEqual(service.profile.bodyweightPounds, 205)
-    }
-
-    func testBodyweightOutsideServerAcceptedRangeIsRejectedBeforeMutation() async throws {
-        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
-        let appState = AppState(repository: repository, serviceContainer: AppServiceContainer.make(repository: repository))
-
-        for weight in [39.9, 1500.1] {
-            do {
-                try await appState.updateBodyweight(BodyweightEntry(
-                    id: UUID(), week: 1, targetDate: .now, actual: weight, notes: "Invalid weight"
-                ))
-                XCTFail("Expected \(weight) lb to be rejected")
-            } catch LiftRankServiceError.invalidInput("Bodyweight must be between 40 and 1500 pounds.") {
-                // The server's accepted range is enforced before local state changes.
-            }
-        }
-
-        XCTAssertTrue(appState.bodyweightEntries.isEmpty)
     }
 
     func testBodyweightHistoryDoesNotOverrideCurrentProfileWeight() {
@@ -1789,49 +2708,6 @@ final class BackendFoundationTests: XCTestCase {
         )
     }
 
-    func testBodyweightSyncPrefersServerEditsAndDoesNotResurrectKnownRemoteDeletions() {
-        let userID = UUID()
-        let serverEditedID = UUID()
-        let remotelyDeletedID = UUID()
-        let newLocalID = UUID()
-        let localRecords = [
-            BodyweightRecordDTO(id: serverEditedID, userID: userID, weight: 210, recordedAt: Date(timeIntervalSince1970: 1), notes: "stale"),
-            BodyweightRecordDTO(id: remotelyDeletedID, userID: userID, weight: 190, recordedAt: Date(timeIntervalSince1970: 2), notes: "deleted remotely"),
-            BodyweightRecordDTO(id: newLocalID, userID: userID, weight: 180, recordedAt: Date(timeIntervalSince1970: 3), notes: "new offline record"),
-        ]
-        let remoteRecords = [
-            BodyweightRecordDTO(id: serverEditedID, userID: userID, weight: 205, recordedAt: Date(timeIntervalSince1970: 1), notes: "server edit"),
-        ]
-        let merge = BodyweightSyncMerge(
-            localRecords: localRecords,
-            remoteRecords: remoteRecords,
-            knownSyncedIDs: [serverEditedID, remotelyDeletedID]
-        )
-
-        XCTAssertEqual(merge.recordsToUpload.map(\.id), [newLocalID])
-        XCTAssertEqual(merge.recordsToDisplay.first(where: { $0.id == serverEditedID })?.weight, 205)
-        XCTAssertFalse(merge.recordsToDisplay.contains { $0.id == remotelyDeletedID })
-        XCTAssertTrue(merge.recordsToDisplay.contains { $0.id == newLocalID })
-    }
-
-    func testLegacyBodyweightSyncUploadsLocalRecordMissingFromServer() {
-        let localRecord = BodyweightRecordDTO(
-            id: UUID(), userID: UUID(), weight: 185,
-            recordedAt: Date(timeIntervalSince1970: 10), notes: "legacy offline entry"
-        )
-
-        let merge = BodyweightSyncMerge(
-            localRecords: [localRecord],
-            remoteRecords: [],
-            knownSyncedIDs: []
-        )
-
-        XCTAssertEqual(merge.recordsToUpload.map(\.id), [localRecord.id])
-        XCTAssertEqual(merge.recordsToDisplay.map(\.id), [localRecord.id])
-        XCTAssertEqual(merge.recordsToDisplay.first?.weight, localRecord.weight)
-        XCTAssertEqual(merge.recordsToDisplay.first?.notes, localRecord.notes)
-    }
-
     func testBodyweightUploadDoesNotRestoreSignedOutProfile() async throws {
         let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
         let userID = UUID()
@@ -1853,28 +2729,24 @@ final class BackendFoundationTests: XCTestCase {
             gyms: MockGymService(repository: repository),
             gymMemberships: MockGymMembershipService(repository: repository),
             exercises: MockExerciseCatalogService(),
-            legalAcceptances: TestSessionLegalAcceptanceService(userID: userID)
+            legalAcceptances: TestLegalAcceptanceService(userID: userID, accepted: true)
         ))
         await appState.signIn(email: session.email ?? "bodyweight-race@example.test", password: "password")
+        XCTAssertEqual(appState.accountStatus, .authenticated)
+        try await waitForInitialBodyweightRead(service, ownerID: userID)
         service.holdBodyweightSave = true
 
-        let updateTask = Task {
-            try await appState.updateBodyweight(BodyweightEntry(
-            id: UUID(), week: 1, targetDate: .now, actual: 210, notes: "Pending"
-            ))
+        let pending = Task {
+            try await appState.saveBodyweight(BodyweightEntry(
+                id: UUID(), week: 1, targetDate: .now, actual: 210, notes: "Pending"
+            ), original: nil, ownerID: userID)
         }
         while !service.bodyweightSaveStarted {
             await Task.yield()
         }
         await appState.signOutAccount()
         service.releaseBodyweightSave()
-        do {
-            try await updateTask.value
-            XCTFail("Expected the account change to cancel the stale profile update")
-        } catch LiftRankServiceError.sessionExpired {
-            // The previous account's result must not be committed locally.
-        }
-        try await Task.sleep(nanoseconds: 20_000_000)
+        try await pending.value
 
         XCTAssertEqual(service.updateProfileCount, 0)
         XCTAssertFalse(appState.isAuthenticated)
@@ -1911,23 +2783,20 @@ final class BackendFoundationTests: XCTestCase {
             gyms: MockGymService(repository: repository),
             gymMemberships: MockGymMembershipService(repository: repository),
             exercises: MockExerciseCatalogService(),
-            legalAcceptances: TestSessionLegalAcceptanceService(userID: userID)
+            legalAcceptances: TestLegalAcceptanceService(userID: userID, accepted: true)
         ))
         await appState.signIn(email: session.email ?? "bodyweight-kg@example.test", password: "password")
+        XCTAssertEqual(appState.accountStatus, .authenticated)
+        try await waitForInitialBodyweightRead(service, ownerID: userID)
 
         let poundsFromKilogramInput = MeasurementFormatting.convert(100, from: .kilograms, to: .pounds)
-        try await appState.updateBodyweight(BodyweightEntry(
+        try await appState.saveBodyweight(BodyweightEntry(
             id: UUID(),
             week: 1,
             targetDate: Date(timeIntervalSince1970: 1_800_000_000),
             actual: poundsFromKilogramInput,
             notes: "Progress log"
-        ))
-
-        let deadline = Date().addingTimeInterval(1)
-        while service.savedBodyweightEntries.isEmpty && Date() < deadline {
-            try await Task.sleep(nanoseconds: 20_000_000)
-        }
+        ), original: nil, ownerID: userID)
 
         XCTAssertEqual(appState.currentProfile.bodyweightPounds, poundsFromKilogramInput, accuracy: 0.001)
         XCTAssertEqual(appState.bodyweightEntries.last?.actual ?? 0, poundsFromKilogramInput, accuracy: 0.001)
@@ -2199,7 +3068,7 @@ final class BackendFoundationTests: XCTestCase {
         let restored = try await store.restoreAccountSession()
         let signedIn = try await store.signIn(email: "lifter@example.com", password: "password")
         let outstanding = try await store.refreshLegalAcceptanceStatus()
-        XCTAssertEqual(restored, session)
+        XCTAssertEqual(restored.session, session)
         XCTAssertEqual(signedIn, session)
         XCTAssertEqual(outstanding, LegalDocument.current)
         XCTAssertEqual(store.status, .needsLegalAcceptance)
@@ -2209,11 +3078,233 @@ final class BackendFoundationTests: XCTestCase {
         XCTAssertTrue(store.outstandingLegalDocuments.isEmpty)
         XCTAssertEqual(store.status, .authenticated)
 
-        try await store.deleteAuthenticatedAccount()
-        XCTAssertEqual(deletion.deleteCount, 1)
-        XCTAssertEqual(authentication.signOutCount, 1)
+        let deletionConfirmedForCurrentOwner = try await store.deleteAuthenticatedAccount()
+        XCTAssertTrue(deletionConfirmedForCurrentOwner)
+        XCTAssertEqual(deletion.deletedOwnerIDs, [userID])
+        XCTAssertEqual(authentication.signOutCount, 0)
         try await store.signOut()
-        XCTAssertEqual(authentication.signOutCount, 2)
+        XCTAssertEqual(authentication.signOutCount, 1)
+    }
+
+    func testDeferredAccountDeletionPreservesSessionDraftAndPushRegistration() async throws {
+        let authentication = TestSessionAuthenticationService(session: session)
+        let deletion = TestAccountDeletionService()
+        let notifications = TestPushNotificationService()
+        let deferralMessage = "Your account was not deleted. Try again later or contact support."
+        deletion.request = { throw LiftRankServiceError.server(deferralMessage) }
+        let state = makeState(authentication: authentication, onboardingCompleted: true,
+                              notifications: notifications, deletion: deletion)
+        await state.restoreAccount()
+        XCTAssertEqual(state.accountStatus, .authenticated)
+        XCTAssertTrue(state.startFreestyleWorkoutInstance())
+        let draftID = try XCTUnwrap(state.activeWorkout?.id)
+
+        await state.deleteAuthenticatedAccount()
+        XCTAssertEqual(state.accountSession, session)
+        XCTAssertEqual(state.activeWorkout?.id, draftID)
+        XCTAssertEqual(state.accountMessage, deferralMessage)
+        XCTAssertEqual(deletion.deletedOwnerIDs, [session.userID])
+        XCTAssertTrue(notifications.revokedDeviceIDs.isEmpty)
+        XCTAssertEqual(authentication.signOutCount, 0)
+
+        await state.signOutAccount()
+        XCTAssertEqual(notifications.revokedDeviceIDs.count, 1)
+        XCTAssertEqual(authentication.signOutCount, 1)
+    }
+
+    func testDeletionResponseCannotClearAnAccountThatSwitchedAwayAndBack() async throws {
+        let deletion = TestAccountDeletionService()
+        let store = SessionStore(status: .authenticated, session: session, accountDeletionService: deletion)
+        let (started, signalStart) = AsyncStream<Void>.makeStream()
+        let (released, release) = AsyncStream<Void>.makeStream()
+        deletion.request = {
+            signalStart.yield()
+            var iterator = released.makeAsyncIterator()
+            _ = await iterator.next()
+        }
+        let request = Task { try await store.deleteAuthenticatedAccount() }
+        var iterator = started.makeAsyncIterator()
+        _ = await iterator.next()
+        store.updateSession(AccountSession(userID: UUID(), email: nil, expiresAt: nil))
+        store.updateSession(session)
+        release.finish()
+
+        let confirmedForCurrentAccount = try await request.value
+        XCTAssertFalse(confirmedForCurrentAccount)
+        XCTAssertEqual(store.session, session)
+    }
+
+    func testSessionRestoreDiscardsStaleAbsenceAndErrorsAfterAccountSwitchBack() async throws {
+        for shouldThrow in [false, true] {
+            let authentication = TestSessionAuthenticationService(session: session)
+            let store = SessionStore(status: .authenticated, session: session, authenticationService: authentication)
+            let (started, signalStart) = AsyncStream<Void>.makeStream()
+            let (released, release) = AsyncStream<Void>.makeStream()
+            authentication.restoreRequest = {
+                signalStart.yield()
+                var iterator = released.makeAsyncIterator()
+                _ = await iterator.next()
+                if shouldThrow { throw LiftRankServiceError.networkUnavailable }
+                return nil
+            }
+            let restore = Task { try await store.restoreAccountSession() }
+            var iterator = started.makeAsyncIterator()
+            _ = await iterator.next()
+            store.updateSession(AccountSession(userID: UUID(), email: nil, expiresAt: nil))
+            store.updateSession(session)
+            release.finish()
+            do {
+                _ = try await restore.value
+                XCTFail("Expected the old restore to be cancelled")
+            } catch is CancellationError {}
+            XCTAssertEqual(store.session, session)
+            XCTAssertEqual(store.status, .authenticated)
+        }
+    }
+
+    func testSupabaseSessionRestoreRequiresFreshMatchingAuthResponse() async throws {
+        let ownerID = UUID()
+        let url = try XCTUnwrap(URL(string: "https://restore.example.test"))
+        let storage = InMemorySupabaseAuthStorage()
+        let key = "restore-wire-test"
+        let cached = Session(
+            accessToken: "offline-restore-owner", tokenType: "bearer", expiresIn: 3_600,
+            expiresAt: Date.now.addingTimeInterval(3_600).timeIntervalSince1970,
+            refreshToken: "offline-restore-refresh",
+            user: User(id: ownerID, appMetadata: [:], userMetadata: [:], aud: "authenticated",
+                       createdAt: .now, updatedAt: .now)
+        )
+        try storage.store(key: key, value: JSONEncoder().encode(cached))
+        let client = SupabaseClient(
+            supabaseURL: url, supabaseKey: "offline-public-key",
+            options: SupabaseClientOptions(auth: .init(
+                storage: storage, storageKey: key, autoRefreshToken: false, emitLocalSessionAsInitialSession: true
+            ))
+        )
+        let valid = "{\"id\":\"\(ownerID)\"}"
+        for (status, json, outcome) in [
+            (200, valid, "valid"),
+            (201, valid, "unverified"),
+            (200, "{\"id\":\"\(UUID())\"}", "unverified"),
+            (401, "{\"message\":\"Unauthorized\"}", "unverified"),
+            (404, "{\"code\":\"user_not_found\"}", "missing"),
+            (403, "{\"code\":403,\"error_code\":\"session_not_found\"}", "missing"),
+            (403, "{\"code\":\"user_not_found\",\"error_code\":\"bad_jwt\"}", "unverified"),
+            (503, "{\"code\":\"user_not_found\"}", "unverified"),
+        ] {
+            let service = SupabaseAuthenticationService(client: client, serverURL: url) { request in
+                XCTAssertEqual(request.url?.path, "/auth/v1/user")
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer offline-restore-owner")
+                XCTAssertEqual(request.value(forHTTPHeaderField: "X-Supabase-Api-Version"), "2024-01-01")
+                XCTAssertEqual(request.cachePolicy, .reloadIgnoringLocalCacheData)
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Cache-Control"), "no-cache, no-store")
+                let response = try XCTUnwrap(HTTPURLResponse(
+                    url: XCTUnwrap(request.url), statusCode: status, httpVersion: nil, headerFields: nil
+                ))
+                return (Data(json.utf8), response)
+            }
+            do {
+                let restored = try await service.restoreSession()
+                XCTAssertNotEqual(outcome, "unverified")
+                XCTAssertEqual(restored?.userID, outcome == "valid" ? ownerID : nil)
+            } catch let error as LiftRankServiceError {
+                XCTAssertEqual(outcome, "unverified")
+                XCTAssertEqual(error, .server("Couldn’t verify your account. Check your connection and try again."))
+            }
+            XCTAssertEqual(client.auth.currentSession?.accessToken, cached.accessToken)
+        }
+
+        var next = cached
+        next.user.id = UUID()
+        next.accessToken = "offline-next-account"
+        for code in ["user_not_found", "session_not_found"] {
+            try storage.store(key: key, value: JSONEncoder().encode(cached))
+            let (requests, started) = AsyncStream<URLRequest>.makeStream()
+            let (released, release) = AsyncStream<Void>.makeStream()
+            let service = SupabaseAuthenticationService(client: client, serverURL: url) { request in
+                started.yield(request)
+                var iterator = released.makeAsyncIterator()
+                _ = await iterator.next()
+                let response = try XCTUnwrap(HTTPURLResponse(
+                    url: XCTUnwrap(request.url), statusCode: 403, httpVersion: nil, headerFields: nil
+                ))
+                return (Data("{\"code\":\"\(code)\"}".utf8), response)
+            }
+            let restore = Task { try await service.restoreSession() }
+            var iterator = requests.makeAsyncIterator()
+            let request = await iterator.next()
+            XCTAssertEqual(request?.value(forHTTPHeaderField: "Authorization"), "Bearer offline-restore-owner")
+            try storage.store(key: key, value: JSONEncoder().encode(next))
+            release.finish()
+            do {
+                _ = try await restore.value
+                XCTFail("A suspended Auth response belonged to the old account")
+            } catch let error as LiftRankServiceError {
+                XCTAssertEqual(error, .server("Couldn’t verify your account. Check your connection and try again."))
+            }
+            XCTAssertEqual(client.auth.currentSession?.user.id, next.user.id)
+            XCTAssertEqual(client.auth.currentSession?.accessToken, next.accessToken)
+        }
+    }
+
+    func testDeletionTransportConfirmsOnlyExactReceiptOrAuthUserAbsence() async throws {
+        let ownerID = UUID()
+        let serverURL = try XCTUnwrap(URL(string: "https://deletion.example.test"))
+        let storage = InMemorySupabaseAuthStorage()
+        let storageKey = "deletion-wire-test"
+        let originalSession = Session(
+            accessToken: "offline-delete-owner", tokenType: "bearer", expiresIn: 3_600,
+            expiresAt: Date.now.addingTimeInterval(3_600).timeIntervalSince1970,
+            refreshToken: "offline-delete-refresh",
+            user: User(id: ownerID, appMetadata: [:], userMetadata: [:], aud: "authenticated",
+                       createdAt: .now, updatedAt: .now)
+        )
+        var switchedSession = originalSession
+        switchedSession.user.id = UUID()
+        switchedSession.accessToken = "offline-new-owner"
+        switchedSession.refreshToken = "offline-new-refresh"
+        let switchedSessionData = try JSONEncoder().encode(switchedSession)
+        let client = SupabaseClient(
+            supabaseURL: serverURL, supabaseKey: "offline-public-key",
+            options: SupabaseClientOptions(auth: .init(
+                storage: storage, storageKey: storageKey, autoRefreshToken: false, emitLocalSessionAsInitialSession: true
+            ))
+        )
+        let deferred = LiftRankServiceError.server("Your account was not deleted. Try again later or contact support.")
+        let unconfirmed = LiftRankServiceError.server("We couldn’t confirm that your account was deleted. Try again or contact support.")
+
+        for (status, code, expected) in [
+            (204, nil, nil),
+            (503, "account_deletion_deferred", deferred),
+            (500, "user_not_found", nil),
+            (500, "session_not_found", unconfirmed),
+            (500, "bad_jwt", unconfirmed),
+        ] as [(Int, String?, LiftRankServiceError?)] {
+            try storage.store(key: storageKey, value: JSONEncoder().encode(originalSession))
+            let service = SupabaseAccountDeletionService(client: client, serverURL: serverURL) { request in
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer offline-delete-owner")
+                let url = try XCTUnwrap(request.url)
+                if url.path == "/functions/v1/delete-account" {
+                    XCTAssertEqual(request.httpMethod, "POST")
+                    if status != 500 { try storage.store(key: storageKey, value: switchedSessionData) }
+                    let data = status == 503 ? Data("{\"code\":\"account_deletion_deferred\"}".utf8) : Data()
+                    return (data, try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)))
+                }
+                XCTAssertEqual(url.path, "/auth/v1/user")
+                XCTAssertEqual(request.httpMethod, "GET")
+                XCTAssertEqual(status, 500, "Known function replies require no Auth probe")
+                try storage.store(key: storageKey, value: switchedSessionData)
+                let data = Data("{\"code\":\"\(code ?? "")\"}".utf8)
+                return (data, try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)))
+            }
+            do {
+                try await service.deleteAccount(ownerID: ownerID, appleAuthorizationCode: nil)
+                XCTAssertNil(expected)
+            } catch let error as LiftRankServiceError {
+                XCTAssertEqual(error, expected)
+            }
+            XCTAssertEqual(client.auth.currentSession?.user.id, switchedSession.user.id)
+        }
     }
 
     func testSignupConfirmationAndResendErrorsAreReported() async {
@@ -2320,7 +3411,7 @@ final class BackendFoundationTests: XCTestCase {
             id: UUID(), title: "New account", message: "", kind: "Test",
             createdAt: .now, isRead: false
         )
-        repository.notifications = [newNotification]
+        store.replaceNotifications([newNotification])
         service.release()
         await refresh.value
 
@@ -2349,11 +3440,213 @@ final class BackendFoundationTests: XCTestCase {
             id: UUID(), title: "New account", message: "", kind: "Test",
             createdAt: .now, isRead: false
         )
-        repository.notifications = [newNotification]
+        store.replaceNotifications([newNotification])
         service.release()
         await refresh.value
 
         XCTAssertEqual(store.notifications, [newNotification])
+    }
+
+    func testNotificationReadAcknowledgementSurvivesOlderRefresh() async {
+        let repository = DemoRepository()
+        let notice = NotificationItem(id: UUID(), title: "Unread", message: "", kind: "Test", createdAt: .now, isRead: false)
+        let service = GatedNotificationService(notifications: [notice])
+        let store = NotificationStore(repository: repository, notificationService: service)
+        store.replaceNotifications([notice])
+        let staleRefresh = Task { await store.refreshProductionData() }
+        while !service.requestStarted { await Task.yield() }
+
+        await store.markRead(notice.id, generation: store.readyGeneration)
+        service.release()
+        await staleRefresh.value
+        XCTAssertEqual(store.notifications.first?.isRead, true)
+        XCTAssertFalse(store.isRefreshing)
+    }
+
+    func testNotificationSuspensionRejectsLateResponseAfterResume() async {
+        let repository = DemoRepository()
+        let notice = NotificationItem(id: UUID(), title: "Old preview", message: "", kind: "Test", createdAt: .now, isRead: false)
+        let service = GatedNotificationService(notifications: [notice])
+        let store = NotificationStore(repository: repository, notificationService: service)
+        store.replaceNotifications([notice])
+        let oldGeneration = store.readyGeneration
+        let staleRefresh = Task { await store.refreshProductionData() }
+        while !service.requestStarted { await Task.yield() }
+
+        store.suspendPresentation()
+        XCTAssertTrue(store.notifications.isEmpty)
+        XCTAssertEqual(store.unreadCount, 0)
+        store.resumePresentation()
+        store.suspendPresentation()
+        store.resumePresentation()
+        service.release()
+        await staleRefresh.value
+        XCTAssertTrue(store.notifications.isEmpty)
+        XCTAssertNil(store.currentNotification(id: notice.id, generation: oldGeneration))
+    }
+
+    func testInboxDoesNotExposeCachedRowsUntilAuthRetrySucceeds() async {
+        let repository = DemoRepository()
+        let notice = NotificationItem(id: UUID(), title: "Inbox alert", message: "", kind: "Test", createdAt: .now, isRead: false)
+        repository.notifications = [notice]
+        let notifications = TestPushNotificationService()
+        notifications.items = [notice]
+        let authentication = TestSessionAuthenticationService(session: AccountSession(userID: repository.currentProfile.id, email: nil, expiresAt: nil))
+        authentication.restoreRequest = { throw LiftRankServiceError.networkUnavailable }
+        let app = notificationTestState(repository: repository, gyms: MockGymService(repository: repository),
+                                        notifications: notifications, authentication: authentication)
+        await app.verifyRemotePresentation()
+        while app.remotePresentationError == nil { await Task.yield() }
+        XCTAssertNil(app.notificationStore.readyGeneration)
+        XCTAssertTrue(app.notifications.isEmpty)
+        XCTAssertEqual(app.unreadNotificationCount, 0)
+        await app.notificationStore.markRead(notice.id, generation: nil)
+        XCTAssertTrue(notifications.markedIDs.isEmpty)
+
+        authentication.restoreRequest = nil
+        await app.verifyRemotePresentation()
+        while app.notifications.isEmpty { await Task.yield() }
+        XCTAssertNotNil(app.notificationStore.readyGeneration)
+        XCTAssertEqual(app.notifications, [notice])
+        XCTAssertEqual(app.unreadNotificationCount, 1)
+    }
+
+    func testNotificationBatchAbandonsRemainingMarksOnAccountAndServiceChange() async {
+        let repository = DemoRepository()
+        let ownerA = repository.currentProfile.id
+        let items = (1...2).map {
+            NotificationItem(id: UUID(), title: "Notice \($0)", message: "", kind: "Test", createdAt: .now, isRead: false)
+        }
+        let oldService = GatedNotificationService(notifications: [])
+        let newService = TestPushNotificationService()
+        let store = NotificationStore(repository: repository, notificationService: oldService)
+        store.replaceNotifications(items)
+        let oldGeneration = store.readyGeneration
+        let (started, signalStart) = AsyncStream<Void>.makeStream()
+        let (released, release) = AsyncStream<Void>.makeStream()
+        oldService.markRequest = {
+            signalStart.yield()
+            var iterator = released.makeAsyncIterator()
+            _ = await iterator.next()
+        }
+        let staleMark = Task { await store.markAllRead(generation: oldGeneration) }
+        var iterator = started.makeAsyncIterator()
+        _ = await iterator.next()
+
+        repository.currentProfile.id = UUID()
+        store.updateService(newService)
+        XCTAssertTrue(store.notifications.isEmpty)
+        repository.currentProfile.id = ownerA
+        store.replaceNotifications(items)
+        release.finish()
+        await staleMark.value
+        XCTAssertEqual(oldService.markedIDs, [items[0].id])
+        XCTAssertEqual(store.unreadCount, 2)
+        XCTAssertNil(store.currentNotification(id: items[0].id, generation: oldGeneration))
+        await store.markRead(items[0].id, generation: oldGeneration)
+        await store.markAllRead(generation: oldGeneration)
+        XCTAssertTrue(newService.markedIDs.isEmpty)
+
+        await store.markAllRead(generation: store.readyGeneration)
+        XCTAssertEqual(newService.markedIDs, items.map(\.id))
+        XCTAssertEqual(store.unreadCount, 0)
+    }
+
+    func testNotificationWithoutAServiceCannotFakeAReadReceipt() async {
+        let store = NotificationStore(repository: DemoRepository())
+        let item = NotificationItem(id: UUID(), title: "Unread", message: "", kind: "Test", createdAt: .now, isRead: false)
+        store.replaceNotifications([item])
+        await store.markRead(item.id, generation: store.readyGeneration)
+        XCTAssertEqual(store.notifications, [item])
+        XCTAssertEqual(store.unreadCount, 1)
+        XCTAssertNotNil(store.markReadError)
+    }
+
+    func testNotificationReadUsesCapturedOwnerAndRequiresServerAcknowledgement() async throws {
+        let ownerID = UUID()
+        let notificationID = UUID()
+        let wrongOwnerAckID = UUID()
+        let wrongNotificationAckID = UUID()
+        let otherOwnerID = UUID()
+        let storage = InMemorySupabaseAuthStorage()
+        let storageKey = "notification-wire-test"
+        let activeSession = Session(
+            accessToken: "offline-notification-owner-token", tokenType: "bearer", expiresIn: 3_600,
+            expiresAt: Date.now.addingTimeInterval(3_600).timeIntervalSince1970,
+            refreshToken: "offline-notification-refresh-token",
+            user: User(id: ownerID, appMetadata: [:], userMetadata: [:], aud: "authenticated",
+                       createdAt: .now, updatedAt: .now)
+        )
+        try storage.store(key: storageKey, value: JSONEncoder().encode(activeSession))
+        let client = SupabaseClient(
+            supabaseURL: try XCTUnwrap(URL(string: "https://notification.example.test")),
+            supabaseKey: "offline-public-key",
+            options: SupabaseClientOptions(auth: .init(
+                storage: storage, storageKey: storageKey,
+                autoRefreshToken: false, emitLocalSessionAsInitialSession: true
+            ))
+        )
+        var switchedSession = activeSession
+        switchedSession.user.id = UUID()
+        switchedSession.accessToken = "offline-new-owner-token"
+        let switchedSessionData = try JSONEncoder().encode(switchedSession)
+        let service = SupabaseNotificationService(client: client) { request in
+            let url = try XCTUnwrap(request.url)
+            let filters = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+            XCTAssertTrue(filters.contains { $0.name == "user_id" && $0.value?.lowercased() == "eq.\(ownerID.uuidString.lowercased())" })
+            let id = filters.first(where: { $0.name == "id" })?.value?.lowercased()
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer offline-notification-owner-token")
+            let readAt = "2026-11-01T12:00:00.123456+00:00"
+            let data: Data
+            if id == nil {
+                data = try JSONSerialization.data(withJSONObject: [ownerID, otherOwnerID].map { returnedOwner in
+                    [
+                        "id": UUID().uuidString, "user_id": returnedOwner.uuidString,
+                        "title": "Notice", "body": "Example body", "kind": "Test",
+                        "created_at": readAt, "destination": ["kind": "home"],
+                    ] as [String: Any]
+                })
+            } else if id == "eq.\(wrongOwnerAckID.uuidString.lowercased())" || id == "eq.\(wrongNotificationAckID.uuidString.lowercased())" {
+                XCTAssertEqual(request.httpMethod, "PATCH", "A mismatched acknowledgement should fail without a follow-up read")
+                let row = id == "eq.\(wrongOwnerAckID.uuidString.lowercased())"
+                    ? ["id": wrongOwnerAckID.uuidString, "user_id": otherOwnerID.uuidString, "read_at": readAt]
+                    : ["id": UUID().uuidString, "user_id": ownerID.uuidString, "read_at": readAt]
+                data = try JSONSerialization.data(withJSONObject: [row])
+            } else if request.httpMethod == "PATCH" {
+                XCTAssertTrue(filters.contains { $0.name == "read_at" && $0.value?.lowercased() == "is.null" })
+                try storage.store(key: storageKey, value: switchedSessionData)
+                data = Data("[]".utf8)
+            } else if id == "eq.\(notificationID.uuidString.lowercased())" {
+                data = Data("[{\"id\":\"\(notificationID)\",\"user_id\":\"\(ownerID)\",\"read_at\":\"\(readAt)\"}]".utf8)
+            } else {
+                data = Data("[]".utf8)
+            }
+            return (data, try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)))
+        }
+
+        try await service.markRead(notificationID: notificationID, ownerID: ownerID)
+        XCTAssertEqual(client.auth.currentSession?.user.id, switchedSession.user.id)
+        try storage.store(key: storageKey, value: JSONEncoder().encode(activeSession))
+        do {
+            _ = try await service.notifications(ownerID: ownerID)
+            XCTFail("An inbox response containing another owner’s row must be withheld in full")
+        } catch let error as LiftRankServiceError {
+            XCTAssertEqual(error, .permissionDenied)
+        }
+        for id in [wrongOwnerAckID, wrongNotificationAckID] {
+            do {
+                try await service.markRead(notificationID: id, ownerID: ownerID)
+                XCTFail("A mismatched acknowledgement must not be treated as read")
+            } catch let error as LiftRankServiceError {
+                XCTAssertEqual(error, .permissionDenied)
+            }
+        }
+        do {
+            try await service.markRead(notificationID: UUID(), ownerID: ownerID)
+            XCTFail("An unavailable notification must not be treated as read")
+        } catch let error as LiftRankServiceError {
+            XCTAssertEqual(error, .server("This notification is no longer available."))
+        }
     }
 
 
@@ -2430,6 +3723,43 @@ final class BackendFoundationTests: XCTestCase {
         XCTAssertTrue(auth.updatedPasswords.isEmpty)
     }
 
+    func testFailedAuthCallbackDuringStartupOffersRetryAndPreservesDraft() async throws {
+        let auth = TestAuthenticationService(session: session)
+        auth.callbackError = LiftRankServiceError.sessionExpired
+        let (started, signalStart) = AsyncStream<Void>.makeStream()
+        let (released, release) = AsyncStream<Void>.makeStream()
+        let cachedSession = session
+        auth.restoreRequest = {
+            signalStart.yield()
+            var iterator = released.makeAsyncIterator()
+            _ = await iterator.next()
+            return cachedSession
+        }
+        let state = makeState(authentication: auth, onboardingCompleted: true)
+        state.repository.currentProfile.id = session.userID
+        XCTAssertTrue(state.startFreestyleWorkoutInstance())
+        let draftID = try XCTUnwrap(state.activeWorkout?.id)
+        state.persistLocalWorkoutSnapshot()
+
+        let starting = Task { await state.restoreAccount() }
+        var iterator = started.makeAsyncIterator()
+        _ = await iterator.next()
+        let expiredLink = try XCTUnwrap(URL(string: "liftrank://auth-callback?type=recovery&code=expired"))
+        await state.handleAuthCallback(expiredLink)
+        XCTAssertEqual(state.accountStatus, .failure("Your session expired. Please sign in again."))
+        XCTAssertFalse(state.showingPasswordUpdate)
+        XCTAssertNil(state.accountSession)
+        release.finish()
+        await starting.value
+        XCTAssertEqual(state.accountStatus, .failure("Your session expired. Please sign in again."))
+        XCTAssertEqual(state.activeWorkout?.id, draftID)
+
+        auth.restoreRequest = nil
+        await state.restoreAccount()
+        XCTAssertEqual(state.accountStatus, .authenticated)
+        XCTAssertEqual(state.activeWorkout?.id, draftID)
+    }
+
     func testRecoveryUpdateFailureKeepsFormAndCancellationSignsOut() async {
         let auth = TestAuthenticationService(session: session)
         auth.passwordError = LiftRankServiceError.sessionExpired
@@ -2450,6 +3780,60 @@ final class BackendFoundationTests: XCTestCase {
         await state.handleAuthCallback(URL(string: "liftrank://auth-callback?code=signup")!)
         XCTAssertFalse(state.showingPasswordUpdate)
         XCTAssertEqual(state.accountStatus, .authenticated)
+    }
+
+    func testAuthenticatedProfileRejectsUnrecognizedPrivacyInsteadOfMakingItPublic() async throws {
+        let ownerID = UUID()
+        let storage = InMemorySupabaseAuthStorage()
+        let storageKey = "privacy-contract-test"
+        try storage.store(key: storageKey, value: JSONEncoder().encode(Session(
+            accessToken: "offline-privacy-owner", tokenType: "bearer", expiresIn: 3_600,
+            expiresAt: Date.now.addingTimeInterval(3_600).timeIntervalSince1970,
+            refreshToken: "offline-privacy-refresh",
+            user: User(id: ownerID, appMetadata: [:], userMetadata: [:], aud: "authenticated", createdAt: .now, updatedAt: .now)
+        )))
+        let client = SupabaseClient(
+            supabaseURL: try XCTUnwrap(URL(string: "https://privacy.example.test")), supabaseKey: "offline-public-key",
+            options: SupabaseClientOptions(auth: .init(storage: storage, storageKey: storageKey,
+                                                      autoRefreshToken: false, emitLocalSessionAsInitialSession: true))
+        )
+        let profileData = try JSONSerialization.data(withJSONObject: [
+            "id": ownerID.uuidString, "username": "privacy_owner", "display_name": "Privacy Owner",
+            "bio": "", "onboarding_completed": true
+        ])
+        let detailsData = try JSONSerialization.data(withJSONObject: ["user_id": ownerID.uuidString, "preferred_unit": "lb"])
+        let audiences = ["profile_audience", "age_band_audience", "division_audience", "bodyweight_audience",
+                         "location_audience", "gym_audience", "friend_list_audience", "workout_stats_audience"]
+        for unsupportedField in [nil] + (audiences + ["show_lift_videos"]).map(Optional.some) {
+            var privacy: [String: Any] = ["user_id": ownerID.uuidString, "show_lift_videos": false]
+            for field in audiences { privacy[field] = "private" }
+            if let unsupportedField {
+                if unsupportedField == "show_lift_videos" { privacy.removeValue(forKey: unsupportedField) }
+                else { privacy[unsupportedField] = "future_audience" }
+            }
+            let privacyData = try JSONSerialization.data(withJSONObject: privacy)
+            let service = SupabaseProfileService(client: client) { request in
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer offline-privacy-owner")
+                let url = try XCTUnwrap(request.url)
+                let data: Data
+                switch url.lastPathComponent {
+                case "profiles": data = profileData
+                case "profile_private_details": data = detailsData
+                case "profile_privacy": data = privacyData
+                default: throw LiftRankServiceError.server("Unexpected profile request")
+                }
+                return (data, try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)))
+            }
+            do {
+                let profile = try await service.authenticatedProfile()
+                XCTAssertNil(unsupportedField, "Unsupported server settings must not produce an editable public fallback.")
+                XCTAssertEqual(profile.privacy.profileAudience, .privateProfile)
+                XCTAssertFalse(profile.privacy.showLiftVideos)
+            } catch let error as LiftRankServiceError {
+                XCTAssertNotNil(unsupportedField)
+                XCTAssertEqual(error, .server("Your privacy settings could not be loaded. Update the app or try again."))
+            }
+        }
     }
 
     func testSupabaseProfileMapperDoesNotInheritSeededDemoIdentity() {
@@ -2598,7 +3982,15 @@ final class BackendFoundationTests: XCTestCase {
         )
     }
 
-    func testOnboardingStartingLiftsSavePublicSelfReportedRecordsAndRetryWithoutDuplicates() async throws {
+    func testOnboardingStartingLiftsDefaultToPrivateAndRetryWithoutDuplicates() async throws {
+        try await checkStartingLiftVisibility()
+    }
+
+    func testOnboardingStartingLiftsHonorExplicitPublicChoiceAndRetryWithoutDuplicates() async throws {
+        try await checkStartingLiftVisibility(.publicLift)
+    }
+
+    private func checkStartingLiftVisibility(_ visibility: LiftVisibility? = nil) async throws {
         let state = makeState(session: session, onboardingCompleted: false, includesLiftService: true)
         await state.restoreAccount()
         let startingLifts = [
@@ -2608,18 +4000,17 @@ final class BackendFoundationTests: XCTestCase {
             OnboardingStartingLift(exerciseID: "press", weight: 135)
         ].compactMap { $0 }
 
-        try await state.saveOnboardingStartingLifts(
-            startingLifts,
-            unit: .pounds,
-            bodyweightPounds: 187,
-            gymID: nil
-        )
-        try await state.saveOnboardingStartingLifts(
-            startingLifts,
-            unit: .pounds,
-            bodyweightPounds: 187,
-            gymID: nil
-        )
+        for _ in 0..<2 {
+            if let visibility {
+                try await state.saveOnboardingStartingLifts(
+                    startingLifts, unit: .pounds, bodyweightPounds: 187, gymID: nil, visibility: visibility
+                )
+            } else {
+                try await state.saveOnboardingStartingLifts(
+                    startingLifts, unit: .pounds, bodyweightPounds: 187, gymID: nil
+                )
+            }
+        }
 
         let saved = state.currentUserLifts.filter { $0.caption.hasPrefix("Starting lift from onboarding:") }
         XCTAssertEqual(saved.count, 4)
@@ -2627,7 +4018,7 @@ final class BackendFoundationTests: XCTestCase {
             Set(saved.map(\.exerciseID)),
             Set(["barbell-bench-press", "back-squat", "conventional-deadlift", "standing-barbell-overhead-press"])
         )
-        XCTAssertTrue(saved.allSatisfy { $0.visibility == .publicLift })
+        XCTAssertTrue(saved.allSatisfy { $0.visibility == (visibility ?? .privateLift) })
         XCTAssertTrue(saved.allSatisfy { $0.verificationStatus == .selfReported })
         XCTAssertTrue(saved.allSatisfy { $0.evidenceStatus == .selfReported })
         XCTAssertTrue(saved.allSatisfy { $0.moderationStatus == .clear })
@@ -2734,8 +4125,9 @@ final class BackendFoundationTests: XCTestCase {
         }
     }
 
-    func testFailedAuthenticatedProfileLoadClearsRestoredSessionState() async {
-        let repository = DemoRepository()
+    func testFailedProfileLoadDoesNotEraseTrainingBeforeMatchingOwner() async throws {
+        let persistence = InMemoryWorkoutPersistenceStore()
+        let repository = DemoRepository(workoutPersistenceStore: persistence)
         let userID = UUID()
         let session = AccountSession(userID: userID, email: "restore-failure@example.test", expiresAt: .now.addingTimeInterval(3_600))
         let profileService = TestProfileService(profile: AuthenticatedProfile(
@@ -2754,10 +4146,52 @@ final class BackendFoundationTests: XCTestCase {
             legalAcceptances: TestSessionLegalAcceptanceService(userID: userID)
         ))
 
+        XCTAssertTrue(state.startFreestyleWorkoutInstance())
+        let localDraft = try XCTUnwrap(state.activeWorkout?.id)
+        state.persistLocalWorkoutSnapshot()
+
         await state.restoreAccount()
 
-        XCTAssertEqual(state.accountStatus, .signedOut)
+        XCTAssertEqual(state.accountStatus, .failure("Profile unavailable"))
         XCTAssertNil(state.accountSession)
+        XCTAssertEqual(state.activeWorkout?.id, localDraft)
+        XCTAssertEqual(persistence.snapshot?.activeWorkout?.id, localDraft)
+    }
+
+    func testStartupVerificationFailurePreservesSavedDraftAndCanRetry() async throws {
+        let persistence = InMemoryWorkoutPersistenceStore()
+        let repository = DemoRepository(workoutPersistenceStore: persistence)
+        repository.currentProfile.id = session.userID
+        let authentication = TestSessionAuthenticationService(session: session)
+        authentication.restoreRequest = { throw LiftRankServiceError.networkUnavailable }
+        let profileService = TestProfileService(profile: AuthenticatedProfile(
+            id: session.userID, username: "saved_lifter", displayName: "Saved Lifter", bio: "",
+            avatarPath: nil, onboardingCompleted: true, preferredUnit: .pounds, birthDate: nil,
+            sexCategory: .male, heightCentimeters: nil, city: nil, region: nil, countryCode: nil,
+            yearsExperience: nil, experienceLevel: .beginner, privacy: ProfilePrivacySettings()
+        ))
+        let state = AppState(repository: repository, serviceContainer: AppServiceContainer(
+            authentication: authentication, profile: profileService,
+            gyms: MockGymService(repository: repository), gymMemberships: MockGymMembershipService(repository: repository),
+            exercises: MockExerciseCatalogService(),
+            legalAcceptances: TestLegalAcceptanceService(userID: session.userID, accepted: true)
+        ))
+        XCTAssertTrue(state.startFreestyleWorkoutInstance())
+        let draftID = try XCTUnwrap(state.activeWorkout?.id)
+        state.persistLocalWorkoutSnapshot()
+
+        await state.restoreAccount()
+        guard case .failure = state.accountStatus else { return XCTFail("Expected retryable restore failure") }
+        XCTAssertNil(state.accountSession)
+        XCTAssertEqual(persistence.snapshot?.activeWorkout?.id, draftID)
+        XCTAssertEqual(authentication.signOutCount, 0)
+
+        authentication.restoreRequest = nil
+        await state.restoreAccount()
+        XCTAssertEqual(state.accountStatus, .authenticated)
+        XCTAssertEqual(state.accountSession, session)
+        XCTAssertEqual(state.activeWorkout?.id, draftID)
+        XCTAssertEqual(persistence.snapshot?.activeWorkout?.id, draftID)
     }
 
     func testDelayedAuthenticatedProfileLoadCannotRestoreSignedOutAccount() async {
@@ -3378,19 +4812,25 @@ final class BackendFoundationTests: XCTestCase {
             substitute: timed
         ))
         let preservedCompletedSet = try XCTUnwrap(repository.workoutSetLogs.first { $0.id == logs[completedIndex].id })
-        let clearedPartialSet = try XCTUnwrap(repository.workoutSetLogs.first { $0.id == logs[partialIndex].id })
+        let replacementSets = repository.workoutSetLogs.filter {
+            $0.workoutID == workout.id && $0.prescriptionID == replacement.id
+        }
+        let resetSet = try XCTUnwrap(replacementSets.first)
 
         XCTAssertEqual(replacement.trackingType, timed.trackingType)
         XCTAssertEqual(replacement.targetReps, timed.defaultReps)
         XCTAssertNil(replacement.targetLoadKilograms)
+        XCTAssertEqual(preservedCompletedSet.prescriptionID, original.id)
         XCTAssertTrue(preservedCompletedSet.isComplete)
         XCTAssertEqual(preservedCompletedSet.weight, 100)
         XCTAssertEqual(preservedCompletedSet.reps, 6)
         XCTAssertEqual(preservedCompletedSet.rpe, 8)
-        XCTAssertFalse(clearedPartialSet.isComplete)
-        XCTAssertNil(clearedPartialSet.weight)
-        XCTAssertNil(clearedPartialSet.reps)
-        XCTAssertNil(clearedPartialSet.rpe)
+        XCTAssertFalse(repository.workoutSetLogs.contains { $0.id == logs[partialIndex].id })
+        XCTAssertEqual(replacementSets.count, original.targetSets - 1)
+        XCTAssertFalse(resetSet.isComplete)
+        XCTAssertNil(resetSet.weight)
+        XCTAssertNil(resetSet.reps)
+        XCTAssertNil(resetSet.rpe)
     }
 
     @MainActor
@@ -3428,7 +4868,13 @@ final class BackendFoundationTests: XCTestCase {
         measure(metrics: [XCTClockMetric()], options: options) {
             repository.persistWorkoutSnapshotWithoutBlockingUI()
         }
-        try await Task.sleep(for: .seconds(1))
+        // Keep the container alive until the asynchronous save completes, even
+        // on slower simulators. Cancel/flush pending work before fixture teardown.
+        defer { repository.persistWorkoutSnapshot() }
+        for _ in 0..<200 {
+            if persistence.loadSnapshot()?.setLogs.count == 25_000 { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
         XCTAssertEqual(persistence.loadSnapshot()?.setLogs.count, 25_000)
     }
 
@@ -3439,7 +4885,10 @@ final class BackendFoundationTests: XCTestCase {
         try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directoryURL) }
 
-        let schema = Schema([PersistentWorkoutState.self])
+        let schema = Schema([
+            PersistentLiftRecord.self, PersistentSettings.self,
+            PersistentWorkoutRecord.self, PersistentWorkoutState.self
+        ])
         func makeContainer(at storeURL: URL) throws -> ModelContainer {
             let configuration = ModelConfiguration(
                 "WorkoutPersistenceBenchmark",
@@ -3658,14 +5107,19 @@ final class BackendFoundationTests: XCTestCase {
         let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
         let service = MockWorkoutSyncService()
         let plan = WorkoutPlan(id: UUID(), name: "Deleted on website", createdAt: .now)
-        try await service.deletePlan(id: plan.id)
+        let ownerID = repository.currentProfile.id
         repository.workoutPlans = [plan]
+        let store = WorkoutSyncStore(repository: repository, service: service)
+        await store.synchronizeWorkoutPlans()
+        let deletionConfirmed = try await service.deletePlan(id: plan.id, ownerID: ownerID)
+        XCTAssertTrue(deletionConfirmed)
 
-        await WorkoutSyncStore(repository: repository, service: service).synchronizeWorkoutPlans()
+        await store.synchronizeWorkoutPlans()
 
-        let remainingPlans = try await service.plans()
-        let deletedIDs = try await service.deletedWorkoutPlanIDs()
+        let remainingPlans = try await service.plans(ownerID: ownerID)
+        let deletedIDs = try await service.workoutPlanDeletionIDs(ownerID: ownerID)
         XCTAssertFalse(repository.workoutPlans.contains { $0.id == plan.id })
+        XCTAssertFalse(repository.workoutPlans.contains { $0.name == "\(plan.name) (Conflict copy)" })
         XCTAssertFalse(repository.pendingRemoteWorkoutPlanDeletions.contains(plan.id))
         XCTAssertFalse(remainingPlans.contains { $0.id == plan.id })
         XCTAssertTrue(deletedIDs.contains(plan.id))
@@ -3673,15 +5127,22 @@ final class BackendFoundationTests: XCTestCase {
 
     @MainActor
     func testWorkoutSyncStoreOwnsCompletedUploadQueueAndIdempotentRetry() async throws {
-        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        let disk = InMemoryWorkoutPersistenceStore()
+        let repository = DemoRepository(workoutPersistenceStore: disk)
         let service = MockWorkoutSyncService()
         let store = WorkoutSyncStore(repository: repository, service: service)
         let completedAt = Date.now
+        let retired = try XCTUnwrap(MockData.originalTrainingExercises.first { !MockData.canSelectExercise($0.id) })
+        let historical = WorkoutExerciseSnapshot(
+            id: UUID(), sourcePrescriptionID: nil, exerciseID: retired.id, exerciseName: retired.name,
+            bodyPart: retired.bodyPart, equipment: retired.equipment, targetSets: 3, targetReps: "8",
+            restSeconds: 90, order: 0, notes: "Preserve this setup", rankingExerciseID: nil
+        )
         let workout = CompletedWorkout(
             id: UUID(), source: .freestyle, sourceSessionID: nil, sourcePlanID: nil,
             name: "Synced workout", dayLabel: "Today", startedAt: completedAt.addingTimeInterval(-600),
             completedAt: completedAt, duration: 600, effort: 3, notes: "", gymID: nil,
-            bodyweight: nil, unit: .pounds, exercises: [], sets: [], linkedSubmissionIDs: []
+            bodyweight: nil, unit: .pounds, exercises: [historical], sets: [], linkedSubmissionIDs: []
         )
         let snapshot = CompletedWorkoutSnapshot(
             id: workout.id,
@@ -3695,13 +5156,19 @@ final class BackendFoundationTests: XCTestCase {
         XCTAssertEqual(store.pendingCompletedWorkoutUploads.map(\.id), [snapshot.id])
         XCTAssertEqual(store.historySyncState, .local)
 
-        await store.synchronizeCompletedWorkoutHistory()
-        await store.synchronizeCompletedWorkoutHistory()
+        repository.persistWorkoutSnapshot()
+        let reloaded = DemoRepository(workoutPersistenceStore: disk)
+        let retry = WorkoutSyncStore(repository: reloaded, service: service)
+        XCTAssertEqual(retry.pendingCompletedWorkoutUploads, [snapshot])
+        await retry.synchronizeCompletedWorkoutHistory()
+        await retry.synchronizeCompletedWorkoutHistory()
 
-        XCTAssertTrue(store.pendingCompletedWorkoutUploads.isEmpty)
-        XCTAssertEqual(store.historySyncState, .synced)
-        let uploadedWorkoutIDs = try await service.completedWorkouts(since: nil).map(\.id)
-        XCTAssertEqual(uploadedWorkoutIDs, [snapshot.id])
+        XCTAssertTrue(retry.pendingCompletedWorkoutUploads.isEmpty)
+        XCTAssertEqual(retry.historySyncState, .synced)
+        let uploaded = try await service.completedWorkouts(since: nil, ownerID: repository.currentProfile.id)
+        XCTAssertEqual(uploaded.map(\.id), [snapshot.id])
+        XCTAssertEqual(uploaded.map(\.payload), [snapshot.payload])
+        XCTAssertEqual(reloaded.completedWorkouts.first { $0.id == workout.id }?.exercises, [historical])
     }
 
     @MainActor
@@ -3792,7 +5259,7 @@ final class BackendFoundationTests: XCTestCase {
 
         XCTAssertEqual(store.historySyncState, .synced)
         XCTAssertTrue(store.pendingCompletedWorkoutUploads.isEmpty)
-        let uploadedWorkoutIDs = try await service.completedWorkouts(since: nil).map(\.id)
+        let uploadedWorkoutIDs = try await service.completedWorkouts(since: nil, ownerID: repository.currentProfile.id).map(\.id)
         XCTAssertEqual(uploadedWorkoutIDs, [snapshot.id])
     }
 
@@ -3819,7 +5286,7 @@ final class BackendFoundationTests: XCTestCase {
         store.enqueueCompletedWorkout(edited)
         await store.synchronizeCompletedWorkoutHistory()
 
-        let remote = try await service.completedWorkouts(since: nil)
+        let remote = try await service.completedWorkouts(since: nil, ownerID: repository.currentProfile.id)
         XCTAssertEqual(remote.count, 1)
         XCTAssertEqual(try XCTUnwrap(remote.first).payload, Data("edited".utf8))
     }
@@ -3849,8 +5316,34 @@ final class BackendFoundationTests: XCTestCase {
         XCTAssertEqual(store.pendingCompletedWorkoutUploads.map(\.payload), [edited.payload])
         await store.synchronizeCompletedWorkoutHistory()
 
-        let remote = try await service.completedWorkouts(since: nil)
+        let remote = try await service.completedWorkouts(since: nil, ownerID: repository.currentProfile.id)
         XCTAssertEqual(remote.map(\.payload), [edited.payload])
+    }
+
+    @MainActor
+    func testPRSharingWaitsForInFlightHistoryAndUploadsNewWorkoutOnce() async throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        let service = GatedCompletedWorkoutUploadService()
+        let store = WorkoutSyncStore(repository: repository, service: service)
+        let ownerID = repository.currentProfile.id
+        let first = CompletedWorkoutSnapshot(id: UUID(), ownerID: ownerID, payload: Data(), completedAt: .now)
+        let new = CompletedWorkoutSnapshot(id: UUID(), ownerID: ownerID, payload: Data(), completedAt: .now)
+        store.enqueueCompletedWorkout(first)
+        let sync = Task { await store.synchronizeCompletedWorkoutHistory() }
+        while !service.requestStarted { await Task.yield() }
+        store.enqueueCompletedWorkout(new)
+        let ready = Task { await store.prepareForPRSharing(workoutID: new.id, ownerID: ownerID) }
+        await Task.yield()
+        service.pauseUploads = false
+        service.release()
+        await sync.value
+        let canShare = await ready.value
+        XCTAssertTrue(canShare)
+        XCTAssertTrue(store.pendingCompletedWorkoutUploads.isEmpty)
+        let uploaded = try await service.completedWorkouts(since: nil, ownerID: ownerID)
+        XCTAssertEqual(uploaded.map(\.id), [first.id, new.id])
+        let otherOwner = await store.prepareForPRSharing(workoutID: new.id, ownerID: UUID())
+        XCTAssertFalse(otherOwner)
     }
 
     @MainActor
@@ -3908,6 +5401,74 @@ final class BackendFoundationTests: XCTestCase {
         XCTAssertEqual(repository.completedWorkouts, [edited])
     }
 
+    func testWebsiteWorkoutSnapshotImportsOnceWithCanonicalLoadsAndPrivacy() async throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        let service = MockWorkoutSyncService()
+        let store = WorkoutSyncStore(repository: repository, service: service)
+        // Output from the released website's completedWorkoutPayload for a warmup and a private working set.
+        let payload = Data("""
+        {
+          "id": "00000000-0000-4000-8000-000000000001",
+          "source": "freestyle",
+          "name": "Website Bench",
+          "dayLabel": "Logged workout",
+          "startedAt": 819313200,
+          "completedAt": 819315000,
+          "duration": 1800,
+          "effort": 4,
+          "notes": "Private workout note",
+          "unit": "kilograms",
+          "exercises": [
+            {
+              "id": "00000000-0000-4000-8000-000000000002", "exerciseID": "barbell_bench_press", "exerciseName": "Barbell Bench Press",
+              "bodyPart": "Chest", "equipment": "Barbell", "targetSets": 1,
+              "targetReps": "8", "restSeconds": 120, "order": 0,
+              "notes": "", "trackingType": "Weight + Reps", "muscleProfile": {"orientation": "split", "primary": ["chest"], "secondary": ["frontDelts", "triceps"]}
+            }
+          ],
+          "sets": [
+            {
+              "id": "00000000-0000-4000-8000-000000000003", "prescriptionID": "00000000-0000-4000-8000-000000000002", "performedAt": 819315000,
+              "setNumber": 1, "weight": 50, "reps": 10,
+              "rpe": null, "isWarmup": true, "isPrivate": false,
+              "isComplete": true, "workoutID": "00000000-0000-4000-8000-000000000001", "recordedUnit": "kilograms",
+              "completionSource": "manual", "hasTriggeredRestTimer": false, "suppressAutoCompletion": false
+            },
+            {
+              "id": "00000000-0000-4000-8000-000000000004", "prescriptionID": "00000000-0000-4000-8000-000000000002", "performedAt": 819315000,
+              "setNumber": 2, "weight": 72.5, "reps": 8,
+              "rpe": 7, "isWarmup": false, "isPrivate": true,
+              "isComplete": true, "workoutID": "00000000-0000-4000-8000-000000000001", "recordedUnit": "kilograms",
+              "completionSource": "manual", "hasTriggeredRestTimer": false, "suppressAutoCompletion": false
+            }
+          ],
+          "linkedSubmissionIDs": []
+        }
+        """.utf8)
+        let workoutID = try XCTUnwrap(UUID(uuidString: "00000000-0000-4000-8000-000000000001"))
+        let completedAt = Date(timeIntervalSinceReferenceDate: 819315000)
+        try await service.uploadCompletedWorkout(CompletedWorkoutSnapshot(
+            id: workoutID, ownerID: repository.currentProfile.id, payload: payload, completedAt: completedAt
+        ))
+
+        await store.synchronizeCompletedWorkoutHistory()
+        await store.synchronizeCompletedWorkoutHistory()
+
+        XCTAssertEqual(repository.completedWorkouts.map(\.id), [workoutID])
+        let workout = try XCTUnwrap(repository.completedWorkouts.first)
+        XCTAssertEqual(workout.completedAt, completedAt)
+        XCTAssertEqual(workout.duration, 1800)
+        XCTAssertEqual(workout.exercises.first?.exerciseID, "barbell_bench_press")
+        XCTAssertNil(workout.isPublic)
+        XCTAssertEqual(workout.completedWorkingSets.count, 1)
+        let workingSet = try XCTUnwrap(workout.completedWorkingSets.first)
+        XCTAssertEqual(workingSet.workoutID, workoutID)
+        XCTAssertEqual(workingSet.weight, 72.5)
+        XCTAssertEqual(workingSet.recordedUnit, .kilograms)
+        XCTAssertEqual(workingSet.reps, 8)
+        XCTAssertEqual(workingSet.isPrivate, true)
+    }
+
     @MainActor
     func testWorkoutVisibilityDefaultsAndLegacyHistoryStayDistinct() throws {
         let workout = CompletedWorkout(
@@ -3916,7 +5477,7 @@ final class BackendFoundationTests: XCTestCase {
             completedAt: .now, duration: 600, effort: 3, notes: "Private note", gymID: nil,
             bodyweight: 190, unit: .pounds, exercises: [], sets: [], linkedSubmissionIDs: []
         )
-        XCTAssertEqual(workout.isPublic, true)
+        XCTAssertEqual(workout.isPublic, false)
         var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(workout)) as? [String: Any])
         legacy.removeValue(forKey: "isPublic")
         let restored = try JSONDecoder().decode(CompletedWorkout.self, from: JSONSerialization.data(withJSONObject: legacy))
@@ -3951,14 +5512,22 @@ final class BackendFoundationTests: XCTestCase {
         let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
         let service = GatedCompletedWorkoutUploadService()
         let store = WorkoutSyncStore(repository: repository, service: service)
-        let workoutID = UUID()
-        let original = CompletedWorkoutSnapshot(id: workoutID, ownerID: repository.currentProfile.id,
-                                                payload: Data("old public snapshot".utf8), completedAt: .now)
+        var workout = CompletedWorkout(
+            id: UUID(), source: .freestyle, sourceSessionID: nil, sourcePlanID: nil,
+            name: "Workout", dayLabel: "Monday", startedAt: .now.addingTimeInterval(-600),
+            completedAt: .now, duration: 600, effort: 3, notes: "Private", gymID: nil,
+            bodyweight: nil, unit: .pounds, exercises: [], sets: [], linkedSubmissionIDs: [], isPublic: true
+        )
+        let original = CompletedWorkoutSnapshot(
+            id: workout.id, ownerID: repository.currentProfile.id,
+            payload: try JSONEncoder().encode(workout), completedAt: workout.completedAt
+        )
         store.enqueueCompletedWorkout(original)
         let firstSync = Task { await store.synchronizeCompletedWorkoutHistory() }
         while !service.requestStarted { await Task.yield() }
         var privateSnapshot = original
-        privateSnapshot.payload = Data("new private snapshot".utf8)
+        workout.isPublic = false
+        privateSnapshot.payload = try JSONEncoder().encode(workout)
         let decision = privateSnapshot
         let privacySave = Task { try await store.saveCompletedWorkoutVisibility(decision) }
         service.requestStarted = false
@@ -3967,13 +5536,14 @@ final class BackendFoundationTests: XCTestCase {
         while !service.requestStarted { await Task.yield() }
         service.release()
         try await privacySave.value
-        let remote = try await service.completedWorkouts(since: nil)
+        let remote = try await service.completedWorkouts(since: nil, ownerID: repository.currentProfile.id)
         XCTAssertEqual(remote.first?.payload, decision.payload)
+        XCTAssertEqual(repository.completedWorkouts.first?.isPublic, false)
         XCTAssertTrue(store.pendingCompletedWorkoutUploads.isEmpty)
     }
 
     @MainActor
-    func testWorkoutSyncRemovesOnlyPreviouslySyncedWorkoutsMissingRemotely() async throws {
+    func testWorkoutSyncRequiresConfirmedTombstoneBeforeRemovingSavedHistory() async throws {
         let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
         let service = MockWorkoutSyncService()
         let store = WorkoutSyncStore(repository: repository, service: service)
@@ -3998,7 +5568,13 @@ final class BackendFoundationTests: XCTestCase {
         await store.synchronizeCompletedWorkoutHistory()
         XCTAssertEqual(repository.syncedCompletedWorkoutIDs, [remotelySynced.id])
 
-        try await service.deleteCompletedWorkout(id: remotelySynced.id)
+        // A history response can omit rows without a deletion.
+        let emptyReadService = MockWorkoutSyncService()
+        await WorkoutSyncStore(repository: repository, service: emptyReadService).synchronizeCompletedWorkoutHistory()
+        XCTAssertEqual(Set(repository.completedWorkouts.map(\.id)), [remotelySynced.id, localOnly.id])
+        XCTAssertEqual(repository.syncedCompletedWorkoutIDs, [remotelySynced.id])
+
+        try await service.deleteCompletedWorkout(id: remotelySynced.id, ownerID: repository.currentProfile.id)
         await store.synchronizeCompletedWorkoutHistory()
 
         XCTAssertFalse(repository.completedWorkouts.contains { $0.id == remotelySynced.id })
@@ -4092,7 +5668,7 @@ final class BackendFoundationTests: XCTestCase {
         XCTAssertTrue(repository.workoutSetLogs.isEmpty)
         XCTAssertFalse(repository.workoutPlans.contains { $0.id == customPlan.id })
         XCTAssertTrue(repository.pendingRemoteWorkoutPlanDeletions.isEmpty)
-        let remote = try await service.completedWorkouts(since: nil)
+        let remote = try await service.completedWorkouts(since: nil, ownerID: repository.currentProfile.id)
         XCTAssertTrue(remote.isEmpty)
     }
 
@@ -4108,16 +5684,19 @@ final class BackendFoundationTests: XCTestCase {
         repository.deletedCompletedWorkoutIDs = [snapshot.id]
 
         repository.currentProfile.id = UUID()
-        await store.synchronizeDeletedCompletedWorkout(id: snapshot.id)
+        let nextAccountDeletion = UUID()
+        repository.deletedCompletedWorkoutIDs = [nextAccountDeletion]
+        await store.synchronizeDeletedCompletedWorkout(id: snapshot.id, ownerID: snapshot.ownerID)
 
-        let remainingSnapshots = try await service.completedWorkouts(since: nil)
+        let remainingSnapshots = try await service.completedWorkouts(since: nil, ownerID: snapshot.ownerID)
         XCTAssertEqual(remainingSnapshots.map(\.id), [snapshot.id])
+        XCTAssertEqual(repository.deletedCompletedWorkoutIDs, [nextAccountDeletion])
     }
 
     func testSupabaseWorkoutUploadRejectsSnapshotForDifferentAuthenticatedUser() async throws {
         let authenticatedUserID = UUID()
         let client = try makeLocalSupabaseClient(authenticatedUserID: authenticatedUserID)
-        let service = SupabaseWorkoutSyncService(client: client)
+        let service = SupabaseWorkoutSyncService(client: client, fetch: workoutSyncTestFetch())
         let requestState = WorkoutSyncMockURLProtocol.state
         requestState.reset()
 
@@ -4158,7 +5737,8 @@ final class BackendFoundationTests: XCTestCase {
         }
         requestState.enqueueResponses([try response(count: 200, start: 0), try response(count: 1, start: 200)])
 
-        let snapshots = try await SupabaseWorkoutSyncService(client: client).completedWorkouts(since: nil)
+        let snapshots = try await SupabaseWorkoutSyncService(client: client, fetch: workoutSyncTestFetch())
+            .completedWorkouts(since: nil, ownerID: ownerID)
 
         XCTAssertEqual(snapshots.count, 201)
         XCTAssertEqual(requestState.requests.count, 2)
@@ -4217,7 +5797,7 @@ final class BackendFoundationTests: XCTestCase {
         requestState.enqueueResponses([
             try makeForumPostResponse(postID: postID, authorID: authorID),
             try makeForumCommentsResponse(count: 500, postID: postID, authorID: authorID, start: 0),
-            try makeForumCommentsResponse(count: 1, postID: postID, authorID: authorID, start: 500),
+            try makeForumCommentsResponse(count: 2, postID: postID, authorID: authorID, start: 499),
             Data("[]".utf8)
         ])
 
@@ -4225,6 +5805,7 @@ final class BackendFoundationTests: XCTestCase {
         let thread = try XCTUnwrap(fetchedThread)
 
         XCTAssertEqual(thread.comments.count, 501)
+        XCTAssertEqual(Set(thread.comments.map(\.id)).count, 501)
         let commentRequests = requestState.requests.filter { $0.url?.path == "/rest/v1/forum_comments" }
         XCTAssertEqual(commentRequests.count, 2)
         XCTAssertEqual(queryValue("offset", from: commentRequests[0]), "0")
@@ -4240,18 +5821,18 @@ final class BackendFoundationTests: XCTestCase {
         let requestState = WorkoutSyncMockURLProtocol.state
         requestState.reset()
         requestState.enqueueResponses([
-            try makeRankedLiftResponse(count: 200, startingAt: 0), Data("[]".utf8), Data("[]".utf8),
-            try makeRankedLiftResponse(count: 1, startingAt: 200), Data("[]".utf8), Data("[]".utf8),
-            Data("[]".utf8)
+            try makeRankedLiftResponse(count: 200, startingAt: 0), Data("[]".utf8),
+            try makeRankedLiftResponse(count: 1, startingAt: 200), Data("[]".utf8)
         ])
 
         let entries = try await SupabaseLeaderboardService(client: client).entries(
-            filters: LeaderboardFilters(), verifiedOnly: false
+            filters: LeaderboardFilters(exerciseID: "barbell-bench-press", rankingType: .absolute),
+            verifiedOnly: false
         )
 
         let rankingRequests = requestState.requests.filter { $0.url?.path == "/rest/v1/rpc/get_ranked_lift_ids" }
         XCTAssertTrue(entries.isEmpty, "The fixture omits hydrated profiles and lifts.")
-        XCTAssertEqual(rankingRequests.count, 2)
+        guard rankingRequests.count == 2 else { return XCTFail("Expected two ranking pages, got \(rankingRequests.count)") }
         XCTAssertEqual(queryValue("offset", from: rankingRequests[0]), "0")
         XCTAssertEqual(queryValue("limit", from: rankingRequests[0]), "200")
         XCTAssertEqual(queryValue("offset", from: rankingRequests[1]), "200")
@@ -4271,7 +5852,7 @@ final class BackendFoundationTests: XCTestCase {
                 "lift_id": UUID().uuidString,
                 "user_id": UUID().uuidString,
                 "rank_movement": 0,
-                "score": Double(count - index),
+                "score": Double(startingAt + count - index),
                 "bodyweight_visible": true
             ] as [String: Any]
         }
@@ -4298,6 +5879,7 @@ final class BackendFoundationTests: XCTestCase {
             "author_id": authorID.uuidString,
             "kind": "Discussion",
             "title": "Large thread",
+            "attachments": [],
             "body": "Thread body",
             "tag": NSNull(),
             "lift_id": NSNull(),
@@ -4312,7 +5894,7 @@ final class BackendFoundationTests: XCTestCase {
     private func makeForumCommentsResponse(count: Int, postID: UUID, authorID: UUID, start: Int) throws -> Data {
         let rows = (start..<(start + count)).map { index in
             [
-                "id": UUID().uuidString,
+                "id": String(format: "00000000-0000-4000-8000-%012d", index),
                 "post_id": postID.uuidString,
                 "author_id": authorID.uuidString,
                 "parent_comment_id": NSNull(),
@@ -4322,6 +5904,13 @@ final class BackendFoundationTests: XCTestCase {
             ] as [String: Any]
         }
         return try JSONSerialization.data(withJSONObject: rows)
+    }
+
+    private func workoutSyncTestFetch() -> PostgrestClient.FetchHandler {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [WorkoutSyncMockURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        return { try await session.data(for: $0) }
     }
 
     private func makeLocalSupabaseClient(authenticatedUserID: UUID) throws -> SupabaseClient {
@@ -4387,6 +5976,7 @@ final class BackendFoundationTests: XCTestCase {
         await sync.value
 
         XCTAssertTrue(repository.completedWorkouts.isEmpty)
+        XCTAssertEqual(service.deletionReadOwners, [snapshot.ownerID])
     }
 
     @MainActor
@@ -4496,7 +6086,7 @@ final class BackendFoundationTests: XCTestCase {
         repository.setWorkoutSessionOutcome(session, outcome: .skipped)
         await store.synchronizeWorkoutPlans()
 
-        let documents = try await service.plans()
+        let documents = try await service.plans(ownerID: repository.currentProfile.id)
         let document = try XCTUnwrap(documents.first(where: { $0.id == plan.id }))
         let payload = try JSONDecoder().decode(WorkoutPlanSyncPayload.self, from: document.payload)
         XCTAssertEqual(payload.sessions.first?.outcome, .skipped)
@@ -4540,6 +6130,52 @@ final class BackendFoundationTests: XCTestCase {
 
         XCTAssertTrue(repository.completedWorkouts.isEmpty)
         XCTAssertFalse(repository.deletedCompletedWorkoutIDs.contains(workout.id))
+
+        var remoteWorkout = workout
+        remoteWorkout.id = UUID()
+        let remoteSnapshot = CompletedWorkoutSnapshot(
+            id: remoteWorkout.id, ownerID: repository.currentProfile.id,
+            payload: try JSONEncoder().encode(remoteWorkout), completedAt: remoteWorkout.completedAt
+        )
+        try await service.uploadCompletedWorkout(remoteSnapshot)
+        repository.completedWorkouts = [remoteWorkout]
+        store.enqueueCompletedWorkout(remoteSnapshot)
+        try await service.deleteCompletedWorkout(id: remoteWorkout.id, ownerID: remoteSnapshot.ownerID)
+        await store.synchronizeCompletedWorkoutHistory()
+        XCTAssertTrue(repository.completedWorkouts.isEmpty)
+        XCTAssertTrue(repository.pendingCompletedWorkoutUploads.isEmpty)
+        XCTAssertFalse(repository.deletedCompletedWorkoutIDs.contains(remoteWorkout.id))
+        XCTAssertEqual(store.historySyncState, .synced)
+    }
+
+    @MainActor
+    func testWorkoutSyncStoreRetainsPendingHistoryWhenDeletionReadFails() async throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        let service = FailingCompletedWorkoutSyncService()
+        service.shouldFailUploads = false
+        service.shouldFailDeletionReads = true
+        let store = WorkoutSyncStore(repository: repository, service: service)
+        let workout = CompletedWorkout(
+            id: UUID(), source: .freestyle, sourceSessionID: nil, sourcePlanID: nil,
+            name: "Unsynced workout", dayLabel: "Today", startedAt: .now.addingTimeInterval(-600),
+            completedAt: .now, duration: 600, effort: 3, notes: "", gymID: nil,
+            bodyweight: nil, unit: .kilograms, exercises: [], sets: [], linkedSubmissionIDs: []
+        )
+        repository.completedWorkouts = [workout]
+        store.enqueueCompletedWorkout(CompletedWorkoutSnapshot(
+            id: workout.id, ownerID: repository.currentProfile.id,
+            payload: try JSONEncoder().encode(workout), completedAt: workout.completedAt
+        ))
+        await store.synchronizeCompletedWorkoutHistory()
+        XCTAssertEqual(repository.completedWorkouts.map(\.id), [workout.id])
+        XCTAssertEqual(repository.pendingCompletedWorkoutUploads.map(\.id), [workout.id])
+        XCTAssertEqual(store.historySyncState, .needsAttention)
+        let remote = try await service.completedWorkouts(since: nil, ownerID: repository.currentProfile.id)
+        XCTAssertTrue(remote.isEmpty)
+        service.shouldFailDeletionReads = false
+        await store.synchronizeCompletedWorkoutHistory()
+        XCTAssertTrue(repository.pendingCompletedWorkoutUploads.isEmpty)
+        XCTAssertEqual(store.historySyncState, .synced)
     }
 
     @MainActor
@@ -4559,7 +6195,7 @@ final class BackendFoundationTests: XCTestCase {
         repository.addWorkoutPlan(plan)
         await store.synchronizeWorkoutPlans()
 
-        let serverPlans = try await service.plans()
+        let serverPlans = try await service.plans(ownerID: repository.currentProfile.id)
         var serverDocument = try XCTUnwrap(serverPlans.first { $0.id == plan.id })
         var serverPayload = try JSONDecoder().decode(WorkoutPlanSyncPayload.self, from: serverDocument.payload)
         serverPayload.plan.notes = "Server edited notes"
@@ -4601,14 +6237,14 @@ final class BackendFoundationTests: XCTestCase {
         repository.addWorkoutPlan(plan)
         await store.synchronizeWorkoutPlans()
 
-        let initialDocuments = try await service.plans()
+        let initialDocuments = try await service.plans(ownerID: repository.currentProfile.id)
         var remote = try XCTUnwrap(initialDocuments.first { $0.id == plan.id })
         guard case let .saved(revisionOnly) = try await service.savePlan(remote, expectedRevision: remote.revision) else {
             return XCTFail("Expected revision-only server advance")
         }
         await store.synchronizeWorkoutPlans()
         XCTAssertEqual(repository.workoutPlanSyncRevisions[plan.id], revisionOnly.revision)
-        let noOpDocuments = try await service.plans()
+        let noOpDocuments = try await service.plans(ownerID: repository.currentProfile.id)
         let revisionAfterNoOp = noOpDocuments.first { $0.id == plan.id }?.revision
         XCTAssertEqual(revisionAfterNoOp, revisionOnly.revision)
 
@@ -4679,7 +6315,7 @@ final class BackendFoundationTests: XCTestCase {
 
         await store.synchronizeWorkoutPlans()
         XCTAssertFalse(repository.workoutPlans.contains { $0.id == retryCopy.id }, "A later sync should retry safe cleanup")
-        let afterRetry = try await service.plans()
+        let afterRetry = try await service.plans(ownerID: repository.currentProfile.id)
         XCTAssertFalse(afterRetry.contains { $0.id == retryCopy.id })
         XCTAssertTrue(repository.workoutPlans.contains { $0.id == historyCopy.id }, "Remote workout history protects its source plan")
         XCTAssertTrue(repository.workoutPlans.contains { $0.id == activeCopy.id }, "An active conflict copy must never be deleted")
@@ -4733,7 +6369,7 @@ final class BackendFoundationTests: XCTestCase {
         let deadline = Date.now.addingTimeInterval(2)
         var preservedCopy = false
         while Date.now < deadline {
-            let plans = try await service.plans()
+            let plans = try await service.plans(ownerID: repository.currentProfile.id)
             let originalRemote = plans.first { $0.id == plan.id }
             let originalNotes = originalRemote.flatMap {
                 try? JSONDecoder().decode(WorkoutPlanSyncPayload.self, from: $0.payload).plan.notes
@@ -4746,7 +6382,7 @@ final class BackendFoundationTests: XCTestCase {
             if originalNotes == "Server edit" && preservedCopy { break }
             await Task.yield()
         }
-        let remotePlans = try await service.plans()
+        let remotePlans = try await service.plans(ownerID: repository.currentProfile.id)
         let originalRemote = try XCTUnwrap(remotePlans.first { $0.id == plan.id })
         XCTAssertEqual(try JSONDecoder().decode(WorkoutPlanSyncPayload.self, from: originalRemote.payload).plan.notes, "Server edit")
         XCTAssertTrue(preservedCopy, "The queued follow-up sync should preserve the newer edit in a conflict copy")
@@ -4784,7 +6420,7 @@ final class BackendFoundationTests: XCTestCase {
         await sync.value
 
         XCTAssertTrue(repository.workoutPlans.contains { $0.id == copyPayload.plan.id })
-        let remoteAfterRace = try await service.plans()
+        let remoteAfterRace = try await service.plans(ownerID: repository.currentProfile.id)
         XCTAssertTrue(remoteAfterRace.contains { $0.id == copyPayload.plan.id })
         XCTAssertEqual(store.planSyncState, .needsAttention)
     }
@@ -4820,7 +6456,7 @@ final class BackendFoundationTests: XCTestCase {
         service.releaseHistory()
         await sync.value
 
-        let remoteAfterSwitch = try await service.plans()
+        let remoteAfterSwitch = try await service.plans(ownerID: repository.currentProfile.id)
         XCTAssertTrue(remoteAfterSwitch.contains { $0.id == copyPayload.plan.id })
     }
 
@@ -4836,14 +6472,14 @@ final class BackendFoundationTests: XCTestCase {
 
         let store = WorkoutSyncStore(repository: repository, service: service)
         repository.deleteWorkoutPlan(plan)
-        await store.deleteRemotePlan(plan.id)
+        await store.deleteRemotePlan(plan.id, ownerID: repository.currentProfile.id)
 
         XCTAssertEqual(repository.pendingRemoteWorkoutPlanDeletions, Set([plan.id]))
         let restoredRepository = DemoRepository(workoutPersistenceStore: persistence)
         XCTAssertEqual(restoredRepository.pendingRemoteWorkoutPlanDeletions, Set([plan.id]))
         await WorkoutSyncStore(repository: restoredRepository, service: service).synchronizeWorkoutPlans()
         XCTAssertTrue(restoredRepository.pendingRemoteWorkoutPlanDeletions.isEmpty)
-        let remainingPlans = try await service.plans()
+        let remainingPlans = try await service.plans(ownerID: restoredRepository.currentProfile.id)
         XCTAssertFalse(remainingPlans.contains { $0.id == plan.id })
     }
 
@@ -4855,7 +6491,8 @@ final class BackendFoundationTests: XCTestCase {
         let previousAccountPlanID = UUID()
         let nextAccountPlanID = UUID()
 
-        let deletion = Task { await store.deleteRemotePlan(previousAccountPlanID) }
+        let ownerID = repository.currentProfile.id
+        let deletion = Task { await store.deleteRemotePlan(previousAccountPlanID, ownerID: ownerID) }
         while !service.requestStarted {
             await Task.yield()
         }
@@ -4867,6 +6504,186 @@ final class BackendFoundationTests: XCTestCase {
         XCTAssertEqual(repository.pendingRemoteWorkoutPlanDeletions, Set([nextAccountPlanID]))
     }
 
+    func testWorkoutSyncUsesTheValidatedAccountForUploadAndDelete() async throws {
+        let ownerID = UUID()
+        let storage = InMemorySupabaseAuthStorage()
+        let storageKey = "workout-sync-test"
+        let signedIn = Session(
+            accessToken: "offline-owner-token", tokenType: "bearer", expiresIn: 3_600,
+            expiresAt: Date.now.addingTimeInterval(3_600).timeIntervalSince1970,
+            refreshToken: "offline-refresh-token",
+            user: User(id: ownerID, appMetadata: [:], userMetadata: [:], aud: "authenticated",
+                       createdAt: .now, updatedAt: .now)
+        )
+        try storage.store(key: storageKey, value: JSONEncoder().encode(signedIn))
+        let client = SupabaseClient(
+            supabaseURL: try XCTUnwrap(URL(string: "https://workout-sync.example.test")),
+            supabaseKey: "offline-public-key",
+            options: SupabaseClientOptions(auth: .init(
+                storage: storage, storageKey: storageKey,
+                autoRefreshToken: false, emitLocalSessionAsInitialSession: true
+            ))
+        )
+        let nextOwnerID = UUID()
+        var nextSession = signedIn
+        nextSession.user.id = nextOwnerID
+        nextSession.accessToken = "offline-next-owner-token"
+        let switchesSession = try JSONEncoder().encode(nextSession)
+        let transport = WorkoutSyncRequestCapture()
+        let service = SupabaseWorkoutSyncService(client: client) { request in
+            // Advancing auth at the raw transport boundary must not change this operation's request.
+            try storage.store(key: storageKey, value: switchesSession)
+            return try await transport.fetch(request)
+        }
+        let snapshot = CompletedWorkoutSnapshot(id: UUID(), ownerID: ownerID, payload: Data(), completedAt: .now)
+
+        try await service.uploadCompletedWorkout(snapshot)
+        let accountDuringUpload = try await client.auth.session.user.id
+        XCTAssertEqual(accountDuringUpload, nextOwnerID)
+        do {
+            try await service.deleteCompletedWorkout(id: snapshot.id, ownerID: ownerID)
+            XCTFail("Expected the operation to reject a different initiating account")
+        } catch let error as LiftRankServiceError {
+            XCTAssertEqual(error, .sessionExpired)
+        }
+        try storage.store(key: storageKey, value: JSONEncoder().encode(signedIn))
+        let deleted = try await service.deletePlan(id: snapshot.id, ownerID: ownerID)
+        XCTAssertTrue(deleted)
+        let requests = await transport.requests
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(requests.map { $0.value(forHTTPHeaderField: "Authorization") },
+                       ["Bearer offline-owner-token", "Bearer offline-owner-token"])
+        XCTAssertEqual(requests.last?.url?.lastPathComponent, "delete_own_workout_plan")
+        let body = try XCTUnwrap(requests.first?.httpBody)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let sentOwner = (payload["owner_id"] as? String).flatMap(UUID.init(uuidString:))
+        XCTAssertEqual(sentOwner, snapshot.ownerID)
+
+        // A deletion-marker read keeps the same authorized session for subsequent pages.
+        try storage.store(key: storageKey, value: JSONEncoder().encode(signedIn))
+        let markers = try await service.workoutPlanDeletionIDs(ownerID: ownerID)
+        XCTAssertEqual(markers.count, 200)
+        let markerRequests = await transport.requests.dropFirst(2)
+        XCTAssertEqual(markerRequests.count, 2)
+        XCTAssertTrue(markerRequests.allSatisfy {
+            $0.value(forHTTPHeaderField: "Authorization") == "Bearer offline-owner-token"
+        })
+    }
+
+    func testRemotePlanDeletionKeepsOnlyTheUnsyncedEditsAsAConflictCopy() async throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        let service = MockWorkoutSyncService()
+        let store = WorkoutSyncStore(repository: repository, service: service)
+        let ownerID = repository.currentProfile.id
+        let unchanged = WorkoutPlan(id: UUID(), name: "Unchanged", createdAt: .now, isActive: false)
+        let modified = WorkoutPlan(id: UUID(), name: "Changed locally", createdAt: .now, isActive: false)
+        let retained = WorkoutPlan(id: UUID(), name: "Still on server", createdAt: .now, isActive: false)
+        for plan in [unchanged, modified, retained] { repository.addWorkoutPlan(plan) }
+        await store.synchronizeWorkoutPlans()
+        let editedIndex = try XCTUnwrap(repository.workoutPlans.firstIndex { $0.id == modified.id })
+        repository.workoutPlans[editedIndex].notes = "Unsynced note"
+        _ = try await service.deletePlan(id: unchanged.id, ownerID: ownerID)
+        _ = try await service.deletePlan(id: modified.id, ownerID: ownerID)
+
+        await store.synchronizeWorkoutPlans()
+        await store.synchronizeWorkoutPlans()
+
+        let plans = repository.workoutPlans
+        XCTAssertFalse(plans.contains { $0.id == unchanged.id || $0.id == modified.id })
+        XCTAssertTrue(plans.contains { $0.id == retained.id })
+        let copies = plans.filter { $0.name == "Changed locally (Conflict copy)" }
+        XCTAssertEqual(copies.count, 1)
+        XCTAssertEqual(copies.first?.notes, "Unsynced note")
+        XCTAssertEqual(copies.first?.isActive, false)
+        XCTAssertNil(repository.workoutPlanSyncRevisions[modified.id])
+        XCTAssertNil(repository.workoutPlanLastSyncedPayloads[unchanged.id])
+        let remote = try await service.plans(ownerID: ownerID)
+        XCTAssertFalse(remote.contains { $0.id == unchanged.id || $0.id == modified.id })
+        XCTAssertTrue(remote.contains { $0.id == copies.first?.id })
+    }
+
+    func testWorkoutPlanDeleteWaitsForAnInFlightFirstSave() async throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        let ownerID = repository.currentProfile.id
+        let remote = MockWorkoutSyncService()
+        let service = GatedWorkoutPlanSaveService(service: remote)
+        let store = WorkoutSyncStore(repository: repository, service: service)
+        let plan = WorkoutPlan(id: UUID(), name: "Delete during upload", createdAt: .now, isActive: false)
+        repository.addWorkoutPlan(plan)
+
+        let sync = Task { await store.synchronizeWorkoutPlans() }
+        let startDeadline = Date.now.addingTimeInterval(2)
+        while !service.saveStarted, Date.now < startDeadline { await Task.yield() }
+        guard service.saveStarted else {
+            sync.cancel()
+            return XCTFail("Expected the first plan upload to start")
+        }
+        repository.deleteWorkoutPlan(plan)
+        store.forgetPlan(plan.id, pendingRemoteDeletion: true)
+        await store.deleteRemotePlan(plan.id, ownerID: ownerID)
+        let retainedDeleteIntent = repository.pendingRemoteWorkoutPlanDeletions.contains(plan.id)
+        service.releaseSave()
+        await sync.value
+        XCTAssertTrue(retainedDeleteIntent)
+
+        let finishDeadline = Date.now.addingTimeInterval(2)
+        while repository.pendingRemoteWorkoutPlanDeletions.contains(plan.id), Date.now < finishDeadline {
+            await Task.yield()
+        }
+        let documents = try await remote.plans(ownerID: ownerID)
+        let markers = try await remote.workoutPlanDeletionIDs(ownerID: ownerID)
+        XCTAssertFalse(repository.pendingRemoteWorkoutPlanDeletions.contains(plan.id))
+        XCTAssertFalse(repository.workoutPlans.contains { $0.id == plan.id })
+        XCTAssertFalse(documents.contains { $0.id == plan.id })
+        XCTAssertTrue(markers.contains(plan.id))
+    }
+
+    func testUnconfirmedPlanDeleteSurvivesRelaunchAndRemovesALateSave() async throws {
+        let persistence = InMemoryWorkoutPersistenceStore()
+        let repository = DemoRepository(workoutPersistenceStore: persistence)
+        let ownerID = repository.currentProfile.id
+        let remote = MockWorkoutSyncService()
+        let service = GatedWorkoutPlanSaveService(service: remote)
+        service.firstSaveTimesOut = true
+        let store = WorkoutSyncStore(repository: repository, service: service)
+        let plan = WorkoutPlan(id: UUID(), name: "Late upload", createdAt: .now, isActive: false)
+        repository.addWorkoutPlan(plan)
+
+        let sync = Task { await store.synchronizeWorkoutPlans() }
+        let startDeadline = Date.now.addingTimeInterval(2)
+        while !service.saveStarted, Date.now < startDeadline { await Task.yield() }
+        guard let delayed = service.firstSavedDocument else {
+            sync.cancel()
+            return XCTFail("Expected an upload waiting for a response")
+        }
+        repository.deleteWorkoutPlan(plan)
+        store.forgetPlan(plan.id, pendingRemoteDeletion: true)
+        await store.deleteRemotePlan(plan.id, ownerID: ownerID)
+        service.releaseSave()
+        await sync.value
+
+        let finishDeadline = Date.now.addingTimeInterval(2)
+        while service.deleteAttempts == 0 || store.planSyncState == .syncing {
+            guard Date.now < finishDeadline else { return XCTFail("Expected deletion reconciliation") }
+            await Task.yield()
+        }
+        XCTAssertEqual(service.deleteAttempts, 1)
+        XCTAssertEqual(repository.pendingRemoteWorkoutPlanDeletions, [plan.id])
+        let initialMarkers = try await remote.workoutPlanDeletionIDs(ownerID: ownerID)
+        XCTAssertTrue(initialMarkers.isEmpty)
+        repository.persistWorkoutSnapshot()
+
+        let reopened = DemoRepository(workoutPersistenceStore: persistence)
+        XCTAssertEqual(reopened.pendingRemoteWorkoutPlanDeletions, [plan.id])
+        _ = try await remote.savePlan(delayed, expectedRevision: 0)
+        await WorkoutSyncStore(repository: reopened, service: remote).synchronizeWorkoutPlans()
+
+        let markers = try await remote.workoutPlanDeletionIDs(ownerID: ownerID)
+        XCTAssertTrue(markers.contains(plan.id))
+        XCTAssertTrue(reopened.pendingRemoteWorkoutPlanDeletions.isEmpty)
+        XCTAssertFalse(reopened.workoutPlans.contains { $0.id == plan.id })
+    }
+
     func testCompletedWorkoutUploadIsIdempotentAndRejectsSeededData() async throws {
         let service = MockWorkoutSyncService()
         let snapshot = CompletedWorkoutSnapshot(
@@ -4874,14 +6691,14 @@ final class BackendFoundationTests: XCTestCase {
         )
         try await service.uploadCompletedWorkout(snapshot)
         try await service.uploadCompletedWorkout(snapshot)
-        let firstUpload = try await service.completedWorkouts(since: nil)
+        let firstUpload = try await service.completedWorkouts(since: nil, ownerID: session.userID)
         XCTAssertEqual(firstUpload.count, 1)
 
         var seeded = snapshot
         seeded.id = UUID()
         seeded.isSeededDemoData = true
         try await service.uploadCompletedWorkout(seeded)
-        let afterSeededUpload = try await service.completedWorkouts(since: nil)
+        let afterSeededUpload = try await service.completedWorkouts(since: nil, ownerID: session.userID)
         XCTAssertEqual(afterSeededUpload.count, 1)
     }
 
@@ -4895,15 +6712,13 @@ final class BackendFoundationTests: XCTestCase {
         session: AccountSession?,
         onboardingCompleted: Bool,
         hasCurrentLegalAcceptance: Bool = true,
-        includesLiftService: Bool = false,
-        analytics: (any AnalyticsService)? = nil
+        includesLiftService: Bool = false
     ) -> AppState {
         makeState(
             authentication: TestAuthenticationService(session: session),
             onboardingCompleted: onboardingCompleted,
             hasCurrentLegalAcceptance: hasCurrentLegalAcceptance,
-            includesLiftService: includesLiftService,
-            analytics: analytics
+            includesLiftService: includesLiftService
         )
     }
 
@@ -4913,7 +6728,8 @@ final class BackendFoundationTests: XCTestCase {
         hasCurrentLegalAcceptance: Bool = true,
         includesLiftService: Bool = false,
         profileError: Error? = nil,
-        analytics: (any AnalyticsService)? = nil
+        notifications: (any NotificationService)? = nil,
+        deletion: (any AccountDeletionService)? = nil
     ) -> AppState {
         let repository = DemoRepository()
         let profile = TestProfileService(profile: AuthenticatedProfile(
@@ -4931,8 +6747,9 @@ final class BackendFoundationTests: XCTestCase {
             gymMemberships: MockGymMembershipService(repository: repository),
             exercises: MockExerciseCatalogService(),
             lifts: includesLiftService ? MockLiftService(repository: repository) : nil,
-            analytics: analytics,
-            legalAcceptances: TestLegalAcceptanceService(userID: session.userID, accepted: hasCurrentLegalAcceptance)
+            notifications: notifications,
+            legalAcceptances: TestLegalAcceptanceService(userID: session.userID, accepted: hasCurrentLegalAcceptance),
+            accountDeletion: deletion
         ))
     }
 }
@@ -5109,26 +6926,30 @@ private final class CountingWorkoutPersistenceStore: WorkoutPersistenceStore {
 
 @MainActor
 private final class GatedCompletedWorkoutUploadService: WorkoutSyncService {
-    func deletedWorkoutPlanIDs() async throws -> Set<UUID> { [] }
+    var pauseUploads = true
+    func workoutPlanDeletionIDs(ownerID: UUID) async throws -> Set<UUID> { [] }
+    func completedWorkoutDeletionIDs(ownerID: UUID) async throws -> Set<UUID> { [] }
     var requestStarted = false
     private var snapshots: [CompletedWorkoutSnapshot] = []
     private var continuation: CheckedContinuation<Void, Never>?
 
-    func plans() async throws -> [WorkoutPlanDocument] { [] }
+    func plans(ownerID: UUID) async throws -> [WorkoutPlanDocument] { [] }
     func savePlan(_ document: WorkoutPlanDocument, expectedRevision: Int) async throws -> WorkoutSyncResult {
         throw LiftRankServiceError.configurationMissing
     }
-    func deletePlan(id: UUID) async throws {}
-    func completedWorkouts(since: Date?) async throws -> [CompletedWorkoutSnapshot] { snapshots }
+    func deletePlan(id: UUID, ownerID: UUID) async throws -> Bool { true }
+    func completedWorkouts(since: Date?, ownerID: UUID) async throws -> [CompletedWorkoutSnapshot] { snapshots }
     func uploadCompletedWorkout(_ snapshot: CompletedWorkoutSnapshot) async throws {
         requestStarted = true
-        await withCheckedContinuation { continuation in
-            self.continuation = continuation
+        if pauseUploads {
+            await withCheckedContinuation { continuation in
+                self.continuation = continuation
+            }
         }
         snapshots.removeAll { $0.id == snapshot.id }
         snapshots.append(snapshot)
     }
-    func deleteCompletedWorkout(id: UUID) async throws {}
+    func deleteCompletedWorkout(id: UUID, ownerID: UUID) async throws {}
 
     func release() {
         continuation?.resume()
@@ -5138,16 +6959,21 @@ private final class GatedCompletedWorkoutUploadService: WorkoutSyncService {
 
 @MainActor
 private final class FailingCompletedWorkoutSyncService: WorkoutSyncService {
-    func deletedWorkoutPlanIDs() async throws -> Set<UUID> { [] }
+    func workoutPlanDeletionIDs(ownerID: UUID) async throws -> Set<UUID> { [] }
+    var shouldFailDeletionReads = false
+    func completedWorkoutDeletionIDs(ownerID: UUID) async throws -> Set<UUID> {
+        if shouldFailDeletionReads { throw LiftRankServiceError.server("Deletion history unavailable") }
+        return []
+    }
     var shouldFailUploads = true
     private var snapshots: [CompletedWorkoutSnapshot] = []
 
-    func plans() async throws -> [WorkoutPlanDocument] { [] }
+    func plans(ownerID: UUID) async throws -> [WorkoutPlanDocument] { [] }
     func savePlan(_ document: WorkoutPlanDocument, expectedRevision: Int) async throws -> WorkoutSyncResult {
         throw LiftRankServiceError.configurationMissing
     }
-    func deletePlan(id: UUID) async throws {}
-    func completedWorkouts(since: Date?) async throws -> [CompletedWorkoutSnapshot] {
+    func deletePlan(id: UUID, ownerID: UUID) async throws -> Bool { true }
+    func completedWorkouts(since: Date?, ownerID: UUID) async throws -> [CompletedWorkoutSnapshot] {
         snapshots.filter { since == nil || $0.completedAt > since! }
     }
     func uploadCompletedWorkout(_ snapshot: CompletedWorkoutSnapshot) async throws {
@@ -5155,12 +6981,17 @@ private final class FailingCompletedWorkoutSyncService: WorkoutSyncService {
         snapshots.removeAll { $0.id == snapshot.id }
         snapshots.append(snapshot)
     }
-    func deleteCompletedWorkout(id: UUID) async throws { snapshots.removeAll { $0.id == id } }
+    func deleteCompletedWorkout(id: UUID, ownerID: UUID) async throws { snapshots.removeAll { $0.id == id } }
 }
 
 @MainActor
 private final class GatedCompletedWorkoutSyncService: WorkoutSyncService {
-    func deletedWorkoutPlanIDs() async throws -> Set<UUID> { [] }
+    func workoutPlanDeletionIDs(ownerID: UUID) async throws -> Set<UUID> { [] }
+    private(set) var deletionReadOwners: [UUID] = []
+    func completedWorkoutDeletionIDs(ownerID: UUID) async throws -> Set<UUID> {
+        deletionReadOwners.append(ownerID)
+        return []
+    }
     var requestStarted = false
     private let snapshotsToReturn: [CompletedWorkoutSnapshot]
     private var continuation: CheckedContinuation<[CompletedWorkoutSnapshot], Never>?
@@ -5169,13 +7000,13 @@ private final class GatedCompletedWorkoutSyncService: WorkoutSyncService {
         snapshotsToReturn = snapshots
     }
 
-    func plans() async throws -> [WorkoutPlanDocument] { [] }
+    func plans(ownerID: UUID) async throws -> [WorkoutPlanDocument] { [] }
     func savePlan(_ document: WorkoutPlanDocument, expectedRevision: Int) async throws -> WorkoutSyncResult {
         throw LiftRankServiceError.configurationMissing
     }
-    func deletePlan(id: UUID) async throws {}
+    func deletePlan(id: UUID, ownerID: UUID) async throws -> Bool { true }
 
-    func completedWorkouts(since: Date?) async throws -> [CompletedWorkoutSnapshot] {
+    func completedWorkouts(since: Date?, ownerID: UUID) async throws -> [CompletedWorkoutSnapshot] {
         requestStarted = true
         return await withCheckedContinuation { continuation in
             self.continuation = continuation
@@ -5188,7 +7019,7 @@ private final class GatedCompletedWorkoutSyncService: WorkoutSyncService {
     }
 
     func uploadCompletedWorkout(_ snapshot: CompletedWorkoutSnapshot) async throws {}
-    func deleteCompletedWorkout(id: UUID) async throws {}
+    func deleteCompletedWorkout(id: UUID, ownerID: UUID) async throws {}
 }
 
 private final class WorkoutSyncMockAuthStorage: AuthLocalStorage, @unchecked Sendable {
@@ -5290,7 +7121,8 @@ private final class WorkoutSyncMockURLProtocol: URLProtocol, @unchecked Sendable
 
 @MainActor
 private final class GatedWorkoutPlanSyncService: WorkoutSyncService {
-    func deletedWorkoutPlanIDs() async throws -> Set<UUID> { [] }
+    func workoutPlanDeletionIDs(ownerID: UUID) async throws -> Set<UUID> { [] }
+    func completedWorkoutDeletionIDs(ownerID: UUID) async throws -> Set<UUID> { [] }
     var requestStarted = false
     private(set) var historyRequestStarted = false
     private let documentsToReturn: [WorkoutPlanDocument]
@@ -5302,7 +7134,7 @@ private final class GatedWorkoutPlanSyncService: WorkoutSyncService {
         snapshotsToReturn = snapshots
     }
 
-    func plans() async throws -> [WorkoutPlanDocument] {
+    func plans(ownerID: UUID) async throws -> [WorkoutPlanDocument] {
         requestStarted = true
         return await withCheckedContinuation { continuation in
             self.continuation = continuation
@@ -5319,32 +7151,38 @@ private final class GatedWorkoutPlanSyncService: WorkoutSyncService {
         saved.revision = expectedRevision + 1
         return .saved(saved)
     }
-    func deletePlan(id: UUID) async throws {}
-    func completedWorkouts(since: Date?) async throws -> [CompletedWorkoutSnapshot] {
+    func deletePlan(id: UUID, ownerID: UUID) async throws -> Bool { true }
+    func completedWorkouts(since: Date?, ownerID: UUID) async throws -> [CompletedWorkoutSnapshot] {
         historyRequestStarted = true
         return snapshotsToReturn
     }
     func uploadCompletedWorkout(_ snapshot: CompletedWorkoutSnapshot) async throws {}
-    func deleteCompletedWorkout(id: UUID) async throws {}
+    func deleteCompletedWorkout(id: UUID, ownerID: UUID) async throws {}
 }
 
 @MainActor
 private final class GatedWorkoutPlanSaveService: WorkoutSyncService {
-    func deletedWorkoutPlanIDs() async throws -> Set<UUID> { [] }
+    func completedWorkoutDeletionIDs(ownerID: UUID) async throws -> Set<UUID> { try await service.completedWorkoutDeletionIDs(ownerID: ownerID) }
+    func workoutPlanDeletionIDs(ownerID: UUID) async throws -> Set<UUID> { try await service.workoutPlanDeletionIDs(ownerID: ownerID) }
     private let service: MockWorkoutSyncService
     private var saveContinuation: CheckedContinuation<Void, Never>?
     private var didGateSave = false
     private(set) var saveStarted = false
+    private(set) var firstSavedDocument: WorkoutPlanDocument?
+    private(set) var deleteAttempts = 0
+    var firstSaveTimesOut = false
 
     init(service: MockWorkoutSyncService) { self.service = service }
 
-    func plans() async throws -> [WorkoutPlanDocument] { try await service.plans() }
+    func plans(ownerID: UUID) async throws -> [WorkoutPlanDocument] { try await service.plans(ownerID: ownerID) }
 
     func savePlan(_ document: WorkoutPlanDocument, expectedRevision: Int) async throws -> WorkoutSyncResult {
         if !didGateSave {
             didGateSave = true
             saveStarted = true
+            firstSavedDocument = document
             await withCheckedContinuation { saveContinuation = $0 }
+            if firstSaveTimesOut { throw LiftRankServiceError.networkUnavailable }
         }
         return try await service.savePlan(document, expectedRevision: expectedRevision)
     }
@@ -5354,22 +7192,26 @@ private final class GatedWorkoutPlanSaveService: WorkoutSyncService {
         saveContinuation = nil
     }
 
-    func deletePlan(id: UUID) async throws { try await service.deletePlan(id: id) }
+    func deletePlan(id: UUID, ownerID: UUID) async throws -> Bool {
+        deleteAttempts += 1
+        return try await service.deletePlan(id: id, ownerID: ownerID)
+    }
     func deleteDuplicatePlan(_ document: WorkoutPlanDocument) async throws -> Bool {
         try await service.deleteDuplicatePlan(document)
     }
-    func completedWorkouts(since: Date?) async throws -> [CompletedWorkoutSnapshot] {
-        try await service.completedWorkouts(since: since)
+    func completedWorkouts(since: Date?, ownerID: UUID) async throws -> [CompletedWorkoutSnapshot] {
+        try await service.completedWorkouts(since: since, ownerID: ownerID)
     }
     func uploadCompletedWorkout(_ snapshot: CompletedWorkoutSnapshot) async throws {
         try await service.uploadCompletedWorkout(snapshot)
     }
-    func deleteCompletedWorkout(id: UUID) async throws { try await service.deleteCompletedWorkout(id: id) }
+    func deleteCompletedWorkout(id: UUID, ownerID: UUID) async throws { try await service.deleteCompletedWorkout(id: id, ownerID: ownerID) }
 }
 
 @MainActor
 private final class GatedWorkoutPlanCleanupService: WorkoutSyncService {
-    func deletedWorkoutPlanIDs() async throws -> Set<UUID> { [] }
+    func workoutPlanDeletionIDs(ownerID: UUID) async throws -> Set<UUID> { [] }
+    func completedWorkoutDeletionIDs(ownerID: UUID) async throws -> Set<UUID> { [] }
     private var documents: [WorkoutPlanDocument]
     private let snapshots: [CompletedWorkoutSnapshot]
     private var historyContinuation: CheckedContinuation<[CompletedWorkoutSnapshot], Never>?
@@ -5380,18 +7222,21 @@ private final class GatedWorkoutPlanCleanupService: WorkoutSyncService {
         self.snapshots = snapshots
     }
 
-    func plans() async throws -> [WorkoutPlanDocument] { documents }
+    func plans(ownerID: UUID) async throws -> [WorkoutPlanDocument] { documents }
     func savePlan(_ document: WorkoutPlanDocument, expectedRevision: Int) async throws -> WorkoutSyncResult {
         throw LiftRankServiceError.configurationMissing
     }
-    func deletePlan(id: UUID) async throws { documents.removeAll { $0.id == id } }
+    func deletePlan(id: UUID, ownerID: UUID) async throws -> Bool {
+        documents.removeAll { $0.id == id }
+        return true
+    }
     func deleteDuplicatePlan(_ document: WorkoutPlanDocument) async throws -> Bool {
         guard let current = documents.first(where: { $0.id == document.id }),
               current.ownerID == document.ownerID, current.revision == document.revision else { return false }
         documents.removeAll { $0.id == document.id }
         return true
     }
-    func completedWorkouts(since: Date?) async throws -> [CompletedWorkoutSnapshot] {
+    func completedWorkouts(since: Date?, ownerID: UUID) async throws -> [CompletedWorkoutSnapshot] {
         historyRequestStarted = true
         return await withCheckedContinuation { historyContinuation = $0 }
     }
@@ -5404,32 +7249,34 @@ private final class GatedWorkoutPlanCleanupService: WorkoutSyncService {
         documents[index].revision += 1
     }
     func uploadCompletedWorkout(_ snapshot: CompletedWorkoutSnapshot) async throws {}
-    func deleteCompletedWorkout(id: UUID) async throws {}
+    func deleteCompletedWorkout(id: UUID, ownerID: UUID) async throws {}
 }
 
 @MainActor
 private final class GatedWorkoutPlanDeletionService: WorkoutSyncService {
-    func deletedWorkoutPlanIDs() async throws -> Set<UUID> { [] }
+    func workoutPlanDeletionIDs(ownerID: UUID) async throws -> Set<UUID> { [] }
+    func completedWorkoutDeletionIDs(ownerID: UUID) async throws -> Set<UUID> { [] }
     var requestStarted = false
     private var continuation: CheckedContinuation<Void, Never>?
 
-    func plans() async throws -> [WorkoutPlanDocument] { [] }
+    func plans(ownerID: UUID) async throws -> [WorkoutPlanDocument] { [] }
     func savePlan(_ document: WorkoutPlanDocument, expectedRevision: Int) async throws -> WorkoutSyncResult {
         throw LiftRankServiceError.configurationMissing
     }
-    func deletePlan(id: UUID) async throws {
+    func deletePlan(id: UUID, ownerID: UUID) async throws -> Bool {
         requestStarted = true
         await withCheckedContinuation { continuation in
             self.continuation = continuation
         }
+        return true
     }
     func release() {
         continuation?.resume()
         continuation = nil
     }
-    func completedWorkouts(since: Date?) async throws -> [CompletedWorkoutSnapshot] { [] }
+    func completedWorkouts(since: Date?, ownerID: UUID) async throws -> [CompletedWorkoutSnapshot] { [] }
     func uploadCompletedWorkout(_ snapshot: CompletedWorkoutSnapshot) async throws {}
-    func deleteCompletedWorkout(id: UUID) async throws {}
+    func deleteCompletedWorkout(id: UUID, ownerID: UUID) async throws {}
 }
 
 @MainActor
@@ -5456,6 +7303,7 @@ private final class TestAuthenticationService: AuthenticationService {
     var isDemoMode: Bool { false }
     var session: AccountSession?
     let restoreError: Error?
+    var restoreRequest: (() async throws -> AccountSession?)?
     var callbackError: Error?
     var passwordError: Error?
     var requiresEmailConfirmation = false
@@ -5478,6 +7326,7 @@ private final class TestAuthenticationService: AuthenticationService {
         self.restoreError = restoreError
     }
     func restoreSession() async throws -> AccountSession? {
+        if let restoreRequest { return try await restoreRequest() }
         if let restoreError { throw restoreError }
         return requiresEmailConfirmation ? nil : session
     }
@@ -5521,6 +7370,11 @@ private final class TestProfileService: ProfileService {
     private(set) var removedAvatarPaths: [String?] = []
     private(set) var savedBodyweightEntries: [BodyweightEntry] = []
     var bodyweightSyncError: Error?
+    private(set) var bodyweightReadOwners: [UUID] = []
+    var remoteBodyweightEntries: [BodyweightEntry]?
+    var bodyweightFetchHandler: (@MainActor (UUID) async throws -> [BodyweightEntry])?
+    var publicLinkHandler: (@MainActor (UUID, UUID) -> Bool)?
+    var profileCardHandler: (@MainActor (UUID, UUID?) async throws -> PublicProfileCard)?
     var bodyweightSaveError: Error?
     var bodyweightDeleteError: Error?
     private(set) var deletedBodyweightIDs: [UUID] = []
@@ -5601,8 +7455,12 @@ private final class TestProfileService: ProfileService {
         profile.username = normalized
         return normalized
     }
-    func profileCard(userID: UUID) async throws -> PublicProfileCard {
-        PublicProfileCard(id: userID, username: profile.username, displayName: profile.displayName, bio: profile.bio, avatarPath: nil, ageBand: nil, sexCategory: profile.sexCategory, city: nil, region: nil, countryCode: nil, primaryGymID: nil, primaryGymName: nil, bodyweightPounds: nil, bodyweightLastUpdatedAt: nil)
+    func hasPublicProfileLink(userID: UUID, viewerID: UUID) async throws -> Bool {
+        publicLinkHandler?(userID, viewerID) ?? false
+    }
+    func profileCard(userID: UUID, viewerID: UUID?) async throws -> PublicProfileCard {
+        if let profileCardHandler { return try await profileCardHandler(userID, viewerID) }
+        return PublicProfileCard(id: userID, username: profile.username, displayName: profile.displayName, bio: profile.bio, avatarPath: nil, ageBand: nil, sexCategory: profile.sexCategory, city: nil, region: nil, countryCode: nil, primaryGymID: nil, primaryGymName: nil, bodyweightPounds: nil, bodyweightLastUpdatedAt: nil)
     }
     func sharedWorkoutStats(userID: UUID) async throws -> SharedWorkoutStats? { nil }
     func recordFriendWorkoutStart(workoutID: UUID, ownerID: UUID) async throws {}
@@ -5658,11 +7516,16 @@ private final class TestProfileService: ProfileService {
     func removeProfileAvatar(avatarPath: String?) async throws {
         removedAvatarPaths.append(avatarPath)
     }
-    func synchronizeBodyweightEntries(_ localEntries: [BodyweightEntry], knownSyncedIDs: Set<UUID>) async throws -> [BodyweightEntry] {
+    func fetchBodyweightHistory(ownerID: UUID) async throws -> BodyweightHistorySnapshot {
+        bodyweightReadOwners.append(ownerID)
         if let bodyweightSyncError { throw bodyweightSyncError }
-        return localEntries
+        let weight = profile.bodyweightPounds
+        let entries: [BodyweightEntry]
+        if let bodyweightFetchHandler { entries = try await bodyweightFetchHandler(ownerID) }
+        else { entries = remoteBodyweightEntries ?? savedBodyweightEntries }
+        return BodyweightHistorySnapshot(entries: entries, currentPounds: weight)
     }
-    func saveBodyweightEntry(_ entry: BodyweightEntry) async throws {
+    func saveBodyweightEntry(_ entry: BodyweightEntry, original: BodyweightEntry?, ownerID: UUID) async throws {
         if holdBodyweightSave {
             bodyweightSaveStarted = true
             await withCheckedContinuation { continuation in
@@ -5672,18 +7535,24 @@ private final class TestProfileService: ProfileService {
         if let bodyweightSaveError { throw bodyweightSaveError }
         savedBodyweightEntries.removeAll { $0.id == entry.id }
         savedBodyweightEntries.append(entry)
-        if let latest = savedBodyweightEntries
+        if var remoteBodyweightEntries {
+            remoteBodyweightEntries.removeAll { $0.id == entry.id }
+            remoteBodyweightEntries.append(entry)
+            self.remoteBodyweightEntries = remoteBodyweightEntries
+        }
+        if let latest = (remoteBodyweightEntries ?? savedBodyweightEntries)
             .filter({ ($0.actual ?? 0) > 0 })
             .max(by: { $0.targetDate < $1.targetDate }),
            let actual = latest.actual {
             profile.bodyweightPounds = actual
         }
     }
-    func deleteBodyweightEntry(id: UUID) async throws {
+    func deleteBodyweightEntry(id: UUID, ownerID: UUID) async throws {
         if let bodyweightDeleteError { throw bodyweightDeleteError }
         deletedBodyweightIDs.append(id)
         savedBodyweightEntries.removeAll { $0.id == id }
-        profile.bodyweightPounds = savedBodyweightEntries
+        remoteBodyweightEntries?.removeAll { $0.id == id }
+        profile.bodyweightPounds = (remoteBodyweightEntries ?? savedBodyweightEntries)
             .filter { ($0.actual ?? 0) > 0 }
             .max(by: { $0.targetDate < $1.targetDate })?.actual ?? 0
     }
@@ -5693,5 +7562,261 @@ private final class TestProfileService: ProfileService {
     func releaseBodyweightSave() {
         bodyweightSaveRelease?.resume()
         bodyweightSaveRelease = nil
+    }
+}
+
+
+final class InMemorySupabaseAuthStorage: AuthLocalStorage, @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String: Data] = [:]
+
+    func store(key: String, value: Data) throws { lock.withLock { values[key] = value } }
+    func retrieve(key: String) throws -> Data? { lock.withLock { values[key] } }
+    func remove(key: String) throws { lock.withLock { values[key] = nil } }
+}
+
+private actor ProofFinalizationRequestCapture {
+    private(set) var requests: [URLRequest] = []
+    private let ownerID: UUID
+    private let liftID: UUID
+
+    init(ownerID: UUID, liftID: UUID) {
+        self.ownerID = ownerID
+        self.liftID = liftID
+    }
+
+    func upload(_ request: URLRequest) throws -> (Data, URLResponse) {
+        requests.append(request)
+        let url = try XCTUnwrap(request.url)
+        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+        let body = try JSONSerialization.data(withJSONObject: ["Id": "fixture-object", "Key": url.path])
+        return (body, response)
+    }
+
+    func finalize(_ request: URLRequest) throws -> (Data, URLResponse) {
+        requests.append(request)
+        // An acknowledgement can be lost even if the server attached this asset.
+        if requests.count == 2 { throw URLError(.timedOut) }
+
+        let url = try XCTUnwrap(request.url)
+        XCTAssertEqual(url.lastPathComponent, "complete_lift_media_upload_if_current")
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+        XCTAssertTrue(body["expected_asset_id"] is NSNull)
+        XCTAssertEqual((body["target_lift_id"] as? String).flatMap(UUID.init(uuidString:)), liftID)
+        let assetID = try XCTUnwrap(body["target_asset_id"] as? String)
+        let path = try XCTUnwrap(body["uploaded_storage_path"] as? String)
+        let contentType = try XCTUnwrap(body["uploaded_content_type"] as? String)
+        let size = try XCTUnwrap(body["uploaded_byte_count"] as? Int)
+        XCTAssertTrue(path.hasSuffix("/\(assetID.lowercased()).mp4"))
+        let receipt: [String: Any] = [
+            "id": assetID, "owner_id": ownerID.uuidString, "storage_path": path, "content_type": contentType,
+            "byte_count": size, "created_at": "2026-12-01T12:00:00Z"
+        ]
+        return (try JSONSerialization.data(withJSONObject: receipt),
+                try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)))
+    }
+}
+
+private actor WorkoutSyncRequestCapture {
+    private(set) var requests: [URLRequest] = []
+    private var markerPages = 0
+
+    func fetch(_ request: URLRequest) throws -> (Data, URLResponse) {
+        requests.append(request)
+        let response = try XCTUnwrap(HTTPURLResponse(
+            url: XCTUnwrap(request.url), statusCode: 200, httpVersion: nil, headerFields: nil
+        ))
+        if request.url?.lastPathComponent == "delete_own_workout_plan" {
+            return (Data("true".utf8), response)
+        }
+        if request.url?.lastPathComponent == "workout_plan_deletions" {
+            markerPages += 1
+            let rows = markerPages == 1 ? (0..<200).map { _ in ["id": UUID().uuidString] } : []
+            return (try JSONSerialization.data(withJSONObject: rows), response)
+        }
+        return (Data(), response)
+    }
+}
+
+private actor WaistMeasurementRequestCapture {
+    enum Reply: Sendable {
+        case rows([WaistMeasurement])
+        case timeout
+        case duplicate
+        case denied
+    }
+
+    private var replies: [Reply]
+    private(set) var requests: [URLRequest] = []
+
+    init(replies: [Reply]) { self.replies = replies }
+
+    func fetch(_ request: URLRequest) throws -> (Data, URLResponse) {
+        requests.append(request)
+        guard !replies.isEmpty else { throw LiftRankServiceError.configurationMissing }
+        let data: Data
+        let status: Int
+        switch replies.removeFirst() {
+        case .rows(let rows):
+            data = try JSONSerialization.data(withJSONObject: rows.map { row -> [String: Any] in
+                ["id": row.id.uuidString, "owner_id": row.ownerID.uuidString,
+                 "measured_on": row.measuredOn, "waist_cm": NSDecimalNumber(decimal: row.centimeters)]
+            })
+            status = 200
+        case .timeout:
+            throw URLError(.timedOut)
+        case .duplicate:
+            data = Data(#"{"code":"23505","message":"Duplicate fixture date"}"#.utf8)
+            status = 409
+        case .denied:
+            data = Data(#"{"code":"42501","message":"Permission denied"}"#.utf8)
+            status = 403
+        }
+        return (data, try XCTUnwrap(HTTPURLResponse(url: XCTUnwrap(request.url), statusCode: status,
+                                                   httpVersion: nil, headerFields: nil)))
+    }
+}
+
+private actor BodyweightRequestCapture {
+    private(set) var requests: [URLRequest] = []
+    private let ownerID: UUID
+    private let entryID: UUID
+    private var notes = "Before edit"
+    private var patchErrorCode: String?
+
+    init(ownerID: UUID, entryID: UUID) {
+        self.ownerID = ownerID
+        self.entryID = entryID
+    }
+
+    func failNextPatch(with code: String) { patchErrorCode = code }
+
+    func fetch(_ request: URLRequest) throws -> (Data, URLResponse) {
+        requests.append(request)
+        let url = try XCTUnwrap(request.url)
+        var data = Data()
+        var status = 200
+        switch url.lastPathComponent {
+        case "bodyweight_records":
+            data = try JSONSerialization.data(withJSONObject: [[
+                "id": entryID.uuidString, "user_id": ownerID.uuidString, "weight": 190,
+                "recorded_at": "2026-10-10T12:13:14.123456+00:00", "notes": notes
+            ]])
+        case "profile_private_details":
+            data = Data("{\"bodyweight_lb\":190}".utf8)
+        case "patch_own_bodyweight_checkin":
+            if let patchErrorCode {
+                self.patchErrorCode = nil
+                status = 409
+                data = try JSONSerialization.data(withJSONObject: ["code": patchErrorCode, "message": "Fixture conflict"])
+            } else if let body = request.httpBody,
+                      let parameters = try JSONSerialization.jsonObject(with: body) as? [String: Any],
+                      let changes = parameters["changes"] as? [String: String], let changedNotes = changes["notes"] {
+                notes = changedNotes
+            }
+        case "save_bodyweight_checkin": break
+        default: throw LiftRankServiceError.configurationMissing
+        }
+        return (data, try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)))
+    }
+}
+
+@MainActor
+private final class PlaybackSigningService: MediaUploadService {
+    private(set) var viewers: [UUID] = []
+    var denied = false
+
+
+    func signedPlaybackURL(assetID: UUID, viewerID: UUID) async throws -> URL {
+        viewers.append(viewerID)
+        if denied { throw LiftRankServiceError.permissionDenied }
+        return try XCTUnwrap(URL(string: "https://example.test/asset/\(viewers.count)"))
+    }
+}
+
+final class FollowingFeedProjectionTests: XCTestCase {
+    private let viewerID = UUID(uuidString: "a0000000-0000-0000-0000-000000000001")!
+    private let athleteID = "a0000000-0000-0000-0000-000000000002"
+
+    func testFollowingPreservesAuthorizedAudiencesAndDestinations() throws {
+        var discussion = liftEvent(index: 3)
+        let discussionID = sourceID(3)
+        discussion["source"] = "forum_post"
+        discussion["id"] = "discussion:\(discussionID)"
+        discussion["kind"] = "discussion_posted"
+        discussion["audience"] = "community"
+        discussion["reasons"] = ["joined_community"]
+        discussion["community_id"] = sourceID(20)
+        discussion["proof_status"] = NSNull()
+        discussion["destination"] = ["kind": "discussion", "id": discussionID]
+        var workout = liftEvent(index: 1)
+        workout["source"] = "workout_share"
+        workout["id"] = "workout-share:\(sourceID(1))"
+        workout["kind"] = "workout_shared"
+        workout["audience"] = "gym"
+        workout["proof_status"] = NSNull()
+        workout["destination"] = ["kind": "athlete", "id": athleteID]
+
+        let page = try decode([discussion, liftEvent(index: 2), workout]).page(viewerID: viewerID, previous: nil)
+        XCTAssertEqual(page.items.map(\.audience), [.community, .public, .gym])
+        XCTAssertEqual(page.items.map(\.destination),
+                       [.discussion(UUID(uuidString: discussionID)!), .lift(UUID(uuidString: sourceID(2))!),
+                        .athlete(UUID(uuidString: athleteID)!)])
+        XCTAssertEqual(page.items[1].proof, .videoBacked)
+
+        var friendLift = liftEvent(index: 2)
+        friendLift["audience"] = "friends"
+        XCTAssertThrowsError(try decode([friendLift]).page(viewerID: viewerID, previous: nil))
+        friendLift["destination"] = ["kind": "athlete", "id": athleteID]
+        XCTAssertNoThrow(try decode([friendLift]).page(viewerID: viewerID, previous: nil))
+        friendLift["destination"] = ["kind": "athlete", "id": viewerID.uuidString.lowercased()]
+        XCTAssertThrowsError(try decode([friendLift]).page(viewerID: viewerID, previous: nil))
+    }
+
+    func testFollowingChecksMicrosecondsAndRequiresTheSameCursorEpoch() throws {
+        let rows = (1...25).reversed().map { liftEvent(index: $0) }
+        let cursor = FollowingFeedCursor(scope: String(repeating: "a", count: 32), asOf: "2026-12-12T21:00:00Z",
+                                         occurredAt: timestamp(1), id: "lift:\(sourceID(1))")
+        let first = try decode(rows, next: cursor).page(viewerID: viewerID, previous: nil)
+        XCTAssertEqual(first.items.count, 25)
+        XCTAssertEqual(first.nextCursor, cursor)
+        let continuation = try decode([liftEvent(index: 0)]).page(viewerID: viewerID, previous: cursor)
+        XCTAssertEqual(continuation.items.count, 1)
+        XCTAssertThrowsError(try decode([liftEvent(index: 2)]).page(viewerID: viewerID, previous: cursor))
+        XCTAssertThrowsError(try decode(rows.reversed(), next: cursor).page(viewerID: viewerID, previous: nil))
+        XCTAssertThrowsError(try decode([], restart: true).page(viewerID: viewerID, previous: nil))
+        XCTAssertTrue(try decode([], restart: true).page(viewerID: viewerID, previous: cursor).restartRequired)
+
+        let older = FollowingFeedCursor(scope: String(repeating: "b", count: 32), asOf: cursor.asOf,
+                                        occurredAt: timestamp(26), id: "lift:\(sourceID(26))")
+        XCTAssertThrowsError(try decode(rows, next: cursor).page(viewerID: viewerID, previous: older))
+    }
+
+    private func sourceID(_ index: Int) -> String {
+        "10000000-0000-0000-0000-\(String(format: "%012d", index))"
+    }
+
+    private func timestamp(_ index: Int) -> String {
+        "2026-12-12T20:59:59.\(String(format: "%06d", index))Z"
+    }
+
+    private func liftEvent(index: Int) -> [String: Any] {
+        let id = sourceID(index)
+        return ["id": "lift:\(id)", "source": "lift_submission", "source_id": id, "actor_id": athleteID,
+                "actor_name": "Taylor", "kind": "top_lift", "occurred_at": timestamp(index),
+                "audience": "public", "reasons": ["friend"], "community_id": NSNull(), "title": "Top lift",
+                "destination": ["kind": "lift", "id": id], "proof_status": "video_backed", "suppression": "eligible"]
+    }
+
+    private func decode(_ items: [[String: Any]], next: FollowingFeedCursor? = nil,
+                        restart: Bool = false) throws -> FollowingFeedResponseDTO {
+        let cursor: Any
+        if let next {
+            cursor = try JSONSerialization.jsonObject(with: JSONEncoder().encode(next))
+        } else {
+            cursor = NSNull()
+        }
+        let json = try JSONSerialization.data(withJSONObject: ["items": items, "next_cursor": cursor, "restart_required": restart])
+        return try JSONDecoder().decode(FollowingFeedResponseDTO.self, from: json)
     }
 }

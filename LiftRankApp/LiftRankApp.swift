@@ -74,6 +74,17 @@ struct LiftRankApp: App {
         .environmentObject(appState)
         .safeAreaInset(edge: .top) {
             VStack(spacing: 0) {
+                if let error = appState.remotePresentationError {
+                    HStack(spacing: 12) {
+                        Text(error).font(.caption)
+                        Spacer(minLength: 0)
+                        Button("Retry") { Task { await appState.verifyRemotePresentation() } }
+                            .font(.caption.weight(.bold))
+                    }
+                    .padding(12)
+                    .background(Color.liftCard)
+                    .accessibilityIdentifier("account.presentation.error")
+                }
                 if appState.notificationDestinationLoading {
                     HStack(spacing: 12) {
                         ProgressView()
@@ -118,10 +129,23 @@ struct LiftRankApp: App {
             if status != .needsOnboarding && status != .needsLegalAcceptance {
                 onboardingInProgress = false
             }
+            Task { await appState.verifyRemotePresentation() }
             openPendingNotificationDestination()
         }
+        .onChange(of: appState.canPresentRemoteData) { _, canPresent in
+            if canPresent { openPendingNotificationDestination() }
+        }
+        .onChange(of: appState.currentProfile.id) { _, _ in
+            Task { await appState.verifyRemotePresentation() }
+        }
         .task { await appState.restoreAccount() }
-        .onOpenURL { url in Task { await appState.handleAuthCallback(url) } }
+        .onOpenURL { url in
+            if let route = CompeteRoute(url: url) {
+                appState.router.sheet = .compete(route)
+            } else {
+                Task { await appState.handleAuthCallback(url) }
+            }
+        }
         .sheet(isPresented: $appState.showingPasswordUpdate) {
             PasswordUpdateView().environmentObject(appState)
         }
@@ -153,8 +177,9 @@ struct LiftRankApp: App {
         .onReceive(NotificationCenter.default.publisher(for: ASAuthorizationAppleIDProvider.credentialRevokedNotification)) { _ in
             Task { await appState.handleAppleCredentialRevoked() }
         }
-        .onChange(of: scenePhase) { _, phase in
+        .onChange(of: scenePhase, initial: true) { _, phase in
             if phase == .active {
+                appState.setRemotePresentationActive(true)
                 Task {
                     async let historyRefresh: Void = appState.synchronizeCompletedWorkoutHistory(force: false)
                     async let planRefresh: Void = appState.synchronizeWorkoutPlans(force: false)
@@ -164,6 +189,7 @@ struct LiftRankApp: App {
                     await appState.retryFriendActivityShares()
                 }
             } else {
+                if phase == .background { appState.setRemotePresentationActive(false) }
                 appState.persistLocalWorkoutSnapshotIfChanged()
             }
         }
@@ -174,6 +200,7 @@ struct LiftRankApp: App {
         case .authenticated, .demo, .guest: break
         default: return
         }
+        guard appState.canPresentRemoteData else { return }
         guard let pending = LiftRankApplicationDelegate.pendingDestination else { return }
         if let recipientID = pending.recipientID,
            recipientID != appState.currentProfile.id {
@@ -229,10 +256,7 @@ final class LiftRankApplicationDelegate: NSObject, UIApplicationDelegate, UNUser
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
         if notification.request.identifier == "liftrank-active-rest-timer" {
-            if await center.notificationSettings().soundSetting == .enabled {
-                await MainActor.run { WorkoutRestTimerAlertSound.shared.play() }
-            }
-            return [.banner]
+            return [.banner, .sound]
         }
         await MainActor.run {
             NotificationCenter.default.post(name: .liftRankNotificationReceived, object: nil)

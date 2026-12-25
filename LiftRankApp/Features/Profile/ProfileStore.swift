@@ -6,6 +6,7 @@ final class ProfileStore: ObservableObject {
     private let repository: any ProfileRepository
     private var profileService: (any ProfileService)?
     private var cancellable: AnyCancellable?
+    private var profileCardRequests: [UUID: UUID] = [:]
 
     init(
         repository: any ProfileRepository,
@@ -19,7 +20,12 @@ final class ProfileStore: ObservableObject {
     }
 
     func updateService(_ profileService: any ProfileService) {
+        invalidateVisitorCardRequests()
         self.profileService = profileService
+    }
+
+    func invalidateVisitorCardRequests() {
+        profileCardRequests.removeAll()
     }
 
     func fetchAuthenticatedProfile() async throws -> AuthenticatedProfile {
@@ -47,11 +53,40 @@ final class ProfileStore: ObservableObject {
         return try await profileService.friendTrainingActivity()
     }
 
+    func hasPublicProfileLink(userID: UUID) async throws -> Bool {
+        guard let profileService else { throw LiftRankServiceError.configurationMissing }
+        let viewerID = repository.currentProfile.id
+        let allowed = try await profileService.hasPublicProfileLink(userID: userID, viewerID: viewerID)
+        return allowed && repository.currentProfile.id == viewerID && !Task.isCancelled
+    }
+
     func publicProfile(userID: UUID) async throws -> UserProfile? {
         guard let profileService else { throw LiftRankServiceError.configurationMissing }
-        let card = try await profileService.profileCard(userID: userID)
-        mergePublicProfileCard(card)
-        return profile(id: userID)
+        let viewerID = repository.currentProfile.id
+        let requestID = UUID()
+        profileCardRequests[userID] = requestID
+        defer {
+            if profileCardRequests[userID] == requestID { profileCardRequests[userID] = nil }
+        }
+
+        do {
+            let card = try await profileService.profileCard(userID: userID, viewerID: viewerID)
+            guard repository.currentProfile.id == viewerID, profileCardRequests[userID] == requestID else {
+                throw CancellationError()
+            }
+            try Task.checkCancellation()
+            guard card.id == userID else { throw LiftRankServiceError.permissionDenied }
+            return mergePublicProfileCard(card)
+        } catch {
+            if repository.currentProfile.id == viewerID, profileCardRequests[userID] == requestID,
+               userID != viewerID, !Task.isCancelled, !(error is CancellationError) {
+                // A failed revalidation cannot authorize use of fields from the old card.
+                if let index = repository.profiles.firstIndex(where: { $0.id == userID }) {
+                    repository.profiles[index] = repository.profiles[index].redactingVisitorFields
+                }
+            }
+            throw error
+        }
     }
 
     func saveSettings(_ settings: ProfileSettingsSnapshot, expected: ProfileSettingsSnapshot) async throws -> AuthenticatedProfile {
@@ -240,19 +275,39 @@ final class ProfileStore: ObservableObject {
         try await profileService.removeProfileAvatar(avatarPath: avatarPath)
     }
 
-    func synchronizeBodyweightEntries(_ localEntries: [BodyweightEntry], knownSyncedIDs: Set<UUID>) async throws -> [BodyweightEntry] {
+    func fetchBodyweightHistory(ownerID: UUID) async throws -> BodyweightHistorySnapshot {
         guard let profileService else { throw LiftRankServiceError.configurationMissing }
-        return try await profileService.synchronizeBodyweightEntries(localEntries, knownSyncedIDs: knownSyncedIDs)
+        return try await profileService.fetchBodyweightHistory(ownerID: ownerID)
     }
 
-    func saveBodyweightEntry(_ entry: BodyweightEntry) async throws {
+    func saveBodyweightEntry(_ entry: BodyweightEntry, original: BodyweightEntry?, ownerID: UUID) async throws {
         guard let profileService else { throw LiftRankServiceError.configurationMissing }
-        try await profileService.saveBodyweightEntry(entry)
+        try await profileService.saveBodyweightEntry(entry, original: original, ownerID: ownerID)
     }
 
-    func deleteBodyweightEntry(id: UUID) async throws {
+    func deleteBodyweightEntry(id: UUID, ownerID: UUID) async throws {
         guard let profileService else { throw LiftRankServiceError.configurationMissing }
-        try await profileService.deleteBodyweightEntry(id: id)
+        try await profileService.deleteBodyweightEntry(id: id, ownerID: ownerID)
+    }
+
+    func waistMeasurements(ownerID: UUID) async throws -> [WaistMeasurement] {
+        guard repository.currentProfile.id == ownerID else { throw LiftRankServiceError.sessionExpired }
+        guard let profileService else { throw LiftRankServiceError.configurationMissing }
+        let measurements = try await profileService.waistMeasurements(ownerID: ownerID)
+        guard repository.currentProfile.id == ownerID else { throw LiftRankServiceError.sessionExpired }
+        return measurements
+    }
+
+    func saveWaistMeasurement(_ measurement: WaistMeasurement, original: WaistMeasurement?, ownerID: UUID) async throws {
+        guard repository.currentProfile.id == ownerID else { throw LiftRankServiceError.sessionExpired }
+        guard let profileService else { throw LiftRankServiceError.configurationMissing }
+        try await profileService.saveWaistMeasurement(measurement, original: original, ownerID: ownerID)
+    }
+
+    func deleteWaistMeasurement(_ original: WaistMeasurement, ownerID: UUID) async throws {
+        guard repository.currentProfile.id == ownerID else { throw LiftRankServiceError.sessionExpired }
+        guard let profileService else { throw LiftRankServiceError.configurationMissing }
+        try await profileService.deleteWaistMeasurement(original, ownerID: ownerID)
     }
 
     func applyAuthenticatedProfile(_ remote: AuthenticatedProfile, retainingDemoProfiles: Bool) {
@@ -265,6 +320,7 @@ final class ProfileStore: ObservableObject {
         local.preferredUnit = remote.preferredUnit
         local.trainingFocus = remote.trainingFocus
         local.sexCategory = remote.sexCategory ?? .male
+        local.divisionUnavailable = remote.sexCategory == nil
         local.heightInches = (remote.heightCentimeters ?? 0) / 2.54
         local.bodyweightPounds = remote.bodyweightPounds ?? 0
         local.city = remote.city ?? ""
@@ -326,14 +382,18 @@ final class ProfileStore: ObservableObject {
         saveProfile(profile, insertIfMissing: false)
     }
 
-    func mergePublicProfileCard(_ card: PublicProfileCard) {
+    @discardableResult
+    func mergePublicProfileCard(_ card: PublicProfileCard) -> UserProfile {
         var profile = MockData.emptyProfile
         profile.id = card.id
         profile.username = card.username
         profile.displayName = card.displayName
         profile.bio = card.bio
+        profile.avatarPath = card.avatarPath
+        profile.countryCode = card.countryCode
         profile.ageGroup = card.ageBand ?? "Hidden"
         profile.sexCategory = card.sexCategory ?? .male
+        profile.divisionUnavailable = card.sexCategory == nil
         profile.city = card.city ?? ""
         profile.state = card.region ?? ""
         profile.primaryGymID = card.primaryGymID ?? UUID()
@@ -350,6 +410,7 @@ final class ProfileStore: ObservableObject {
         } else {
             repository.profiles.append(profile)
         }
+        return profile
     }
 
     @discardableResult
@@ -366,5 +427,27 @@ final class ProfileStore: ObservableObject {
         profile.primaryGymID = gym.id
         profile.primaryGymName = gym.name
         repository.currentProfile = profile
+    }
+}
+
+
+extension UserProfile {
+    var redactingVisitorFields: UserProfile {
+        var profile = self
+        profile.city = ""
+        profile.state = ""
+        profile.cityID = nil
+        profile.countryCode = nil
+        profile.primaryGymID = MockData.emptyProfile.primaryGymID
+        profile.primaryGymName = ""
+        profile.bodyweightPounds = 0
+        profile.bodyweightLastUpdatedAt = nil
+        profile.ageGroup = "Hidden"
+        profile.hideCity = true
+        profile.hideGym = true
+        profile.hideBodyweight = true
+        profile.hideExactAge = true
+        profile.hideLiftVideos = true
+        return profile
     }
 }

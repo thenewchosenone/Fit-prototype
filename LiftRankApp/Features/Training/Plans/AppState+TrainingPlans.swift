@@ -139,8 +139,8 @@ extension AppState {
 
     func cloneWeek(_ week: WorkoutWeek) -> WorkoutWeek {
         let clone = programStore.cloneWeek(week)
-        if selectedPlanQueueEnabled {
-            _ = programStore.setQueue(planID: selectedWorkoutPlanID, enabled: true)
+        if let plan = programStore.plan(id: week.planID), plan.queueEnabled {
+            _ = programStore.setQueue(planID: plan.id, enabled: true, allowsAnyOrder: plan.allowsAnyOrder)
         }
         Task { await synchronizeWorkoutPlans() }
         Haptics.success()
@@ -219,13 +219,15 @@ extension AppState {
 
     func addExercises(_ exercises: [TrainingExerciseCatalogItem], to session: WorkoutSession) {
         guard activeWorkout == nil else { return }
-        programStore.addExercises(exercises, to: session)
+        let selectable = exercises.filter { MockData.canSelectExercise($0.id) }
+        guard !selectable.isEmpty else { return }
+        programStore.addExercises(selectable, to: session)
         Task { await synchronizeWorkoutPlans() }
         Haptics.success()
     }
 
     func addExercise(_ exercise: TrainingExerciseCatalogItem, to session: WorkoutSession, sets: Int, reps: String, restSeconds: Int) {
-        guard activeWorkout == nil else { return }
+        guard activeWorkout == nil, MockData.canSelectExercise(exercise.id) else { return }
         _ = programStore.addExercise(
             exercise,
             to: session,
@@ -400,6 +402,14 @@ extension AppState {
     func scheduledDate(for session: WorkoutSession) -> Date? {
         guard !selectedPlanQueueEnabled else { return nil }
         return scheduledPlanRows(referenceDate: .now).first { $0.session.id == session.id }?.date
+    }
+
+    func plannedMuscleWorkload(in interval: DateInterval) -> [ExerciseMuscleRegion: PlannedMuscleWorkload] {
+        guard selectedWorkoutPlan?.isActive == true else { return [:] }
+        let sessions = scheduledPlanRows(referenceDate: .now)
+            .filter { $0.date >= interval.start && $0.date < interval.end }
+            .map(\.session)
+        return trainingProgressStore.plannedMuscleWorkload(for: sessions, in: interval)
     }
 
     func sessionsInScheduleOrder(for week: WorkoutWeek) -> [WorkoutSession] {
@@ -676,15 +686,18 @@ extension AppState {
     func programPreviewPrescription(
         _ base: WorkoutProgramExerciseTemplate,
         templateID: String,
+        templateVersion: Int,
         sessionIndex: Int,
         exerciseIndex: Int,
+        week: Int = 1,
         method: WorkoutProgressionMethod,
         trainingMaxKilograms: [String: Double]
     ) -> WorkoutExercisePrescription? {
         repository.programPrescription(
             base, sessionID: Self.noWorkoutPlanID, order: exerciseIndex,
-            templateID: templateID, sessionIndex: sessionIndex, exerciseIndex: exerciseIndex,
-            week: 1, method: method, trainingMaxKilograms: trainingMaxKilograms
+            templateID: templateID, templateVersion: templateVersion,
+            sessionIndex: sessionIndex, exerciseIndex: exerciseIndex,
+            week: week, method: method, trainingMaxKilograms: trainingMaxKilograms
         )
     }
 
@@ -757,23 +770,24 @@ extension AppState {
     func updateWorkoutProgramSetup(
         planID: UUID, startDate: Date, scheduledWeekdays: [Int],
         method: WorkoutProgressionMethod, trainingMaxKilograms: [String: Double],
-        flexibleSessionOrder: Bool
+        flexibleSessionOrder: Bool? = nil
     ) -> Bool {
         guard activeWorkout == nil,
-              let index = repository.workoutPlanProgressionSettings.firstIndex(where: { $0.planID == planID }),
-              let template = WorkoutProgramCatalog.template(id: repository.workoutPlanProgressionSettings[index].sourceTemplateID),
+              let index = repository.workoutPlanProgressionSettings.firstIndex(where: { $0.planID == planID }) else { return false }
+        let previousSettings = repository.workoutPlanProgressionSettings[index]
+        guard let template = WorkoutProgramCatalog.template(id: previousSettings.sourceTemplateID, version: previousSettings.sourceTemplateVersion),
               scheduledWeekdays.count == template.sessions.count,
               Set(scheduledWeekdays).count == scheduledWeekdays.count,
               scheduledWeekdays.allSatisfy({ (1...7).contains($0) }),
-              template.availableProgressionMethods.contains(method),
-              method != .percentage || template.requiredTrainingMaxExerciseIDs.allSatisfy({ (trainingMaxKilograms[$0] ?? 0) > 0 }) else { return false }
-        let previousSettings = repository.workoutPlanProgressionSettings[index]
+              template.acceptsProgression(method, trainingMaxKilograms: trainingMaxKilograms) else { return false }
         if previousSettings.method != method || previousSettings.trainingMaxKilograms != trainingMaxKilograms {
             guard programStore.changeProgression(planID: planID, method: method, trainingMaxKilograms: trainingMaxKilograms) else { return false }
         }
-        repository.workoutPlanProgressionSettings[index].startedAt = startDate
+        if startDate != previousSettings.startedAt {
+            repository.workoutPlanProgressionSettings[index].startedAt = Calendar.current.startOfDay(for: startDate)
+        }
         repository.workoutPlanProgressionSettings[index].scheduledWeekdays = scheduledWeekdays
-        _ = programStore.setQueue(planID: planID, enabled: flexibleSessionOrder)
+        if let flexibleSessionOrder { _ = programStore.setQueue(planID: planID, enabled: flexibleSessionOrder) }
         let weekIDs = Set(weeks(for: planID).map(\.id))
         let protectedSessionIDs = protectedWorkoutSessionIDs
         for sessionIndex in repository.workoutSessions.indices {
@@ -857,8 +871,8 @@ extension AppState {
     func duplicateWorkoutSession(_ session: WorkoutSession, day: String) -> Bool {
         guard activeWorkout == nil, let copy = programStore.duplicateSession(session, day: day),
               let week = workoutWeeks.first(where: { $0.id == copy.weekID }) else { return false }
-        if programStore.queueEnabled(planID: week.planID) {
-            _ = programStore.setQueue(planID: week.planID, enabled: true)
+        if let plan = programStore.plan(id: week.planID), plan.queueEnabled {
+            _ = programStore.setQueue(planID: plan.id, enabled: true, allowsAnyOrder: plan.allowsAnyOrder)
         }
         Task { await synchronizeWorkoutPlans() }
         Haptics.success()
@@ -920,7 +934,10 @@ extension AppState {
 
     func duplicateSelectedWorkoutPlan() {
         guard activeWorkout == nil else { return }
-        guard let copy = programStore.duplicatePlan(id: selectedWorkoutPlanID) else { return }
+        guard let copy = programStore.duplicatePlan(id: selectedWorkoutPlanID) else {
+            accountMessage = "This plan can’t be duplicated in this version. Your original plan is unchanged."
+            return
+        }
         _ = selectWorkoutPlan(copy.id)
         Haptics.success()
     }
@@ -961,13 +978,13 @@ extension AppState {
             Haptics.warning()
             return
         }
-        workoutSyncStore.forgetPlan(deletion.deletedPlanID)
-        if selectedWorkoutPlanID == id {
-            selectedWorkoutPlanID = Self.noWorkoutPlanID
-        }
+        let deletesRemotely = isAuthenticated && !isDemoMode
+        workoutSyncStore.forgetPlan(deletion.deletedPlanID, pendingRemoteDeletion: deletesRemotely)
+        selectedWorkoutPlanID = Self.noWorkoutPlanID
         Haptics.warning()
-        if isAuthenticated, !isDemoMode {
-            Task { await workoutSyncStore.deleteRemotePlan(deletion.deletedPlanID) }
+        if deletesRemotely {
+            let ownerID = currentProfile.id
+            Task { await workoutSyncStore.deleteRemotePlan(deletion.deletedPlanID, ownerID: ownerID) }
         }
     }
 

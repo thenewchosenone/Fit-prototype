@@ -3,23 +3,24 @@ import Supabase
 
 final class SupabaseWorkoutSyncService: WorkoutSyncService {
     private let client: SupabaseClient
-    init(client: SupabaseClient) { self.client = client }
+    private let fetch: PostgrestClient.FetchHandler
 
-    func publicWorkoutSummaries(for userID: UUID) async throws -> [PublicWorkoutSummary] {
-        do {
-            let rows: [PublicWorkoutSummaryDTO] = try await client.rpc("get_profile_workout_summaries", params: ["target_user_id": userID])
-                .execute().value
-            return rows.map(\.summary)
-        } catch { throw SupabaseServiceErrorMapper.map(error) }
+    init(
+        client: SupabaseClient,
+        fetch: @escaping PostgrestClient.FetchHandler = { try await URLSession.shared.data(for: $0) }
+    ) {
+        self.client = client
+        self.fetch = fetch
     }
 
-    func plans() async throws -> [WorkoutPlanDocument] {
+    func plans(ownerID: UUID) async throws -> [WorkoutPlanDocument] {
         do {
+            let database = try await client.ownerBoundDatabase(ownerID: ownerID, fetch: fetch)
             let pageSize = 100
             var rows: [WorkoutPlanDocumentDTO] = []
             var lastID: UUID?
             while true {
-                var query = client.from("workout_plan_documents").select()
+                var query = database.from("workout_plan_documents").select().eq("owner_id", value: ownerID)
                 if let lastID { query = query.gt("id", value: lastID) }
                 let page: [WorkoutPlanDocumentDTO] = try await query
                     .order("id")
@@ -30,7 +31,7 @@ final class SupabaseWorkoutSyncService: WorkoutSyncService {
                 lastID = page.last?.id
             }
             return try rows.map { row in
-                guard let document = row.document else {
+                guard row.ownerID == ownerID, let document = row.document else {
                     throw LiftRankServiceError.server("A saved plan could not be read. Try syncing again.")
                 }
                 return document
@@ -38,31 +39,31 @@ final class SupabaseWorkoutSyncService: WorkoutSyncService {
         } catch { throw SupabaseServiceErrorMapper.map(error) }
     }
 
-    func deletedWorkoutPlanIDs() async throws -> Set<UUID> {
+    func publicWorkoutSummaries(for userID: UUID) async throws -> [PublicWorkoutSummary] {
         do {
-            let rows: [WorkoutPlanDeletionDTO] = try await client.from("workout_plan_deletions")
-                .select("plan_id")
+            let rows: [PublicWorkoutSummaryDTO] = try await client.rpc("get_profile_workout_summaries", params: ["target_user_id": userID])
                 .execute().value
-            return Set(rows.map(\.planID))
+            return rows.map(\.summary)
         } catch { throw SupabaseServiceErrorMapper.map(error) }
     }
 
     func savePlan(_ document: WorkoutPlanDocument, expectedRevision: Int) async throws -> WorkoutSyncResult {
         guard !document.isSeededDemoData else { throw LiftRankServiceError.invalidInput("Demo data cannot be synced.") }
         do {
-            let userID = try await client.auth.session.user.id
-            let next = WorkoutPlanDocumentDTO(document: document, ownerID: userID, revision: max(1, expectedRevision + 1))
+            let userID = document.ownerID
+            let database = try await client.ownerBoundDatabase(ownerID: userID, fetch: fetch)
+            let next = WorkoutPlanDocumentDTO(document: document, revision: max(1, expectedRevision + 1))
             if expectedRevision == 0 {
                 do {
-                    let saved: WorkoutPlanDocumentDTO = try await client.from("workout_plan_documents").insert(next).select().single().execute().value
+                    let saved: WorkoutPlanDocumentDTO = try await database.from("workout_plan_documents").insert(next).select().single().execute().value
                     guard let value = saved.document else { throw LiftRankServiceError.server("The saved plan could not be read.") }
                     return .saved(value)
                 } catch let error as PostgrestError where error.code == "23505" {
-                    return try await preserveConflict(document, expectedRevision: expectedRevision, ownerID: userID)
+                    return try await preserveConflict(document, expectedRevision: expectedRevision, database: database)
                 }
             }
 
-            let updated: [WorkoutPlanDocumentDTO] = try await client
+            let updated: [WorkoutPlanDocumentDTO] = try await database
                 .from("workout_plan_documents")
                 .update(next)
                 .eq("owner_id", value: userID)
@@ -72,29 +73,34 @@ final class SupabaseWorkoutSyncService: WorkoutSyncService {
                 .execute()
                 .value
             guard let saved = updated.first?.document else {
-                return try await preserveConflict(document, expectedRevision: expectedRevision, ownerID: userID)
+                return try await preserveConflict(document, expectedRevision: expectedRevision, database: database)
             }
             return .saved(saved)
         } catch let error as LiftRankServiceError { throw error }
         catch { throw SupabaseServiceErrorMapper.map(error) }
     }
 
-    func deletePlan(id: UUID) async throws {
+    func deletePlan(id: UUID, ownerID: UUID) async throws -> Bool {
         do {
-            try await client.rpc("delete_own_workout_plan", params: ["target_plan_id": id]).execute()
-        }
-        catch { throw SupabaseServiceErrorMapper.map(error) }
+            let database = try await client.ownerBoundDatabase(ownerID: ownerID, fetch: fetch)
+            return try await database.rpc("delete_own_workout_plan", params: ["target_plan_id": id]).execute().value
+        } catch { throw SupabaseServiceErrorMapper.map(error) }
+    }
+
+    func workoutPlanDeletionIDs(ownerID: UUID) async throws -> Set<UUID> {
+        try await deletionIDs(ownerID: ownerID, table: "workout_plan_deletions", idColumn: "plan_id")
     }
 
     func deleteDuplicatePlan(_ document: WorkoutPlanDocument) async throws -> Bool {
         do {
-            let userID = try await client.auth.session.user.id
+            let userID = document.ownerID
+            let database = try await client.ownerBoundDatabase(ownerID: userID, fetch: fetch)
             let payload = try JSONDecoder().decode(WorkoutPlanSyncPayload.self, from: document.payload)
-            guard document.ownerID == userID, !payload.plan.isActive,
+            guard !payload.plan.isActive,
                   payload.plan.name.hasSuffix(" (Conflict copy)") else {
                 throw LiftRankServiceError.invalidInput("Only an inactive conflict copy can be cleaned up.")
             }
-            let deleted: [WorkoutPlanDocumentDTO] = try await client.from("workout_plan_documents")
+            let deleted: [WorkoutPlanDocumentDTO] = try await database.from("workout_plan_documents")
                 .delete().eq("owner_id", value: userID).eq("id", value: document.id)
                 .eq("revision", value: document.revision).select().execute().value
             return !deleted.isEmpty
@@ -102,13 +108,14 @@ final class SupabaseWorkoutSyncService: WorkoutSyncService {
         catch { throw SupabaseServiceErrorMapper.map(error) }
     }
 
-    func completedWorkouts(since: Date?) async throws -> [CompletedWorkoutSnapshot] {
+    func completedWorkouts(since: Date?, ownerID: UUID) async throws -> [CompletedWorkoutSnapshot] {
         do {
+            let database = try await client.ownerBoundDatabase(ownerID: ownerID, fetch: fetch)
             let pageSize = 200
             var rows: [CompletedWorkoutSnapshotDTO] = []
             var offset = 0
             while true {
-                var query = client.from("completed_workout_snapshots").select()
+                var query = database.from("completed_workout_snapshots").select().eq("owner_id", value: ownerID)
                 if let since { query = query.gt("completed_at", value: since) }
                 let page: [CompletedWorkoutSnapshotDTO] = try await query
                     .order("completed_at", ascending: true)
@@ -120,7 +127,7 @@ final class SupabaseWorkoutSyncService: WorkoutSyncService {
                 offset += pageSize
             }
             return try rows.map { row in
-                guard let snapshot = row.snapshot else {
+                guard row.ownerID == ownerID, let snapshot = row.snapshot else {
                     throw LiftRankServiceError.server("A saved workout could not be read. Try syncing again.")
                 }
                 return snapshot
@@ -128,41 +135,62 @@ final class SupabaseWorkoutSyncService: WorkoutSyncService {
         } catch { throw SupabaseServiceErrorMapper.map(error) }
     }
 
-    func uploadCompletedWorkout(_ snapshot: CompletedWorkoutSnapshot) async throws {
-        guard !snapshot.isSeededDemoData else { return }
+    func completedWorkoutDeletionIDs(ownerID: UUID) async throws -> Set<UUID> {
+        try await deletionIDs(ownerID: ownerID, table: "completed_workout_deletions", idColumn: "workout_id")
+    }
+
+    private func deletionIDs(ownerID: UUID, table: String, idColumn: String) async throws -> Set<UUID> {
         do {
-            let userID = try await client.auth.session.user.id
-            guard snapshot.ownerID == userID else { throw LiftRankServiceError.sessionExpired }
-            let row = CompletedWorkoutSnapshotDTO(snapshot: snapshot, ownerID: userID)
-            try await client.from("completed_workout_snapshots").upsert(row, onConflict: "owner_id,id").execute()
+            let database = try await client.ownerBoundDatabase(ownerID: ownerID, fetch: fetch)
+            let pageSize = 200
+            var result: Set<UUID> = []
+            var cursor: UUID?
+            while true {
+                var query = database.from(table).select("id:\(idColumn)").eq("owner_id", value: ownerID)
+                if let cursor { query = query.gt(idColumn, value: cursor) }
+                let rows: [DeletionDTO] = try await query.order(idColumn).limit(pageSize).execute().value
+                result.formUnion(rows.map(\.id))
+                guard rows.count == pageSize else { return result }
+                cursor = rows.last?.id
+            }
         } catch { throw SupabaseServiceErrorMapper.map(error) }
     }
 
-    func deleteCompletedWorkout(id: UUID) async throws {
+    func uploadCompletedWorkout(_ snapshot: CompletedWorkoutSnapshot) async throws {
+        guard !snapshot.isSeededDemoData else { return }
         do {
-            let userID = try await client.auth.session.user.id
-            try await client.from("completed_workout_snapshots")
+            let database = try await client.ownerBoundDatabase(ownerID: snapshot.ownerID, fetch: fetch)
+            let row = CompletedWorkoutSnapshotDTO(snapshot: snapshot)
+            try await database.from("completed_workout_snapshots").upsert(row, onConflict: "owner_id,id").execute()
+        } catch { throw SupabaseServiceErrorMapper.map(error) }
+    }
+
+    func deleteCompletedWorkout(id: UUID, ownerID: UUID) async throws {
+        do {
+            let database = try await client.ownerBoundDatabase(ownerID: ownerID, fetch: fetch)
+            try await database.from("completed_workout_snapshots")
                 .delete()
-                .eq("owner_id", value: userID)
+                .eq("owner_id", value: ownerID)
                 .eq("id", value: id)
                 .execute()
         } catch { throw SupabaseServiceErrorMapper.map(error) }
     }
 
-    private func preserveConflict(_ document: WorkoutPlanDocument, expectedRevision: Int, ownerID: UUID) async throws -> WorkoutSyncResult {
-        let serverRow: WorkoutPlanDocumentDTO = try await client.from("workout_plan_documents")
+    private func preserveConflict(_ document: WorkoutPlanDocument, expectedRevision: Int, database: PostgrestClient) async throws -> WorkoutSyncResult {
+        let ownerID = document.ownerID
+        let serverRow: WorkoutPlanDocumentDTO = try await database.from("workout_plan_documents")
             .select().eq("owner_id", value: ownerID).eq("id", value: document.id).single().execute().value
         guard let server = serverRow.document else { throw LiftRankServiceError.server("The server plan could not be read.") }
         let payload = try JSONDecoder().decode(WorkoutPlanSyncPayload.self, from: document.payload)
         let serverPayload = try JSONDecoder().decode(WorkoutPlanSyncPayload.self, from: server.payload)
         if payload.canonicalized == serverPayload.canonicalized { return .saved(server) }
         let localCopy = try document.conflictCopy(expectedRevision: expectedRevision)
-        let copyRow = WorkoutPlanDocumentDTO(document: localCopy, ownerID: ownerID, revision: 1)
+        let copyRow = WorkoutPlanDocumentDTO(document: localCopy, revision: 1)
         let inserted: WorkoutPlanDocumentDTO
         do {
-            inserted = try await client.from("workout_plan_documents").insert(copyRow).select().single().execute().value
+            inserted = try await database.from("workout_plan_documents").insert(copyRow).select().single().execute().value
         } catch let error as PostgrestError where error.code == "23505" {
-            inserted = try await client.from("workout_plan_documents").select()
+            inserted = try await database.from("workout_plan_documents").select()
                 .eq("owner_id", value: ownerID).eq("id", value: localCopy.id).single().execute().value
         }
         guard let savedCopy = inserted.document else { throw LiftRankServiceError.server("The conflict copy could not be read.") }
@@ -188,8 +216,8 @@ private struct WorkoutPlanDocumentDTO: Codable {
         case updatedAt = "updated_at"
     }
 
-    init(document: WorkoutPlanDocument, ownerID: UUID, revision: Int) {
-        id = document.id; self.ownerID = ownerID; self.revision = revision; name = document.name
+    init(document: WorkoutPlanDocument, revision: Int) {
+        id = document.id; ownerID = document.ownerID; self.revision = revision; name = document.name
         payload = document.payload.base64EncodedString(); conflictOfRevision = document.conflictOfRevision
         isConflictCopy = document.isConflictCopy; updatedAt = document.updatedAt
     }
@@ -200,9 +228,8 @@ private struct WorkoutPlanDocumentDTO: Codable {
     }
 }
 
-private struct WorkoutPlanDeletionDTO: Decodable {
-    let planID: UUID
-    enum CodingKeys: String, CodingKey { case planID = "plan_id" }
+private struct DeletionDTO: Decodable {
+    let id: UUID
 }
 
 private struct PublicWorkoutSummaryDTO: Decodable {
@@ -238,8 +265,8 @@ private struct CompletedWorkoutSnapshotDTO: Codable {
         case completedAt = "completed_at"
     }
 
-    init(snapshot: CompletedWorkoutSnapshot, ownerID: UUID) {
-        id = snapshot.id; self.ownerID = ownerID; payload = snapshot.payload.base64EncodedString(); completedAt = snapshot.completedAt
+    init(snapshot: CompletedWorkoutSnapshot) {
+        id = snapshot.id; ownerID = snapshot.ownerID; payload = snapshot.payload.base64EncodedString(); completedAt = snapshot.completedAt
     }
 
     var snapshot: CompletedWorkoutSnapshot? {

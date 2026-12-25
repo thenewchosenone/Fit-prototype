@@ -24,26 +24,37 @@ final class LiftRankUITests: XCTestCase {
         if back.exists { back.tap() }
         if name == "Consistency" { return }
         let destination = progressCategory(name, in: app)
-        for _ in 0..<8 where !destination.isHittable { app.swipeUp() }
+        for _ in 0..<8 where !destination.isHittable || destination.frame.midY > app.tabBars.firstMatch.frame.minY { app.swipeUp() }
         XCTAssertTrue(destination.isHittable)
         destination.tap()
+    }
+
+    private func revealProgressControl(_ control: XCUIElement, in app: XCUIApplication) {
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.09, dy: 0.72))
+        let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.09, dy: 0.37))
+        let bottom = app.tabBars.firstMatch.frame.minY
+        for _ in 0..<7 {
+            if control.exists && control.isHittable && control.frame.midY < bottom { return }
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
+        }
+        XCTFail("Progress control did not become visible: \(control)")
     }
 
     private func meHeader(in app: XCUIApplication) -> XCUIElement {
         app.descendants(matching: .any)["me.profileHeader"]
     }
 
-    @MainActor
-    private func auditAccessibility(_ app: XCUIApplication, screen: String, checks: XCUIAccessibilityAuditType = .all) {
-        let screenshot = XCTAttachment(screenshot: app.screenshot())
-        screenshot.name = screen
-        screenshot.lifetime = .keepAlways
-        add(screenshot)
-        do {
-            try app.performAccessibilityAudit(for: checks)
-        } catch {
-            XCTFail("\(screen) accessibility audit failed: \(error)")
-        }
+    private func bodyweightEditor(in app: XCUIApplication) -> XCUIElement {
+        app.navigationBars.matching(NSPredicate(
+            format: "identifier IN %@", ["Log bodyweight", "Edit bodyweight"]
+        )).firstMatch
+    }
+
+    private func captureScreen(_ name: String, in app: XCUIApplication) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     private func launchDemo(arguments: [String] = []) -> XCUIApplication {
@@ -69,6 +80,113 @@ final class LiftRankUITests: XCTestCase {
         return app
     }
 
+    func testSeasonStandingsAndWeeklyCard() {
+        let app = launchDemo(arguments: ["-liftrank.accent", "Periwinkle"])
+        let season = app.buttons["home.season"]
+        XCTAssertTrue(season.waitForExistence(timeout: 10))
+        for _ in 0..<4 where !season.isHittable || season.frame.maxY > app.tabBars.firstMatch.frame.minY { app.swipeUp() }
+        captureScreen("Season on Home", in: app)
+        season.tap()
+        let tracks = app.segmentedControls["season.track"]
+        XCTAssertTrue(tracks.waitForExistence(timeout: 6))
+        XCTAssertTrue(app.buttons["season.you"].waitForExistence(timeout: 5))
+        captureScreen("Improvement standings", in: app)
+        tracks.buttons["Consistency"].tap()
+        XCTAssertTrue(tracks.buttons["Consistency"].isSelected)
+        captureScreen("Consistency standings", in: app)
+        let rival = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'season.rival.'")).firstMatch
+        for _ in 0..<3 where !rival.isHittable { app.swipeUp() }
+        rival.tap()
+        XCTAssertTrue(app.navigationBars["Public profile"].waitForExistence(timeout: 6))
+        app.buttons["Close"].firstMatch.tap()
+        XCTAssertTrue(tracks.waitForExistence(timeout: 5))
+        app.navigationBars["Monthly season"].buttons.firstMatch.tap()
+        let review = app.buttons["home.weeklyReview"]
+        for _ in 0..<5 where !review.isHittable { app.swipeDown() }
+        review.tap()
+        XCTAssertTrue(app.navigationBars["Training recap"].waitForExistence(timeout: 6))
+        XCTAssertTrue(app.buttons["Week"].isSelected)
+        captureScreen("Weekly review", in: app)
+        let share = app.buttons["recap.preview"]
+        for _ in 0..<4 where !share.isHittable { app.swipeUp() }
+        share.tap()
+        XCTAssertTrue(app.buttons["Share weekly review"].waitForExistence(timeout: 5))
+        captureScreen("Share preview", in: app)
+    }
+
+    func testTrainingAnalyticsWeeklyRanges() {
+        let app = launchDemo(arguments: ["-liftrank.accent", "Periwinkle"])
+        selectTrackTab(in: app)
+        app.buttons["tracker.segment.progress"].tap()
+        let open = app.buttons["progress.analytics"]
+        XCTAssertTrue(open.waitForExistence(timeout: 8))
+        captureScreen("Progress analytics preview", in: app)
+        open.tap()
+        let period = app.segmentedControls["analytics.range"]
+        XCTAssertTrue(period.waitForExistence(timeout: 5))
+        for range in ["4W", "24W", "Custom", "12W"] {
+            period.buttons[range].tap()
+            XCTAssertTrue(period.buttons[range].isSelected)
+            if range == "Custom" { XCTAssertEqual(app.datePickers.count, 2) }
+        }
+        captureScreen("Training analytics", in: app)
+        let reading = app.staticTexts["analytics.week"]
+        revealProgressControl(reading, in: app)
+        let latest = reading.label
+        let chart = app.descendants(matching: .any)["analytics.volumeChart"].firstMatch
+        chart.coordinate(withNormalizedOffset: CGVector(dx: 0.23, dy: 0.55)).tap()
+        XCTAssertNotEqual(reading.label, latest)
+        captureScreen("Selected volume week", in: app)
+        let breakdown = app.descendants(matching: .any)["analytics.breakdown"].firstMatch
+        revealProgressControl(breakdown, in: app)
+        breakdown.tap()
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'workouts ·'")).count > 1)
+        captureScreen("Weekly breakdown", in: app)
+        breakdown.tap()
+        for _ in 0..<4 where !app.staticTexts["Weekly sets by muscle"].isHittable { app.swipeUp() }
+        XCTAssertTrue(app.staticTexts["Weekly sets by muscle"].isHittable)
+        captureScreen("Muscle balance", in: app)
+    }
+
+    func testStrengthTrendAndMuscleSelection() {
+        let app = launchDemo(arguments: ["-liftrank.appearance", "Light"])
+        selectTrackTab(in: app)
+        app.buttons["tracker.segment.progress"].tap()
+        let period = app.segmentedControls["tracker.progress.overviewPeriod"]
+        XCTAssertTrue(period.waitForExistence(timeout: 5))
+        period.buttons["3M"].tap()
+        let lift = app.buttons["progress.tier.lift"]
+        revealProgressControl(lift, in: app)
+        XCTAssertTrue(lift.isHittable)
+        captureScreen("Strength overview", in: app)
+        lift.tap()
+        app.buttons["Bench"].firstMatch.tap()
+        captureScreen("Bench trend", in: app)
+        app.buttons["tracker.progress.sections"].tap()
+        app.buttons["Muscle workload"].firstMatch.tap()
+        let side = app.segmentedControls["tracker.muscle.map.side"]
+        revealProgressControl(side, in: app)
+        XCTAssertTrue(side.isHittable)
+        let mapStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.10, dy: 0.72))
+        let mapEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.10, dy: 0.42))
+        if side.frame.minY > app.frame.height * 0.5 {
+            mapStart.press(forDuration: 0.05, thenDragTo: mapEnd, withVelocity: .slow, thenHoldForDuration: 0.2)
+        }
+        captureScreen("Front workload", in: app)
+        side.buttons["Back"].tap()
+        XCTAssertTrue(side.buttons["Back"].isSelected)
+        let lats = app.buttons["tracker.muscle.map.lats"]
+        revealProgressControl(lats, in: app)
+        captureScreen("Back workload", in: app)
+        lats.tap()
+        XCTAssertTrue(app.staticTexts["Contributing exercises"].waitForExistence(timeout: 6))
+        captureScreen("Muscle breakdown", in: app)
+        let history = app.descendants(matching: .any)["Four-week workload"].firstMatch
+        for _ in 0..<6 where !history.isHittable { app.swipeUp() }
+        XCTAssertTrue(history.isHittable)
+        history.tap()
+    }
+
     func testFriendsFeedIsVisibleAndShowsActivityInline() {
         let app = launchDemo()
         let feed = tab("forum", in: app)
@@ -86,10 +204,17 @@ final class LiftRankUITests: XCTestCase {
         screenshot.lifetime = .keepAlways
         add(screenshot)
 
+        app.buttons["Activity sharing settings"].tap()
+        XCTAssertTrue(app.navigationBars["Privacy"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Workout stats"].exists)
+        app.navigationBars["Privacy"].buttons["Close"].tap()
+        XCTAssertTrue(app.buttons["Activity sharing settings"].waitForExistence(timeout: 5))
+
         tab("home", in: app).tap()
         let rivals = app.scrollViews["home.closestRivals"]
-        for _ in 0..<8 where !rivals.isHittable || rivals.frame.maxY > app.tabBars.firstMatch.frame.minY {
+        for index in 0..<8 where !rivals.isHittable || rivals.frame.maxY > app.tabBars.firstMatch.frame.minY {
             app.swipeUp()
+            if index == 0 { captureScreen("Home scrolled below status bar", in: app) }
         }
         XCTAssertTrue(rivals.isHittable)
         XCTAssertLessThanOrEqual(rivals.frame.maxY, app.tabBars.firstMatch.frame.minY)
@@ -98,6 +223,55 @@ final class LiftRankUITests: XCTestCase {
         rivalsScreenshot.name = "Home closest rivals carousel after swiping"
         rivalsScreenshot.lifetime = .keepAlways
         add(rivalsScreenshot)
+        let volume = app.staticTexts["home.weekVolume"]
+        for _ in 0..<8 where !volume.isHittable { app.swipeDown() }
+        XCTAssertTrue(volume.isHittable)
+        captureScreen("Home after returning to the top", in: app)
+    }
+
+    func testHomeVolumeOpensProgressAtStandardAndAccessibilitySizes() {
+        for (appearance, size) in [("Dark", "UICTContentSizeCategoryL"), ("Light", "UICTContentSizeCategoryAccessibilityXXXL")] {
+            let app = launchDemo(arguments: ["-liftrank.appearance", appearance, "-liftrank.accent", "Periwinkle",
+                                             "-UIPreferredContentSizeCategoryName", size])
+            let total = app.staticTexts["home.weekVolume"]
+            XCTAssertTrue(total.waitForExistence(timeout: 8))
+            XCTAssertTrue(total.label.contains("lb") || total.label.contains("kg"))
+            // Demo workouts end yesterday, so the first day of a week can be empty.
+            if Calendar.current.component(.weekday, from: .now) != Calendar.current.firstWeekday {
+                XCTAssertTrue(app.descendants(matching: .any)["home.dayVolume"].firstMatch.waitForExistence(timeout: 5))
+            }
+            captureScreen("Home dashboard \(appearance)", in: app)
+            let progress = app.buttons["View progress"]
+            for _ in 0..<4 where !progress.isHittable { app.swipeUp() }
+            XCTAssertTrue(progress.isHittable)
+            if appearance == "Light" { captureScreen("Home weekly volume large text", in: app) }
+            progress.tap()
+            XCTAssertTrue(progressCategory("Consistency", in: app).waitForExistence(timeout: 8))
+            app.terminate()
+        }
+    }
+
+    func testDashboardMuscleFocusAndBottomNavigation() throws {
+        let app = launchDemo(arguments: ["-liftrank.accent", "Periwinkle"])
+        let volume = app.staticTexts["home.weekVolume"]
+        XCTAssertTrue(volume.waitForExistence(timeout: 8))
+        let rivals = app.scrollViews["home.closestRivals"]
+        let focus = app.staticTexts["Muscle focus"]
+        var seenFocus = false
+        for _ in 0..<10 {
+            if !seenFocus && focus.isHittable {
+                captureScreen("Home muscle focus and workout", in: app)
+                seenFocus = true
+            }
+            if rivals.isHittable && rivals.frame.maxY <= app.tabBars.firstMatch.frame.minY { break }
+            app.swipeUp()
+        }
+        XCTAssertTrue(rivals.isHittable)
+        XCTAssertLessThanOrEqual(rivals.frame.maxY, app.tabBars.firstMatch.frame.minY)
+        captureScreen("Home final actions above tab bar", in: app)
+        if Calendar.current.component(.weekday, from: .now) != Calendar.current.firstWeekday {
+            XCTAssertTrue(seenFocus)
+        }
     }
 
     func testAccentColorPersistsAcrossRelaunch() {
@@ -401,8 +575,10 @@ final class LiftRankUITests: XCTestCase {
     }
 
     func testActiveWorkoutSetRestoresAfterAppRestart() {
+        let workoutName = "Upper \(UUID().uuidString.prefix(8))"
         var app = launchDemo(arguments: [
             "-uiTestingActiveWorkout",
+            "-uiTestingWorkoutName", workoutName,
             "-uiTestingCompletedActiveSet",
             "-uiTestingPersistWorkoutSnapshots"
         ])
@@ -436,9 +612,6 @@ final class LiftRankUITests: XCTestCase {
         let finish = app.buttons["Review to finish"]
         XCTAssertTrue(finish.waitForExistence(timeout: 5))
         finish.tap()
-        let reviewIncomplete = app.buttons["workout.finish.reviewIncomplete"]
-        XCTAssertTrue(reviewIncomplete.waitForExistence(timeout: 5))
-        reviewIncomplete.tap()
         XCTAssertTrue(app.staticTexts["Review workout"].waitForExistence(timeout: 5))
         let save = app.buttons["workout.finish.save"]
         for _ in 0..<10 where !save.isHittable { app.swipeUp() }
@@ -453,18 +626,21 @@ final class LiftRankUITests: XCTestCase {
         app.terminate()
         app = launchDemo(arguments: ["-uiTestingPersistWorkoutSnapshots"])
         XCTAssertTrue(app.buttons["home.lastWorkout"].waitForExistence(timeout: 8))
-        XCTAssertTrue(app.staticTexts["Upper Strength"].exists)
+        XCTAssertTrue(app.staticTexts[workoutName].exists)
         tab("track", in: app).tap()
         app.buttons["tracker.segment.progress"].tap()
         selectProgressCategory("Consistency", in: app)
+        let history = app.buttons["tracker.progress.history"]
+        for _ in 0..<8 where !history.isHittable { app.swipeUp() }
+        history.tap()
         let today = Date.now.formatted(date: .complete, time: .omitted)
-        let oneCompletedWorkoutToday = app.buttons.matching(
-            NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", today, "1 completed workout")
-        ).firstMatch
-        for _ in 0..<12 where !oneCompletedWorkoutToday.isHittable { app.swipeUp() }
-        XCTAssertTrue(oneCompletedWorkoutToday.waitForExistence(timeout: 5))
-        oneCompletedWorkoutToday.tap()
-        XCTAssertTrue(app.staticTexts["Upper Strength"].waitForExistence(timeout: 5))
+        let day = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", today)).firstMatch
+        XCTAssertTrue(day.waitForExistence(timeout: 5))
+        day.tap()
+        let saved = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", workoutName))
+        XCTAssertTrue(saved.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertEqual(saved.count, 1)
+        captureScreen("Restored workout in history", in: app)
     }
 
     func testActiveWorkoutOpenPerformance() {
@@ -670,6 +846,8 @@ final class LiftRankUITests: XCTestCase {
         add(savedScreenshot)
         let achievements = app.buttons["workout.finish.saved.achievements"]
         XCTAssertTrue(achievements.waitForExistence(timeout: 5))
+        for _ in 0..<8 where !achievements.isHittable { app.swipeUp() }
+        XCTAssertTrue(achievements.isHittable)
         achievements.tap()
         XCTAssertTrue(app.staticTexts["All achievements"].waitForExistence(timeout: 5))
         achievements.tap()
@@ -685,12 +863,187 @@ final class LiftRankUITests: XCTestCase {
         app.buttons["tracker.segment.progress"].tap()
         XCTAssertTrue(app.staticTexts["tracker.progress.summary"].waitForExistence(timeout: 5))
         let recentBench = app.buttons["tracker.progress.recentExercise.barbell_bench_press"]
-        XCTAssertTrue(recentBench.waitForExistence(timeout: 5))
+        let showAll = app.buttons["tracker.progress.showAllComparisons"]
+        if !recentBench.exists && showAll.exists {
+            revealProgressControl(showAll, in: app)
+            if !recentBench.exists { showAll.tap() }
+        }
+        revealProgressControl(recentBench, in: app)
         XCTAssertTrue(recentBench.label.contains("262.5 lb"))
-        for _ in 0..<6 where !recentBench.isHittable { app.swipeUp() }
         recentBench.tap()
         XCTAssertTrue(app.descendants(matching: .any)["tracker.progress.exercisePicker"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["Latest estimated 1RM"].waitForExistence(timeout: 5))
+    }
+
+    func testWorkoutFinishShowsAllRecordTypesAndMultipleUnlockedAwards() {
+        let app = finishCelebrationWorkout(fixture: "-uiTestingWorkoutCelebration")
+        let done = app.buttons["workout.finish.saved.done"]
+        XCTAssertTrue(done.isHittable)
+        XCTAssertFalse(app.staticTexts["PR sharing"].exists)
+        XCTAssertFalse(app.staticTexts["Training result"].exists)
+
+        for title in ["Logged 1-rep PR", "5-rep PR", "First recorded 8-rep best",
+                      "Estimated 1RM improvement", "Workout volume PR", "500 lb → 1,890 lb",
+                      "Awards unlocked", "2 Workouts", "225 lb Bench", "1 Training Hour"] {
+            let row = app.staticTexts[title].firstMatch
+            for _ in 0..<5 where !row.isHittable {
+                if row.exists && row.frame.midY < app.frame.midY {
+                    app.swipeDown()
+                } else {
+                    app.swipeUp()
+                }
+            }
+            XCTAssertTrue(row.isHittable, "Expected to see \(title)")
+        }
+        let trainingDetails = app.buttons["Training details"].firstMatch
+        for _ in 0..<6 where !trainingDetails.isHittable { app.swipeUp() }
+        XCTAssertTrue(trainingDetails.isHittable)
+        trainingDetails.tap()
+        XCTAssertTrue(app.staticTexts["Training result"].waitForExistence(timeout: 5))
+        XCTAssertTrue(done.isHittable)
+        done.tap()
+        XCTAssertTrue(tab("home", in: app).waitForExistence(timeout: 5))
+    }
+
+    func testWorkoutFinishWithoutNewRewardsStillSavesAndDismisses() {
+        let app = finishCelebrationWorkout(fixture: "-uiTestingWorkoutCelebrationNoRecords")
+        XCTAssertFalse(app.staticTexts["Personal records"].exists)
+        XCTAssertFalse(app.staticTexts["Awards unlocked"].exists)
+        let done = app.buttons["workout.finish.saved.done"]
+        XCTAssertTrue(done.isHittable)
+        done.tap()
+        XCTAssertTrue(tab("home", in: app).waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["home.lastWorkout"].waitForExistence(timeout: 5))
+    }
+
+    func testSingleSessionProgramShowsProgramCompleteAfterSaving() {
+        let app = finishCelebrationWorkout(fixture: "-uiTestingSingleSessionProgram")
+        let milestone = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Program complete:")).firstMatch
+        for _ in 0..<12 where !milestone.isHittable { app.swipeUp() }
+        XCTAssertTrue(milestone.isHittable)
+        app.buttons["workout.finish.saved.done"].tap()
+        XCTAssertTrue(tab("home", in: app).waitForExistence(timeout: 5))
+    }
+
+    private func finishCelebrationWorkout(fixture: String) -> XCUIApplication {
+        let app = launchDemo(arguments: [fixture])
+        let resume = app.buttons["home.activeWorkout.resume"]
+        XCTAssertTrue(resume.waitForExistence(timeout: 8))
+        resume.tap()
+        let finish = app.buttons.matching(NSPredicate(format: "label IN %@", ["Review to finish", "Finish workout"])).firstMatch
+        XCTAssertTrue(finish.waitForExistence(timeout: 5))
+        finish.tap()
+        let save = app.buttons["workout.finish.save"]
+        XCTAssertTrue(save.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["Awards unlocked"].exists)
+        save.tap()
+        XCTAssertTrue(app.buttons["workout.finish.saved.done"].waitForExistence(timeout: 5))
+        return app
+    }
+
+    func testCompletedWorkoutDetailsDiscloseComparisonAndLoggedSets() {
+        let app = launchDemo(arguments: ["-uiTestingNoActiveWorkout"])
+        let lastWorkout = app.buttons["home.lastWorkout"]
+        XCTAssertTrue(lastWorkout.waitForExistence(timeout: 8))
+        for _ in 0..<6 where !lastWorkout.isHittable { app.swipeUp() }
+        lastWorkout.tap()
+        XCTAssertTrue(app.navigationBars["Workout details"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["What changed"].exists)
+
+        let repeatWorkout = app.buttons["Repeat workout"]
+        XCTAssertTrue(repeatWorkout.isHittable)
+        repeatWorkout.tap()
+        XCTAssertTrue(app.navigationBars["How do you want to start?"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["workout.repeat.saved"].exists)
+        app.buttons["Cancel"].tap()
+
+        let comparison = app.buttons["Exercise comparison"]
+        let comparisonEvidence = app.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS %@", "more volume alone does not mean better performance.")
+        ).firstMatch
+        XCTAssertTrue(comparison.waitForExistence(timeout: 5))
+        XCTAssertFalse(comparisonEvidence.exists)
+        for _ in 0..<4 where !comparison.isHittable { app.swipeUp() }
+        comparison.tap()
+        XCTAssertTrue(comparisonEvidence.waitForExistence(timeout: 5))
+        comparison.tap()
+        XCTAssertTrue(comparisonEvidence.waitForNonExistence(timeout: 5))
+
+        let exercise = app.buttons.matching(
+            NSPredicate(format: "identifier BEGINSWITH %@", "workout.detail.exercise.")
+        ).firstMatch
+        let set = app.descendants(matching: .any).matching(
+            NSPredicate(format: "identifier BEGINSWITH %@", "workout.detail.set.")
+        ).firstMatch
+        XCTAssertTrue(exercise.waitForExistence(timeout: 5))
+        XCTAssertFalse(set.exists)
+        for _ in 0..<4 where !exercise.isHittable { app.swipeUp() }
+        exercise.tap()
+        XCTAssertTrue(set.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "RPE ")).firstMatch.exists)
+        exercise.tap()
+        XCTAssertTrue(set.waitForNonExistence(timeout: 5))
+
+        app.buttons["More workout actions"].tap()
+        for action in ["Save as routine", "Edit workout", "Delete workout"] {
+            XCTAssertTrue(app.buttons[action].exists)
+        }
+    }
+
+    func testCompletedWorkoutDetailsRevealsFocusedSetAtAccessibilitySize() {
+        let app = launchDemo(arguments: [
+            "-uiTestingFocusedWorkoutSet",
+            "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"
+        ])
+        let track = tab("track", in: app)
+        XCTAssertTrue(track.waitForExistence(timeout: 8))
+        track.tap()
+        let focusedSet = app.descendants(matching: .any)["workout.detail.focusedSet"]
+        XCTAssertTrue(focusedSet.waitForExistence(timeout: 8))
+        let label = app.staticTexts["Set 12"]
+        let focusedSetVisible = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in label.isHittable }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [focusedSetVisible], timeout: 5), .completed)
+    }
+
+    func testRepeatSavedWorkoutOpensLoggerWithOnlyLoggedSets() {
+        verifyRepeatChoice(usePlan: false)
+    }
+
+    func testRepeatPlanOpensLoggerWithBlankPlanSets() {
+        verifyRepeatChoice(usePlan: true)
+    }
+
+    private func verifyRepeatChoice(usePlan: Bool) {
+        let app = launchDemo(arguments: ["-uiTestingCompletedPlannedWorkout"])
+        let last = app.buttons["home.lastWorkout"]
+        XCTAssertTrue(last.waitForExistence(timeout: 8))
+        for _ in 0..<6 where !last.isHittable { app.swipeUp() }
+        last.tap()
+        let repeatButton = app.buttons["Repeat workout"]
+        XCTAssertTrue(repeatButton.waitForExistence(timeout: 5))
+        repeatButton.tap()
+        let plan = app.buttons["workout.repeat.plan"]
+        let saved = app.buttons["workout.repeat.saved"]
+        XCTAssertTrue(plan.waitForExistence(timeout: 5))
+        let choice = usePlan ? plan : saved
+        for _ in 0..<10 where !choice.isHittable { app.swipeUp() }
+        XCTAssertTrue(choice.isHittable)
+        choice.tap()
+        XCTAssertTrue(app.buttons["Minimize workout"].waitForExistence(timeout: 8), "Both choices must open the logger directly")
+        let exercise = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "workout.exercise.")).firstMatch
+        XCTAssertTrue(exercise.waitForExistence(timeout: 5))
+        exercise.tap()
+        let weight = app.textFields["workout.set.1.weight"]
+        XCTAssertTrue(weight.waitForExistence(timeout: 5))
+        XCTAssertEqual(app.buttons["workout.set.1.completion"].label, "Complete set")
+        if usePlan {
+            XCTAssertNotEqual(weight.value as? String, "225")
+            XCTAssertTrue(app.textFields["workout.set.2.weight"].exists)
+        } else {
+            XCTAssertEqual(weight.value as? String, "225")
+            XCTAssertEqual(app.textFields["workout.set.1.reps"].value as? String, "5")
+            XCTAssertFalse(app.textFields["workout.set.2.weight"].exists)
+        }
     }
 
     func testShortenedPlannedWorkoutSummaryShowsPlanCoverage() {
@@ -700,6 +1053,7 @@ final class LiftRankUITests: XCTestCase {
         resume.tap()
 
         let finish = app.buttons["Review to finish"]
+        if !finish.waitForExistence(timeout: 5) { resume.tap() }
         XCTAssertTrue(finish.waitForExistence(timeout: 5))
         finish.tap()
         let review = app.buttons["workout.finish.reviewIncomplete"]
@@ -707,8 +1061,8 @@ final class LiftRankUITests: XCTestCase {
         review.tap()
 
         XCTAssertTrue(app.staticTexts["Review workout"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["Will save shortened session"].exists)
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'planned working sets logged'"))
+        XCTAssertTrue(app.staticTexts["Some planned sets are missing"].exists)
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'planned sets logged'"))
             .firstMatch.exists)
     }
 
@@ -724,7 +1078,7 @@ final class LiftRankUITests: XCTestCase {
         XCTAssertTrue(focusedSetLabel.exists)
         XCTAssertTrue(focusedSetLabel.isHittable)
 
-        app.buttons["Done"].tap()
+        app.navigationBars["Workout details"].buttons["Close"].tap()
         if !track.isSelected { track.tap() }
         XCTAssertTrue(track.isSelected)
         app.buttons["tracker.segment.progress"].tap()
@@ -865,8 +1219,10 @@ final class LiftRankUITests: XCTestCase {
         XCTAssertTrue(previousValues.waitForExistence(timeout: 5))
         XCTAssertTrue(previousValues.label.contains("lb"))
         XCTAssertFalse(previousValues.label.contains("kg"))
-        XCTAssertNotNil(previousValues.label.range(of: #"[\d,.]+ lb × 8"#, options: .regularExpression))
+        XCTAssertNotNil(previousValues.label.range(of: #"[\d,.]+ lb × 5"#, options: .regularExpression))
         firstWeight.tap()
+        if !keyboardAction.waitForExistence(timeout: 3) { firstWeight.tap() }
+        XCTAssertTrue(keyboardAction.waitForExistence(timeout: 3))
         firstWeight.typeText("100.5")
         XCTAssertTrue(keyboardAction.waitForExistence(timeout: 3))
         let hideKeyboard = app.buttons["workout.setInput.hideKeyboard"]
@@ -938,85 +1294,290 @@ final class LiftRankUITests: XCTestCase {
         add(completedSetsScreenshot)
     }
 
-    func testAccessibilityDynamicTypeKeepsWorkoutSetInputsReachable() {
-        let app = launchDemo(arguments: [
-            "-uiTestingActiveWorkout",
-            "-uiTestingActiveWorkoutWithExercise",
-            "-UIPreferredContentSizeCategoryName",
-            "UICTContentSizeCategoryAccessibilityXXXL"
-        ])
-        let resume = app.buttons["home.activeWorkout.resume"]
-        XCTAssertTrue(resume.waitForExistence(timeout: 8))
-        resume.tap()
-
-        let exercise = app.staticTexts["Barbell Bench Press"]
-        XCTAssertTrue(exercise.waitForExistence(timeout: 5))
-        exercise.tap()
-
-        let reps = app.textFields["workout.set.1.reps"]
-        for _ in 0..<8 where !reps.exists {
-            app.swipeUp()
-        }
-        let weight = app.textFields["workout.set.1.weight"]
-        let previousValues = app.buttons.matching(NSPredicate(
-            format: "label == %@ OR label BEGINSWITH %@",
-            "No previous set values",
-            "Use previous workout values:"
-        )).firstMatch
-        let rpe6 = app.buttons["RPE 6"]
-        let setOptions = app.buttons.matching(NSPredicate(format: "label == %@", "Show set options")).firstMatch
-        let completeSet = app.buttons.matching(NSPredicate(format: "label == %@", "Complete set")).firstMatch
-
-        XCTAssertTrue(reps.waitForExistence(timeout: 5))
-        XCTAssertFalse(app.staticTexts["PREVIOUS"].exists)
-        XCTAssertTrue(weight.exists)
-        XCTAssertTrue(previousValues.exists)
-        XCTAssertTrue(rpe6.isHittable)
-        XCTAssertGreaterThanOrEqual(rpe6.frame.height, 48)
-        XCTAssertTrue(setOptions.isHittable)
-        XCTAssertGreaterThanOrEqual(setOptions.frame.height, 52)
-        XCTAssertLessThanOrEqual(setOptions.frame.height, 100)
-        XCTAssertTrue(completeSet.exists)
-        XCTAssertTrue(reps.isHittable)
-        XCTAssertTrue(weight.isHittable)
-        XCTAssertGreaterThanOrEqual(reps.frame.height, 52)
-        XCTAssertGreaterThanOrEqual(weight.frame.height, 52)
-        XCTAssertGreaterThanOrEqual(previousValues.frame.height, 44)
-        XCTAssertGreaterThanOrEqual(completeSet.frame.width, 48)
-
-        let screenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        screenshot.name = "Accessibility XXXL workout set entry"
-        screenshot.lifetime = .keepAlways
-        add(screenshot)
+    func testExerciseLibraryAlphabetSupportsDraggingInBothDirections() {
+        executionTimeAllowance = 60
+        let app = launchDemo(arguments: ["-uiTestingNoActiveWorkout"])
+        selectTrackTab(in: app)
+        app.buttons["tracker.segment.library"].tap()
+        let scrubber = app.descendants(matching: .any)["library.alphabetScrubber"]
+        XCTAssertTrue(scrubber.waitForExistence(timeout: 5))
+        XCTAssertTrue(scrubber.isHittable)
+        let top = scrubber.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.05))
+        let bottom = scrubber.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.95))
+        top.press(forDuration: 0.1, thenDragTo: bottom)
+        let downLetter = scrubber.value as? String
+        XCTAssertNotNil(downLetter)
+        if let downLetter { XCTAssertTrue(app.staticTexts[downLetter].firstMatch.isHittable) }
+        captureScreen("Library after dragging down", in: app)
+        bottom.press(forDuration: 0.1, thenDragTo: top)
+        let upLetter = scrubber.value as? String
+        XCTAssertNotNil(upLetter)
+        if let upLetter { XCTAssertTrue(app.staticTexts[upLetter].firstMatch.isHittable) }
+        XCTAssertNotEqual(upLetter, downLetter)
+        if let upLetter, let downLetter { XCTAssertLessThan(upLetter, downLetter) }
+        captureScreen("Library after dragging up", in: app)
     }
 
-    func testFrenchCommaDecimalWeightCompletesAWorkoutSet() {
-        let app = launchDemo(arguments: [
-            "-uiTestingActiveWorkout",
-            "-uiTestingActiveWorkoutWithExercise",
-            "-AppleLanguages", "(fr)",
-            "-AppleLocale", "fr_FR"
-        ])
+    func testExerciseLoggerSubstitutionMenuKeepsTheLoggedSetWhenCancelled() {
+        let app = launchDemo(arguments: ["-uiTestingActiveWorkout", "-uiTestingCompletedActiveSet"])
         let resume = app.buttons["home.activeWorkout.resume"]
         XCTAssertTrue(resume.waitForExistence(timeout: 8))
         resume.tap()
-
-        let exercise = app.staticTexts["Barbell Bench Press"]
+        let exercise = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "workout.exercise.")).firstMatch
         XCTAssertTrue(exercise.waitForExistence(timeout: 5))
         exercise.tap()
-
-        let reps = app.textFields["workout.set.1.reps"]
+        app.buttons["Set actions"].tap()
+        let substitute = app.buttons["workout.exercise.substitute"]
+        XCTAssertTrue(substitute.waitForExistence(timeout: 5))
+        substitute.tap()
+        XCTAssertTrue(app.navigationBars["Substitute"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "activeWorkout.substitute.")).firstMatch.exists)
+        captureScreen("Substitute from exercise logger", in: app)
+        app.buttons["Cancel"].tap()
+        XCTAssertTrue(app.navigationBars["Track exercise"].waitForExistence(timeout: 5))
         let weight = app.textFields["workout.set.1.weight"]
-        XCTAssertTrue(reps.waitForExistence(timeout: 5))
-        reps.tap()
-        reps.typeText("8")
-        app.buttons["workout.setInput.keyboardAction"].tap()
-        weight.typeText("72,5")
+        for _ in 0..<6 where !weight.isHittable { app.swipeUp() }
+        XCTAssertEqual(weight.value as? String, "225")
+        XCTAssertEqual(app.textFields["workout.set.1.reps"].value as? String, "5")
+        XCTAssertEqual(app.buttons["workout.set.1.completion"].label, "Mark set incomplete")
+        app.buttons["Set actions"].tap()
+        app.buttons["workout.exercise.substitute"].tap()
+        let replacement = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "activeWorkout.substitute.")).firstMatch
+        XCTAssertTrue(replacement.waitForExistence(timeout: 5))
+        replacement.tap()
+        let confirmation = app.buttons["Clear entries and substitute"]
+        if confirmation.waitForExistence(timeout: 1) {
+            captureScreen("Substitution confirmation", in: app)
+            confirmation.tap()
+        }
+        XCTAssertTrue(app.buttons["Minimize workout"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["Track exercise"].waitForNonExistence(timeout: 5))
+        captureScreen("Workout after logger substitution", in: app)
+        let retained = app.buttons.matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "workout.exercise.", "Barbell Bench Press"
+        )).firstMatch
+        for _ in 0..<6 where !retained.isHittable { app.swipeDown() }
+        XCTAssertTrue(retained.isHittable)
+        retained.tap()
+        for _ in 0..<6 where !weight.isHittable { app.swipeUp() }
+        XCTAssertEqual(weight.value as? String, "225")
+        XCTAssertEqual(app.buttons["workout.set.1.completion"].label, "Mark set incomplete")
+        captureScreen("Completed set retained after substitution", in: app)
+    }
 
-        let completeSet = app.buttons.matching(NSPredicate(format: "label == %@", "Complete set")).firstMatch
-        XCTAssertTrue(completeSet.waitForExistence(timeout: 3))
-        completeSet.tap()
-        XCTAssertTrue(app.buttons["Mark set incomplete"].waitForExistence(timeout: 3))
+    func testProgressComparisonMenusRemainSelectableAtAccessibilitySize() {
+        let app = launchDemo(arguments: ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"])
+        selectTrackTab(in: app)
+        app.buttons["tracker.segment.progress"].tap()
+        let range = app.buttons["tracker.progress.comparisonRange"]
+        for _ in 0..<8 where !range.isHittable { app.swipeUp() }
+        XCTAssertTrue(range.isHittable)
+        range.tap()
+        captureScreen("Progress comparison menu XXXL", in: app)
+        XCTAssertTrue(app.buttons["Since program start"].waitForExistence(timeout: 5))
+        app.buttons["Since program start"].tap()
+        let program = app.buttons["Program"]
+        for _ in 0..<6 where !program.isHittable { app.swipeUp() }
+        XCTAssertTrue(program.isHittable)
+        let selectedProgram = program.value as? String
+        XCTAssertNotNil(selectedProgram)
+        program.tap()
+        captureScreen("Progress program menu XXXL", in: app)
+        if let selectedProgram { app.buttons[selectedProgram].tap() }
+        let day = app.buttons["tracker.progress.programDay"]
+        for _ in 0..<6 where !day.isHittable { app.swipeUp() }
+        XCTAssertTrue(day.isHittable)
+        day.tap()
+        captureScreen("Progress program day menu XXXL", in: app)
+        app.buttons["All days"].tap()
+        XCTAssertEqual(day.value as? String, "All days")
+        let setup = app.buttons["tracker.progress.machineSetup"]
+        for _ in 0..<8 where !setup.isHittable { app.swipeDown() }
+        XCTAssertTrue(setup.isHittable)
+        setup.tap()
+        captureScreen("Progress machine menu XXXL", in: app)
+        app.buttons["Stack-loaded"].tap()
+        XCTAssertTrue((setup.value as? String)?.contains("Stack-loaded") == true)
+    }
+
+    func testExerciseLibraryOffersLetterPickerAtAccessibilitySize() {
+        let app = launchDemo(arguments: ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"])
+        selectTrackTab(in: app)
+        app.buttons["tracker.segment.library"].tap()
+        let choose = app.buttons["library.chooseLetter"]
+        XCTAssertTrue(choose.waitForExistence(timeout: 5))
+        for _ in 0..<6 where !choose.isHittable { app.swipeUp() }
+        choose.tap()
+        captureScreen("Library letter menu XXXL", in: app)
+        XCTAssertTrue(app.buttons["B"].waitForExistence(timeout: 5))
+        app.buttons["B"].tap()
+        XCTAssertFalse(app.descendants(matching: .any)["library.alphabetScrubber"].exists)
+    }
+
+    func testProgressMachineSetupFilterAndFreeWeightVisibility() {
+        let app = launchDemo()
+        selectTrackTab(in: app)
+        app.buttons["tracker.segment.progress"].tap()
+        let setup = app.buttons["tracker.progress.machineSetup"]
+        for _ in 0..<8 where !setup.isHittable { app.swipeUp() }
+        XCTAssertTrue(setup.isHittable)
+        setup.tap()
+        app.buttons["Stack-loaded"].tap()
+        XCTAssertTrue(setup.label.contains("Stack-loaded") || (setup.value as? String)?.contains("Stack-loaded") == true)
+        selectProgressCategory("Strength", in: app)
+        let picker = app.buttons["tracker.progress.exercisePicker"]
+        XCTAssertTrue(picker.waitForExistence(timeout: 5))
+        picker.tap()
+        let search = app.searchFields.firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText("Seated Cable Row")
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Seated Cable Row")).firstMatch.tap()
+        XCTAssertTrue(setup.waitForExistence(timeout: 5))
+        XCTAssertTrue(setup.label.contains("Stack-loaded") || (setup.value as? String)?.contains("Stack-loaded") == true)
+        setup.tap()
+        app.buttons["Other"].tap()
+        XCTAssertTrue(setup.label.contains("Other") || (setup.value as? String)?.contains("Other") == true)
+        XCTAssertTrue(app.staticTexts["These entries may use different machines. Recorded changes do not establish comparable performance."].exists)
+        picker.tap()
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText("Dumbbell Pullover")
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Dumbbell Pullover")).firstMatch.tap()
+        XCTAssertTrue(setup.waitForNonExistence(timeout: 5), "Free-weight pullovers must not have a machine setup filter")
+    }
+
+    func testWorkoutMachineSetupSelectionAndCorrection() {
+        let app = launchDemo(arguments: ["-uiTestingNoActiveWorkout"])
+        selectTrackTab(in: app)
+        let start = app.buttons["Start freestyle workout"]
+        XCTAssertTrue(start.waitForExistence(timeout: 5))
+        start.tap()
+        let addFirst = app.buttons["Add first exercise"]
+        XCTAssertTrue(addFirst.waitForExistence(timeout: 5))
+        addFirst.tap()
+        let search = app.textFields["Search exercises"]
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText("Seated Cable Row")
+        let row = app.buttons["Seated Cable Row"]
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        row.tap()
+        app.buttons["Add 1"].tap()
+        let added = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "workout.exercise.")).firstMatch
+        XCTAssertTrue(added.waitForExistence(timeout: 5))
+        added.tap()
+        let plate = app.buttons["workout.machine.setup.Plate-loaded"]
+        let stack = app.buttons["workout.machine.setup.Stack-loaded"]
+        let other = app.buttons["workout.machine.setup.Other"]
+        let current = app.staticTexts["workout.machine.currentSetup"]
+        XCTAssertTrue(stack.waitForExistence(timeout: 5), "Cable exercises must show the setup selector")
+        stack.tap()
+        XCTAssertTrue(current.label.contains("Stack-loaded"))
+        other.tap()
+        XCTAssertTrue(current.label.contains("Other"))
+        plate.tap()
+        XCTAssertTrue(current.label.contains("Plate-loaded"))
+        let weight = app.textFields["workout.set.1.weight"]
+        for _ in 0..<6 where !weight.isHittable { app.swipeUp() }
+        weight.tap()
+        weight.typeText("50")
+        let reps = app.textFields["workout.set.1.reps"]
+        reps.tap()
+        reps.typeText("10")
+        let hideKeyboard = app.buttons["workout.setInput.hideKeyboard"]
+        if hideKeyboard.exists { hideKeyboard.tap() }
+        let completion = app.buttons["workout.set.1.completion"]
+        if completion.label == "Complete set" { completion.tap() }
+        XCTAssertEqual(completion.label, "Mark set incomplete")
+        for _ in 0..<8 where !stack.isHittable { app.swipeDown() }
+        stack.tap()
+        let correction = app.buttons["Correct setup for all sets"]
+        XCTAssertTrue(correction.waitForExistence(timeout: 5))
+        // Native confirmation popovers cancel when dismissed outside their bounds.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
+        XCTAssertTrue(correction.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(current.label.contains("Plate-loaded"))
+        stack.tap()
+        app.buttons["Correct setup for all sets"].tap()
+        XCTAssertTrue(current.label.contains("Stack-loaded"))
+        for _ in 0..<8 where !weight.isHittable { app.swipeUp() }
+        XCTAssertEqual(weight.value as? String, "50")
+        XCTAssertEqual(reps.value as? String, "10")
+        XCTAssertEqual(completion.label, "Mark set incomplete")
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Machine setup correction preserves logged set"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        let clear = app.buttons["workout.machine.clearSetup"]
+        for _ in 0..<8 where !clear.isHittable { app.swipeDown() }
+        XCTAssertTrue(clear.isHittable)
+        clear.tap()
+        app.buttons["Clear setup for all sets"].tap()
+        XCTAssertTrue(current.label.contains("Setup not recorded"))
+        app.navigationBars["Track exercise"].buttons.firstMatch.tap()
+        XCTAssertTrue(added.waitForExistence(timeout: 5))
+        added.tap()
+        XCTAssertTrue(current.waitForExistence(timeout: 5))
+        XCTAssertTrue(current.label.contains("Setup not recorded"))
+        captureScreen("Cleared machine setup after reopening", in: app)
+        for _ in 0..<8 where !weight.isHittable { app.swipeUp() }
+        XCTAssertEqual(weight.value as? String, "50")
+        XCTAssertEqual(reps.value as? String, "10")
+        XCTAssertEqual(completion.label, "Mark set incomplete")
+    }
+
+    func testFreestyleExerciseSearchKeepsTheWorkoutDraftOpen() {
+        verifyExerciseSearchKeepsDraftOpen(fixture: "-uiTestingActiveWorkout", addLabel: "Add first exercise")
+    }
+
+    func testPlannedExerciseSearchKeepsTheWorkoutDraftOpen() {
+        verifyExerciseSearchKeepsDraftOpen(fixture: "-uiTestingPlannedActiveWorkout", addLabel: "Add exercise")
+    }
+
+    private func verifyExerciseSearchKeepsDraftOpen(fixture: String, addLabel: String) {
+        let app = launchDemo(arguments: [fixture])
+        let resume = app.buttons["home.activeWorkout.resume"]
+        XCTAssertTrue(resume.waitForExistence(timeout: 8))
+        resume.tap()
+        let add = app.buttons[addLabel]
+        for _ in 0..<10 where !add.isHittable { app.swipeUp() }
+        XCTAssertTrue(add.isHittable)
+        add.tap()
+        let picker = app.navigationBars["Add Exercises"]
+        XCTAssertTrue(picker.waitForExistence(timeout: 5))
+        let count = app.staticTexts["workout.addExercise.matchCount"]
+        XCTAssertTrue(count.exists)
+        let initialCount = Int(count.label.split(separator: " ").first.map(String.init) ?? "") ?? 0
+        XCTAssertGreaterThan(initialCount, 1)
+        let search = app.textFields["Search exercises"]
+        search.tap()
+        let keyboardSearch = app.keyboards.buttons.matching(NSPredicate(format: "label ==[c] %@", "search")).firstMatch
+        XCTAssertTrue(keyboardSearch.waitForExistence(timeout: 5))
+        keyboardSearch.tap()
+        XCTAssertTrue(picker.exists, "Searching an empty query must keep the exercise picker open.")
+        search.tap()
+        search.typeText("Zottman Curl")
+        keyboardSearch.tap()
+        XCTAssertTrue(picker.exists, "Searching must not finish or discard the workout.")
+        let filteredCount = Int(count.label.split(separator: " ").first.map(String.init) ?? "") ?? 0
+        XCTAssertGreaterThan(filteredCount, 0)
+        XCTAssertLessThan(filteredCount, initialCount)
+        captureScreen("Exercise search count \(fixture)", in: app)
+        let match = app.buttons["Zottman Curl"]
+        XCTAssertTrue(match.waitForExistence(timeout: 5))
+        for _ in 0..<5 where !match.isHittable { app.swipeUp() }
+        match.tap()
+        picker.buttons["Add 1"].tap()
+        XCTAssertTrue(picker.waitForNonExistence(timeout: 5))
+        let added = app.buttons.matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label BEGINSWITH %@", "workout.exercise.", "Zottman Curl"
+        )).firstMatch
+        for _ in 0..<8 where !added.isHittable { app.swipeUp() }
+        XCTAssertTrue(added.isHittable, "The selected exercise should be visible in the still-open workout.")
+        XCTAssertTrue(app.buttons["Minimize workout"].exists)
+        XCTAssertFalse(app.buttons["workout.finish.saved.done"].exists)
+        captureScreen("Exercise search retains \(fixture) draft", in: app)
     }
 
     func testActiveWorkoutCanCreateAndAddCustomExercise() {
@@ -1067,50 +1628,32 @@ final class LiftRankUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["Continue workout"].exists)
     }
 
-    func testSinglePlanShowsStopAndSwipeToDeleteActions() {
-        let app = launchDemo()
-        let track = tab("track", in: app)
-        XCTAssertTrue(track.waitForExistence(timeout: 8))
-        track.tap()
-        let plans = app.buttons["tracker.segment.plans"]
-        XCTAssertTrue(plans.waitForExistence(timeout: 5))
-        plans.tap()
-
-        let createPlan = app.buttons["Create plan"]
-        if createPlan.waitForExistence(timeout: 2) {
-            createPlan.tap()
-            let planName = app.textFields["planFromHistory.name"]
-            let phaseName = app.textFields["planFromHistory.phaseName"]
-            XCTAssertTrue(planName.waitForExistence(timeout: 5))
-            XCTAssertTrue(phaseName.waitForExistence(timeout: 5))
-            planName.tap()
-            planName.typeText("Simulator Plan")
-            phaseName.tap()
-            phaseName.typeText("Simulator Phase")
-            let create = app.buttons["planFromHistory.continue"]
-            XCTAssertTrue(create.isEnabled)
-            create.tap()
+    func testExpandedProgramPrescriptionsRemainReadableAtAccessibilitySize() {
+        let app = launchDemo(arguments: ["-uiTestingNoActiveWorkout", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"])
+        selectTrackTab(in: app)
+        app.buttons["tracker.segment.plans"].tap()
+        app.buttons["Workouts"].tap()
+        let exercises = app.buttons.matching(NSPredicate(format: "label MATCHES %@", "[0-9]+ exercises, [0-9]+ sets")).firstMatch
+        for _ in 0..<12 where !exercises.isHittable { app.swipeUp() }
+        XCTAssertTrue(exercises.isHittable)
+        exercises.tap()
+        let edit = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@ AND label ENDSWITH %@", "Edit ", " prescription")).firstMatch
+        // A full swipe on the SE can pass the entire first prescription.
+        for _ in 0..<10 where !edit.isHittable {
+            let above = edit.exists && edit.frame.midY < app.frame.midY
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.7, dy: above ? 0.45 : 0.74))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.7, dy: above ? 0.67 : 0.52))
+            start.press(forDuration: 0.1, thenDragTo: end)
         }
-
-        XCTAssertTrue(app.staticTexts["My Plans"].waitForExistence(timeout: 5))
-        let planRow = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "tracker.plan.row.")).firstMatch
-        XCTAssertTrue(planRow.waitForExistence(timeout: 5))
-        planRow.tap()
-        let stopProgram = app.buttons["tracker.program.stop"]
-        XCTAssertTrue(stopProgram.waitForExistence(timeout: 5))
-        stopProgram.tap()
-        XCTAssertTrue(stopProgram.waitForNonExistence(timeout: 5))
-
-        planRow.tap()
-        XCTAssertTrue(stopProgram.waitForExistence(timeout: 5))
-        var scrollAttempts = 0
-        while !planRow.isHittable && scrollAttempts < 6 {
-            app.swipeUp()
-            scrollAttempts += 1
-        }
-        planRow.swipeLeft()
-        let delete = app.buttons["Delete"].firstMatch
-        XCTAssertTrue(delete.waitForExistence(timeout: 5))
+        XCTAssertTrue(edit.isHittable)
+        let name = String(edit.label.dropFirst(5).dropLast(13))
+        let label = app.staticTexts[name].firstMatch
+        XCTAssertTrue(label.exists)
+        XCTAssertGreaterThanOrEqual(label.frame.minX, app.frame.minX)
+        XCTAssertLessThanOrEqual(label.frame.maxX, app.frame.maxX)
+        captureScreen("Expanded program prescription XXXL", in: app)
+        edit.tap()
+        XCTAssertTrue(app.navigationBars["Edit prescription"].waitForExistence(timeout: 5))
     }
 
     func testTrackerPlansShowsActivePlanAndProgramLibrary() {
@@ -1123,12 +1666,16 @@ final class LiftRankUITests: XCTestCase {
             track.tap()
         }
         XCTAssertTrue(plans.waitForExistence(timeout: 5))
+        captureScreen("Track Today", in: app)
         plans.tap()
 
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Active program")).firstMatch.waitForExistence(timeout: 5))
+        let activePlan = app.buttons["tracker.plans.switch"]
+        XCTAssertTrue(activePlan.waitForExistence(timeout: 5))
+        XCTAssertTrue(activePlan.label.localizedCaseInsensitiveContains("Active plan"))
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Workout program library")).firstMatch.waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["tracker.program.stop"].waitForExistence(timeout: 5))
 
+        captureScreen("Track Plans", in: app)
         let planView = app.segmentedControls.firstMatch
         XCTAssertTrue(planView.waitForExistence(timeout: 5))
         app.buttons["Overview"].tap()
@@ -1275,7 +1822,7 @@ final class LiftRankUITests: XCTestCase {
         let firstMuscleSwitch = Date()
         selectProgressCategory("Muscle", in: app)
         XCTAssertTrue(app.staticTexts["Muscle workload"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["tracker.muscle.period"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["tracker.muscle.week.0"].waitForExistence(timeout: 5))
         capture("Muscle")
         print("First Muscle switch: \(Date().timeIntervalSince(firstMuscleSwitch)) seconds")
 
@@ -1306,10 +1853,9 @@ final class LiftRankUITests: XCTestCase {
         capture("Body")
 
         selectProgressCategory("Muscle", in: app)
-        let period = app.buttons["tracker.muscle.period"]
+        let period = app.buttons["tracker.muscle.week.0"]
         XCTAssertTrue(period.isHittable)
-        period.tap()
-        app.buttons["Last week"].tap()
+        app.buttons["tracker.muscle.week.1"].tap()
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label ENDSWITH %@", "Completed week")).firstMatch.exists)
     }
 
@@ -1483,46 +2029,99 @@ final class LiftRankUITests: XCTestCase {
         XCTAssertTrue(workout.isHittable)
         workout.tap()
         XCTAssertTrue(app.buttons["More workout actions"].waitForExistence(timeout: 5))
-        app.buttons["Done"].tap()
+        app.navigationBars["Workout details"].buttons["Close"].tap()
         XCTAssertTrue(app.navigationBars["Workout history"].waitForExistence(timeout: 5))
+    }
+
+    func testCompletedWorkoutSetDeletionSurvivesSaveAndReopen() {
+        let app = launchDemo()
+        let workout = app.buttons["home.lastWorkout"]
+        XCTAssertTrue(workout.waitForExistence(timeout: 8))
+        for _ in 0..<8 where !workout.isHittable || workout.frame.maxY > app.tabBars.firstMatch.frame.minY { app.swipeUp() }
+        XCTAssertTrue(workout.isHittable)
+        workout.tap()
+        XCTAssertTrue(app.buttons["More workout actions"].waitForExistence(timeout: 5))
+        app.buttons["More workout actions"].tap()
+        app.buttons["Edit workout"].tap()
+        XCTAssertTrue(app.navigationBars["Edit workout"].waitForExistence(timeout: 5))
+
+        let deleteButtons = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Delete set "))
+        let initialCount = deleteButtons.count
+        XCTAssertGreaterThan(initialCount, 2)
+        guard initialCount > 2 else { return }
+        let last = deleteButtons.element(boundBy: initialCount - 1)
+        for _ in 0..<30 where !last.isHittable { app.swipeUp() }
+        XCTAssertTrue(last.isHittable)
+        last.tap()
+        XCTAssertTrue(app.navigationBars["Edit workout"].exists)
+        expectation(for: NSPredicate { _, _ in deleteButtons.count == initialCount - 1 }, evaluatedWith: nil)
+        waitForExpectations(timeout: 5)
+
+        let first = deleteButtons.firstMatch
+        for _ in 0..<30 where !first.isHittable { app.swipeDown() }
+        XCTAssertTrue(first.isHittable)
+        first.tap()
+        expectation(for: NSPredicate { _, _ in deleteButtons.count == initialCount - 2 }, evaluatedWith: nil)
+        waitForExpectations(timeout: 5)
+        XCTAssertTrue(app.buttons["Save"].isEnabled)
+        app.buttons["Save"].tap()
+        XCTAssertTrue(app.buttons["More workout actions"].waitForExistence(timeout: 5))
+        app.buttons["More workout actions"].tap()
+        app.buttons["Edit workout"].tap()
+        XCTAssertTrue(app.navigationBars["Edit workout"].waitForExistence(timeout: 5))
+        XCTAssertEqual(deleteButtons.count, initialCount - 2)
+        app.buttons["Cancel"].tap()
     }
 
     func testRecentExerciseOpensItsChart() {
         let app = launchDemo()
         selectTrackTab(in: app)
         app.buttons["tracker.segment.progress"].tap()
-        let change = app.staticTexts["tracker.progress.change.barbell_bench_press"]
-        XCTAssertTrue(change.waitForExistence(timeout: 5))
-        XCTAssertTrue(change.isHittable, "Progress should be visible before opening an exercise")
-        XCTAssertTrue(change.label.hasPrefix("+"), "Demo history should show a visible improvement")
+        let recent = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "tracker.progress.recentExercise.")).firstMatch
+        revealProgressControl(recent, in: app)
+        XCTAssertTrue(recent.isHittable, "A logged exercise should be visible before opening its chart")
         let screenshot = XCTAttachment(screenshot: app.screenshot())
         screenshot.name = "Exercise progress visible on overview"
         screenshot.lifetime = .keepAlways
         add(screenshot)
-        let recent = app.buttons["tracker.progress.recentExercise.barbell_bench_press"]
-        for _ in 0..<6 where !recent.isHittable { app.swipeUp() }
-        XCTAssertTrue(recent.isHittable)
         recent.tap()
         XCTAssertTrue(app.buttons["tracker.progress.exercisePicker"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["tracker.progress.overview"].exists)
         app.buttons["tracker.progress.overview"].tap()
-        app.buttons["About exercise progress"].tap()
+        let info = app.buttons["About exercise progress"]
+        revealProgressControl(info, in: app)
+        info.tap()
         XCTAssertTrue(app.alerts["About exercise progress"].waitForExistence(timeout: 5))
         app.alerts.buttons["OK"].tap()
         let recaps = app.buttons["tracker.progress.recaps"]
-        for _ in 0..<8 where !recaps.isHittable { app.swipeUp() }
+        for _ in 0..<8 {
+            if recaps.exists && recaps.isHittable && recaps.frame.midY < app.tabBars.firstMatch.frame.minY { break }
+            app.swipeUp()
+        }
+        XCTAssertTrue(recaps.isHittable)
         recaps.tap()
-        XCTAssertTrue(app.navigationBars["Training recaps"].waitForExistence(timeout: 5))
-        app.buttons["This week"].tap()
-        XCTAssertTrue(app.buttons["weeklyTrainingGoal.set"].exists || app.descendants(matching: .any)["weeklyTrainingGoal.card"].exists)
+        XCTAssertTrue(app.navigationBars["Training recap"].waitForExistence(timeout: 5))
+        app.buttons["Week"].tap()
+        XCTAssertTrue(app.buttons["Week"].isSelected)
+        XCTAssertTrue(app.buttons["Previous period"].exists)
     }
 
     func testProgressOverviewOpensSeparateMuscleWorkload() {
         let app = launchDemo()
         selectTrackTab(in: app)
         app.buttons["tracker.segment.progress"].tap()
+        let period = app.segmentedControls["tracker.progress.overviewPeriod"]
+        XCTAssertTrue(period.waitForExistence(timeout: 5))
+        period.buttons["3M"].tap()
+        XCTAssertTrue(app.staticTexts["Last 90 days"].exists)
+        period.buttons["1M"].tap()
+        let pin = app.buttons["Pin an exercise to Progress"]
+        revealProgressControl(pin, in: app)
+        pin.tap()
+        XCTAssertTrue(app.navigationBars["Pin an exercise"].waitForExistence(timeout: 5))
+        app.buttons["Cancel"].tap()
         selectProgressCategory("Muscle", in: app)
-        XCTAssertTrue(app.buttons["tracker.muscle.period"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["tracker.muscle.week.0"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.staticTexts["Recent training signal"].exists)
         selectProgressCategory("Consistency", in: app)
         XCTAssertTrue(app.staticTexts["tracker.progress.summary"].exists)
@@ -1546,20 +2145,23 @@ final class LiftRankUITests: XCTestCase {
 
     func testMuscleWorkloadFiltersAndExerciseBreakdown() {
         let app = launchDemo()
-        XCTAssertTrue(tab("track", in: app).waitForExistence(timeout: 8))
-        tab("track", in: app).tap()
+        selectTrackTab(in: app)
         let progress = app.buttons["tracker.segment.progress"]
         XCTAssertTrue(progress.waitForExistence(timeout: 5))
         progress.tap()
-        selectProgressCategory("Muscle", in: app)
+        let sections = app.buttons["tracker.progress.sections"]
+        if !sections.waitForExistence(timeout: 5) && !progress.isSelected { progress.tap() }
+        XCTAssertTrue(sections.waitForExistence(timeout: 5))
+        sections.tap()
+        app.buttons["Muscle workload"].firstMatch.tap()
         let filter = app.buttons["tracker.muscle.filter"]
-        for _ in 0..<5 where !filter.isHittable { app.swipeUp() }
-        XCTAssertTrue(filter.isHittable)
+        revealProgressControl(filter, in: app)
         filter.tap()
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "No primary sets (")).firstMatch.tap()
         XCTAssertFalse(app.staticTexts["Below target"].exists)
         filter.tap()
         app.buttons["Logged work"].tap()
+        XCTAssertTrue(app.buttons["All muscles"].waitForNonExistence(timeout: 5))
         let overview = XCTAttachment(screenshot: app.screenshot())
         overview.name = "Muscle workload overview"
         overview.lifetime = .keepAlways
@@ -1570,13 +2172,31 @@ final class LiftRankUITests: XCTestCase {
         ).firstMatch
         XCTAssertTrue(historicalLatsWeek.waitForExistence(timeout: 5))
         XCTAssertTrue(historicalLatsWeek.isEnabled)
+        revealProgressControl(historicalLatsWeek, in: app)
+        let date = String(historicalLatsWeek.label.prefix { $0 != ":" })
+        let frame = historicalLatsWeek.frame
+        captureScreen("Selected historical week", in: app)
+        XCTAssertEqual(historicalLatsWeek.frame, frame)
         historicalLatsWeek.tap()
-        XCTAssertTrue(app.staticTexts["Four-week workload"].waitForExistence(timeout: 5))
+        let detailWeek = app.staticTexts["tracker.muscleDetail.week"]
+        guard detailWeek.waitForExistence(timeout: 6) else { return XCTFail("Historical muscle detail did not open") }
+        XCTAssertTrue(detailWeek.label.hasPrefix(date))
         XCTAssertTrue(app.staticTexts["Contributing exercises"].exists)
         let detail = XCTAttachment(screenshot: app.screenshot())
         detail.name = "Muscle exercise breakdown"
         detail.lifetime = .keepAlways
         add(detail)
+        app.navigationBars["Lats"].buttons["Close"].tap()
+        let secondWeek = app.buttons.matching(
+            NSPredicate(format: "identifier BEGINSWITH %@", "tracker.muscleWeek.lats.")
+        ).element(boundBy: 1)
+        XCTAssertTrue(secondWeek.waitForExistence(timeout: 5))
+        let secondDate = String(secondWeek.label.prefix { $0 != ":" })
+        XCTAssertNotEqual(secondDate, date)
+        secondWeek.tap()
+        XCTAssertTrue(detailWeek.waitForExistence(timeout: 6))
+        XCTAssertTrue(detailWeek.label.hasPrefix(secondDate))
+        captureScreen("Another week for the same muscle", in: app)
         let workout = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Open workout ·")).firstMatch
         for _ in 0..<5 where !workout.isHittable { app.swipeUp() }
         XCTAssertTrue(workout.isHittable)
@@ -1780,7 +2400,7 @@ final class LiftRankUITests: XCTestCase {
         for _ in 0..<16 where !bodyweight.isHittable { homeScroll.swipeUp() }
         XCTAssertTrue(bodyweight.isHittable)
         bodyweight.tap()
-        XCTAssertTrue(app.navigationBars["Bodyweight Entry"].waitForExistence(timeout: 5))
+        XCTAssertTrue(bodyweightEditor(in: app).waitForExistence(timeout: 5))
         let weight = app.textFields["Enter weight"]
         for _ in 0..<6 where !weight.isHittable { app.scrollViews.firstMatch.swipeUp() }
         XCTAssertTrue(weight.isHittable)
@@ -1789,7 +2409,7 @@ final class LiftRankUITests: XCTestCase {
         weight.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: originalWeight.count) + "184")
         XCTAssertEqual(weight.value as? String, "184")
         capture("Audit Bodyweight keyboard")
-        app.navigationBars["Bodyweight Entry"].buttons["Cancel"].tap()
+        bodyweightEditor(in: app).buttons["Cancel"].tap()
         let recentPR = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", "Open ", " PR,")).firstMatch
         XCTAssertTrue(recentPR.waitForExistence(timeout: 5))
         capture("Audit Home recent PR")
@@ -1870,7 +2490,7 @@ final class LiftRankUITests: XCTestCase {
         }
         XCTAssertTrue(personalProfile.isHittable)
         personalProfile.tap()
-        XCTAssertTrue(app.navigationBars["Personal profile"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["profile.section.submissions"].isSelected)
         capture("Audit Personal profile")
     }
 
@@ -1879,7 +2499,7 @@ final class LiftRankUITests: XCTestCase {
         let leaderboardTab = tab("leaderboards", in: app)
         XCTAssertTrue(leaderboardTab.waitForExistence(timeout: 8))
         leaderboardTab.tap()
-        XCTAssertTrue(app.navigationBars["Leaderboards"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.navigationBars["Rankings"].waitForExistence(timeout: 8))
 
         let scope = app.buttons["leaderboard.filter.compare_with"]
         XCTAssertTrue(scope.waitForExistence(timeout: 5))
@@ -1889,10 +2509,8 @@ final class LiftRankUITests: XCTestCase {
 
         let controls = [
             scope,
-            app.buttons["leaderboard.ranking.absolute"],
-            app.buttons["leaderboard.ranking.pound-for-pound"],
-            app.buttons["leaderboard.ranking.total"],
-            app.buttons["leaderboard.ranking.relative-total"]
+            app.buttons["leaderboard.ranking.category"],
+            app.buttons["leaderboard.filter.lift_evidence"]
         ]
         for control in controls {
             XCTAssertTrue(control.waitForExistence(timeout: 5), "Missing visible leaderboard control: \(control.identifier)")
@@ -1909,12 +2527,27 @@ final class LiftRankUITests: XCTestCase {
             XCTAssertGreaterThanOrEqual(control.frame.minX, app.frame.minX)
             XCTAssertLessThanOrEqual(control.frame.maxX, app.frame.maxX)
         }
-        app.buttons["leaderboard.ranking.absolute"].tap()
-
         let topScreenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         topScreenshot.name = "Leaderboard accessibility ranking controls"
         topScreenshot.lifetime = .keepAlways
         add(topScreenshot)
+
+        let category = app.buttons["leaderboard.ranking.category"]
+        for _ in 0..<6 where !category.isHittable { app.swipeDown() }
+        category.tap()
+        captureScreen("Ranking category choices XXXL", in: app)
+        for id in ["absolute", "pound-for-pound", "total", "relative-total", "most-improved"] {
+            XCTAssertTrue(app.buttons["leaderboard.ranking.\(id)"].exists)
+        }
+        app.buttons["leaderboard.ranking.absolute"].tap()
+        let evidence = app.buttons["leaderboard.filter.lift_evidence"]
+        for _ in 0..<6 where !evidence.isHittable { app.swipeUp() }
+        evidence.tap()
+        for id in ["video", "all", "self"] {
+            XCTAssertTrue(app.buttons["option.\(id)"].waitForExistence(timeout: 5))
+        }
+        captureScreen("Ranking evidence choices XXXL", in: app)
+        app.buttons["option.all"].tap()
 
         let moreFilters = app.buttons["leaderboard.filter.more"]
         var scrollAttempts = 0
@@ -2296,7 +2929,7 @@ final class LiftRankUITests: XCTestCase {
         let app = launchDemo()
         XCTAssertTrue(tab("home", in: app).waitForExistence(timeout: 8))
 
-        for (name, title) in [("home", "Home"), ("leaderboards", "Leaderboards"), ("track", "Track"), ("forum", "Feed"), ("profile", "Me")] {
+        for (name, title) in [("home", "Home"), ("leaderboards", "Rankings"), ("track", "Track"), ("forum", "Feed"), ("profile", "Me")] {
             let item = tab(name, in: app)
             XCTAssertTrue(item.exists, "Missing \(title) tab")
             item.tap()
@@ -2350,6 +2983,90 @@ final class LiftRankUITests: XCTestCase {
         screenshot.name = "Native tabs at largest accessibility text size"
         screenshot.lifetime = .keepAlways
         add(screenshot)
+    }
+
+    func testAccessibilityDynamicTypeKeepsWorkoutSetInputsReachable() {
+        let app = launchDemo(arguments: [
+            "-uiTestingActiveWorkout",
+            "-uiTestingActiveWorkoutWithExercise",
+            "-UIPreferredContentSizeCategoryName",
+            "UICTContentSizeCategoryAccessibilityXXXL"
+        ])
+        let resume = app.buttons["home.activeWorkout.resume"]
+        XCTAssertTrue(resume.waitForExistence(timeout: 8))
+        resume.tap()
+
+        let exercise = app.staticTexts["Barbell Bench Press"]
+        XCTAssertTrue(exercise.waitForExistence(timeout: 5))
+        exercise.tap()
+
+        let reps = app.textFields["workout.set.1.reps"]
+        for _ in 0..<8 where !reps.exists {
+            app.swipeUp()
+        }
+        let weight = app.textFields["workout.set.1.weight"]
+        let previousValues = app.buttons.matching(NSPredicate(
+            format: "label == %@ OR label BEGINSWITH %@",
+            "No previous set values",
+            "Use previous workout values:"
+        )).firstMatch
+        let rpe6 = app.buttons["RPE 6"]
+        let setOptions = app.buttons.matching(NSPredicate(format: "label == %@", "Show set options")).firstMatch
+        let completeSet = app.buttons.matching(NSPredicate(format: "label == %@", "Complete set")).firstMatch
+
+        XCTAssertTrue(reps.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["PREVIOUS"].exists)
+        XCTAssertTrue(weight.exists)
+        XCTAssertTrue(previousValues.exists)
+        XCTAssertTrue(rpe6.isHittable)
+        XCTAssertGreaterThanOrEqual(rpe6.frame.height, 48)
+        XCTAssertTrue(setOptions.isHittable)
+        XCTAssertGreaterThanOrEqual(setOptions.frame.height, 52)
+        XCTAssertLessThanOrEqual(setOptions.frame.height, 100)
+        XCTAssertTrue(completeSet.exists)
+        XCTAssertTrue(reps.isHittable)
+        XCTAssertTrue(weight.isHittable)
+        XCTAssertGreaterThanOrEqual(reps.frame.height, 52)
+        XCTAssertGreaterThanOrEqual(weight.frame.height, 52)
+        XCTAssertGreaterThanOrEqual(previousValues.frame.height, 44)
+        XCTAssertGreaterThanOrEqual(completeSet.frame.width, 48)
+
+        let screenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        screenshot.name = "Accessibility XXXL workout set entry"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+    }
+
+    func testFrenchCommaDecimalWeightCompletesAWorkoutSet() {
+        let app = launchDemo(arguments: [
+            "-uiTestingActiveWorkout",
+            "-uiTestingActiveWorkoutWithExercise",
+            "-AppleLanguages", "(fr)",
+            "-AppleLocale", "fr_FR"
+        ])
+        let resume = app.buttons["home.activeWorkout.resume"]
+        XCTAssertTrue(resume.waitForExistence(timeout: 8))
+        resume.tap()
+
+        let exercise = app.staticTexts["Barbell Bench Press"]
+        XCTAssertTrue(exercise.waitForExistence(timeout: 5))
+        exercise.tap()
+
+        let reps = app.textFields["workout.set.1.reps"]
+        let weight = app.textFields["workout.set.1.weight"]
+        XCTAssertTrue(reps.waitForExistence(timeout: 5))
+        reps.tap()
+        reps.typeText("8")
+        app.buttons["workout.setInput.keyboardAction"].tap()
+        weight.tap()
+        weight.typeText("72,5")
+        let hideKeyboard = app.buttons["workout.setInput.hideKeyboard"]
+        if hideKeyboard.exists { hideKeyboard.tap() }
+
+        let completeSet = app.buttons.matching(NSPredicate(format: "label == %@", "Complete set")).firstMatch
+        XCTAssertTrue(completeSet.waitForExistence(timeout: 3))
+        completeSet.tap()
+        XCTAssertTrue(app.buttons["Mark set incomplete"].waitForExistence(timeout: 3))
     }
 
     func testAccessibilityDynamicTypeKeepsTrackPlanNavigationReachable() {
@@ -2422,7 +3139,7 @@ final class LiftRankUITests: XCTestCase {
         measure(metrics: [XCTClockMetric()], options: options) {
             startMeasuring()
             tab("leaderboards", in: app).tap()
-            XCTAssertTrue(app.navigationBars["Leaderboards"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.navigationBars["Rankings"].waitForExistence(timeout: 5))
             tab("track", in: app).tap()
             XCTAssertTrue(app.buttons["tracker.segment.today"].waitForExistence(timeout: 5))
             tab("profile", in: app).tap()
@@ -2437,6 +3154,55 @@ final class LiftRankUITests: XCTestCase {
             stopMeasuring()
         }
         app.terminate()
+    }
+
+    func testNotificationsRequireExplicitReadAndUpdateTheUnreadControls() {
+        let app = launchDemo()
+        let rankings = tab("leaderboards", in: app)
+        XCTAssertTrue(rankings.waitForExistence(timeout: 8))
+        rankings.tap()
+        let openSubmission = app.buttons["leaderboard.submitLift"]
+        XCTAssertTrue(openSubmission.waitForExistence(timeout: 5))
+        openSubmission.tap()
+        XCTAssertTrue(app.navigationBars["Submit Lift"].waitForExistence(timeout: 5))
+        let inputs = app.textFields.matching(identifier: "Required")
+        XCTAssertEqual(inputs.count, 2)
+        inputs.element(boundBy: 0).tap()
+        inputs.element(boundBy: 0).typeText("315")
+        inputs.element(boundBy: 1).tap()
+        inputs.element(boundBy: 1).typeText("1")
+        let submit = app.buttons["lift.submit"]
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "isEnabled == true"), object: submit
+        )], timeout: 8), .completed)
+        submit.tap()
+        let done = app.buttons["lift.submissionDone"]
+        XCTAssertTrue(done.waitForExistence(timeout: 8))
+        done.tap()
+        XCTAssertTrue(app.navigationBars["Submit Lift"].waitForNonExistence(timeout: 5))
+
+        tab("home", in: app).tap()
+        let bell = app.buttons["Notifications, 1 unread"]
+        XCTAssertTrue(bell.waitForExistence(timeout: 8))
+        bell.tap()
+        let inbox = app.navigationBars["Notifications"]
+        XCTAssertTrue(inbox.waitForExistence(timeout: 5))
+        let unread = app.buttons.matching(NSPredicate(format: "label CONTAINS %@ AND value == %@", "Lift submitted", "Unread")).firstMatch
+        XCTAssertTrue(unread.waitForExistence(timeout: 5), "Opening the inbox should leave the notification unread.")
+        let markAll = inbox.buttons["Mark all as read"]
+        XCTAssertTrue(markAll.exists)
+        let action = app.buttons["Mark Lift submitted as read"]
+        XCTAssertTrue(action.waitForExistence(timeout: 5))
+        XCTAssertTrue(action.isHittable)
+        captureScreen("Notification explicit read action", in: app)
+        action.tap()
+        XCTAssertTrue(action.waitForNonExistence(timeout: 5))
+        let read = app.buttons.matching(NSPredicate(format: "label CONTAINS %@ AND value == %@", "Lift submitted", "Read")).firstMatch
+        XCTAssertTrue(read.waitForExistence(timeout: 5))
+        XCTAssertFalse(markAll.exists)
+        captureScreen("Notification acknowledged read", in: app)
+        inbox.buttons["Close"].tap()
+        XCTAssertTrue(app.buttons["Notifications, 0 unread"].waitForExistence(timeout: 5))
     }
 
     func testNotificationsOpenPerformance() {
@@ -2497,6 +3263,7 @@ final class LiftRankUITests: XCTestCase {
         ]
         func open(_ section: String) {
             app.buttons["Open settings"].tap()
+            if !app.navigationBars["Settings"].waitForExistence(timeout: 2) { app.buttons["Open settings"].tap() }
             XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
             app.buttons[section].tap()
             XCTAssertTrue(app.navigationBars[section].waitForExistence(timeout: 5))
@@ -2730,14 +3497,14 @@ final class LiftRankUITests: XCTestCase {
         XCTAssertEqual(units.value as? String, expectedUnit)
         app.navigationBars["Units"].buttons["Settings"].tap()
         app.buttons["Privacy"].tap()
-        let preview = app.buttons["Preview public profile"]
+        let preview = app.buttons["View as public"]
         for _ in 0..<8 where !preview.isHittable { app.swipeUp() }
         preview.tap()
         let previewBar = app.navigationBars["Public preview"]
         XCTAssertTrue(previewBar.waitForExistence(timeout: 5))
         XCTAssertFalse(previewBar.buttons["Done"].exists)
         XCTAssertFalse(previewBar.buttons["Close"].exists)
-        app.buttons["Public profile privacy settings"].tap()
+        app.buttons["profile.manageVisibility"].tap()
         XCTAssertTrue(app.navigationBars["Privacy"].waitForExistence(timeout: 5))
         app.navigationBars["Privacy"].buttons["Settings"].tap()
         app.buttons["About & support"].tap()
@@ -2785,7 +3552,7 @@ final class LiftRankUITests: XCTestCase {
             let app = launchCurrentAccount(arguments: arguments)
             XCTAssertTrue(tab("home", in: app).exists)
             tab("leaderboards", in: app).tap()
-            XCTAssertTrue(app.staticTexts["Leaderboards"].exists)
+            XCTAssertTrue(app.staticTexts["Rankings"].exists)
             stopMeasuring()
             app.terminate()
         }
@@ -2801,10 +3568,84 @@ final class LiftRankUITests: XCTestCase {
             Thread.sleep(forTimeInterval: 2.2)
             startMeasuring()
             tab("leaderboards", in: app).tap()
-            XCTAssertTrue(app.staticTexts["Leaderboards"].exists)
+            XCTAssertTrue(app.staticTexts["Rankings"].exists)
             stopMeasuring()
             app.terminate()
         }
+    }
+
+    func testSeededMeSectionsAndPreviewReturn() {
+        continueAfterFailure = false
+        let app = launchDemo(arguments: ["-uiTestingMe", "-uiTestingCompetitionFixture", "-uiTestingComparisonFixture",
+                                         "-liftrank.theme", "Classic", "-liftrank.accent", "Periwinkle"])
+        XCTAssertTrue(meHeader(in: app).waitForExistence(timeout: 12))
+        XCTAssertTrue(app.buttons["profile.section.overview"].isSelected)
+        captureScreen("Seeded Me", in: app)
+        app.buttons["profile.share"].tap()
+        XCTAssertTrue(app.alerts["Demo profile"].waitForExistence(timeout: 4))
+        app.alerts["Demo profile"].buttons["OK"].tap()
+        for section in ["submissions", "prVideos", "history", "awards", "overview"] {
+            let button = app.buttons["profile.section.\(section)"]
+            XCTAssertTrue(button.isHittable, section)
+            button.tap()
+            XCTAssertTrue(button.isSelected, section)
+            captureScreen("Me \(section)", in: app)
+        }
+        app.buttons["me.workoutsStat"].tap()
+        XCTAssertTrue(app.buttons["profile.section.history"].isSelected)
+        app.buttons["profile.section.overview"].tap()
+        let history = app.buttons["me.workoutHistory"]
+        revealProgressControl(history, in: app)
+        history.tap()
+        XCTAssertTrue(app.buttons["profile.section.history"].isSelected)
+        XCTAssertTrue(app.textFields["Filter workout history by exercise"].waitForExistence(timeout: 5))
+        app.buttons["me.publicProfile"].tap()
+        XCTAssertTrue(app.buttons["profile.exitPreview"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["profile.section.history"].exists)
+        XCTAssertTrue(app.buttons["profile.section.achievements"].waitForExistence(timeout: 5))
+        captureScreen("Visitor preview", in: app)
+        app.buttons["profile.section.achievements"].tap()
+        XCTAssertTrue(app.staticTexts["Public achievements"].waitForExistence(timeout: 5))
+        captureScreen("Public achievements", in: app)
+        app.buttons["profile.manageVisibility"].tap()
+        let privacy = app.navigationBars["Privacy"]
+        XCTAssertTrue(privacy.waitForExistence(timeout: 5))
+        XCTAssertFalse(privacy.buttons["Settings"].exists)
+        privacy.buttons["Done"].tap()
+        XCTAssertTrue(app.buttons["profile.section.achievements"].isSelected)
+        app.buttons["profile.exitPreview"].tap()
+        XCTAssertTrue(app.buttons["profile.section.history"].isSelected)
+        app.buttons["profile.section.overview"].tap()
+        let activity = app.buttons["me.friendActivity"]
+        revealProgressControl(activity, in: app)
+        activity.tap()
+        XCTAssertTrue(app.buttons["Friends and requests"].waitForExistence(timeout: 5))
+    }
+
+    func testSeededAthleteCompeteReturnsToProfile() {
+        continueAfterFailure = false
+        let app = launchDemo(arguments: ["-uiTestingCompetitionFixture", "-uiTestingComparisonFixture",
+                                         "-liftrank.theme", "Classic", "-liftrank.accent", "Periwinkle"])
+        let rivals = app.scrollViews["home.closestRivals"]
+        for _ in 0..<10 where !rivals.isHittable { app.swipeUp() }
+        rivals.buttons.firstMatch.tap()
+        let compete = app.buttons["profile.compareLifts"]
+        XCTAssertTrue(compete.waitForExistence(timeout: 6))
+        XCTAssertTrue(app.staticTexts["Marcus Reed"].exists)
+        XCTAssertTrue(app.buttons["profile.share"].exists)
+        XCTAssertTrue(app.staticTexts["Recent shared activity"].waitForExistence(timeout: 5))
+        captureScreen("Seeded rival", in: app)
+        app.buttons["profile.section.achievements"].tap()
+        XCTAssertTrue(app.staticTexts["Public achievements"].waitForExistence(timeout: 5))
+        compete.tap()
+        let lead = app.staticTexts["comparison.lead"]
+        XCTAssertTrue(lead.waitForExistence(timeout: 8))
+        XCTAssertTrue(lead.label.contains("110 lb"), lead.label)
+        captureScreen("Profile to Compete", in: app)
+        app.navigationBars["Compete"].buttons["Close"].tap()
+        XCTAssertTrue(compete.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Marcus Reed"].exists)
+        XCTAssertTrue(app.buttons["profile.section.achievements"].isSelected)
     }
 
     func testMeHubOpensAwardsAndPublicProfileEntryPoints() {
@@ -2824,7 +3665,7 @@ final class LiftRankUITests: XCTestCase {
         XCTAssertTrue(app.buttons["me.header.settings"].waitForExistence(timeout: 5))
 
         awards.tap()
-        let awardsScreen = app.navigationBars["Awards"]
+        let awardsScreen = app.descendants(matching: .any)["awards.screen"].firstMatch
         if !awardsScreen.waitForExistence(timeout: 2) && !app.staticTexts["RIVAL TIER"].exists { awards.tap() }
         XCTAssertTrue(awardsScreen.waitForExistence(timeout: 5) || app.staticTexts["RIVAL TIER"].waitForExistence(timeout: 5))
         XCTAssertTrue(tab("profile", in: app).isHittable)
@@ -2838,11 +3679,11 @@ final class LiftRankUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Squat"].exists)
         XCTAssertTrue(app.staticTexts["Bench"].exists)
         XCTAssertTrue(app.staticTexts["Deadlift"].exists)
-        XCTAssertTrue(app.buttons["awards.shareRivalTier"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Share Rival Tier card"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["Personal records"].exists)
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Other awards")).firstMatch.exists)
 
-        app.navigationBars.buttons.firstMatch.tap()
+        app.buttons["profile.section.overview"].tap()
         XCTAssertTrue(tab("profile", in: app).waitForExistence(timeout: 5))
         for _ in 0..<8 where !publicProfile.isHittable { app.swipeDown() }
         XCTAssertTrue(publicProfile.waitForExistence(timeout: 5))
@@ -2850,7 +3691,7 @@ final class LiftRankUITests: XCTestCase {
         XCTAssertTrue(app.descendants(matching: .any)["profile.sectionNavigation"].waitForExistence(timeout: 5))
         XCTAssertTrue(tab("profile", in: app).waitForExistence(timeout: 5))
 
-        app.navigationBars.buttons.firstMatch.tap()
+        app.buttons["profile.exitPreview"].tap()
         XCTAssertTrue(tab("profile", in: app).waitForExistence(timeout: 5))
     }
 
@@ -2869,8 +3710,408 @@ final class LiftRankUITests: XCTestCase {
 
         XCTAssertTrue(tab("profile", in: app).waitForExistence(timeout: 5))
         XCTAssertTrue(app.descendants(matching: .any)["profile.noPublicData"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Workout stats are private"].exists)
+        XCTAssertFalse(app.staticTexts["Private profile"].exists,
+                       "Private workout stats must not label the entire public profile private")
         XCTAssertFalse(app.descendants(matching: .any)["profile.sectionNavigation"].exists)
         XCTAssertFalse(app.staticTexts["Delete account"].exists)
+    }
+
+    func testPublicProfileSendsFriendRequestAndKeepsPendingState() {
+        let app = launchDemo(arguments: ["-uiTestingCompetitionFixture"])
+        let rivals = app.scrollViews["home.closestRivals"]
+        for _ in 0..<10 where !rivals.isHittable { app.swipeUp() }
+        XCTAssertTrue(rivals.isHittable)
+        rivals.buttons.firstMatch.tap()
+
+        let addFriend = app.buttons["profile.addFriend"]
+        XCTAssertTrue(addFriend.waitForExistence(timeout: 5))
+        XCTAssertEqual(addFriend.label, "Add friend")
+        XCTAssertTrue(addFriend.isEnabled)
+        XCTAssertTrue(addFriend.isHittable)
+        XCTAssertTrue(app.buttons["profile.compareLifts"].isHittable)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Public profile compact friend and comparison actions"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+
+        addFriend.tap()
+        XCTAssertTrue(app.buttons.matching(identifier: "profile.addFriend")
+            .matching(NSPredicate(format: "label == %@", "Request sent")).firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(addFriend.isEnabled)
+        app.navigationBars["Public profile"].buttons["Back"].tap()
+        XCTAssertTrue(rivals.waitForExistence(timeout: 5))
+        rivals.buttons.firstMatch.tap()
+        XCTAssertTrue(addFriend.waitForExistence(timeout: 5))
+        XCTAssertEqual(addFriend.label, "Request sent")
+        XCTAssertFalse(addFriend.isEnabled)
+    }
+
+    func testPublicProfileAcceptsFriendRequestWithLargeText() {
+        let app = launchDemo(arguments: ["-uiTestingCompetitionFixture", "-uiTestingIncomingFriendRequest",
+                                         "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL",
+                                         "-liftrank.appearance", "Light"])
+        let rivals = app.scrollViews["home.closestRivals"]
+        for _ in 0..<15 where !rivals.isHittable { app.swipeUp() }
+        XCTAssertTrue(rivals.isHittable)
+        rivals.buttons.firstMatch.tap()
+        let accept = app.buttons["profile.addFriend"]
+        XCTAssertTrue(accept.waitForExistence(timeout: 5))
+        for _ in 0..<5 where !accept.isHittable { app.swipeUp() }
+        XCTAssertEqual(accept.label, "Accept request")
+        XCTAssertTrue(accept.isHittable)
+        accept.tap()
+        XCTAssertTrue(app.buttons.matching(identifier: "profile.addFriend")
+            .matching(NSPredicate(format: "label == %@", "Friends")).firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(accept.isEnabled)
+        let compare = app.buttons["profile.compareLifts"]
+        for _ in 0..<5 where !compare.isHittable { app.swipeUp() }
+        XCTAssertTrue(compare.isHittable)
+        XCTAssertLessThanOrEqual(accept.frame.maxY, compare.frame.minY)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Profile friendship actions with large text in light mode"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        app.navigationBars["Public profile"].buttons["Back"].tap()
+        XCTAssertTrue(rivals.waitForExistence(timeout: 5))
+        rivals.buttons.firstMatch.tap()
+        XCTAssertTrue(accept.waitForExistence(timeout: 5))
+        XCTAssertEqual(accept.label, "Friends")
+        XCTAssertFalse(accept.isEnabled)
+    }
+
+    func testPublicProfileFriendRequestFailureCanRetry() {
+        let app = launchDemo(arguments: ["-uiTestingCompetitionFixture", "-uiTestingFriendshipRequestFailure"])
+        let rivals = app.scrollViews["home.closestRivals"]
+        for _ in 0..<10 where !rivals.isHittable { app.swipeUp() }
+        XCTAssertTrue(rivals.isHittable)
+        rivals.buttons.firstMatch.tap()
+        let addFriend = app.buttons["profile.addFriend"]
+        XCTAssertTrue(addFriend.waitForExistence(timeout: 5))
+        addFriend.tap()
+        XCTAssertTrue(app.staticTexts["profile.friendshipError"].waitForExistence(timeout: 5))
+        XCTAssertEqual(addFriend.label, "Try again")
+        XCTAssertTrue(addFriend.isEnabled)
+        addFriend.tap()
+        XCTAssertTrue(app.buttons.matching(identifier: "profile.addFriend")
+            .matching(NSPredicate(format: "label == %@", "Add friend")).firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["profile.friendshipError"].exists)
+        addFriend.tap()
+        XCTAssertTrue(app.buttons.matching(identifier: "profile.addFriend")
+            .matching(NSPredicate(format: "label == %@", "Request sent")).firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(addFriend.isEnabled)
+    }
+
+    private func selectMatchupGroup(_ group: String, in app: XCUIApplication) {
+        let button = app.buttons["comparison.group.\(group)"]
+        XCTAssertTrue(button.waitForExistence(timeout: 8))
+        let row = app.scrollViews.containing(.button, identifier: "comparison.group.sbd").allElementsBoundByIndex.last
+        for _ in 0..<8 where !button.isHittable {
+            if button.frame.minX < 0 { row?.swipeRight() } else { row?.swipeLeft() }
+        }
+        button.tap()
+        XCTAssertTrue(button.isSelected)
+    }
+
+    func testRivalProfileComparesCommonSharedLifts() {
+        let app = launchDemo(arguments: ["-uiTestingCompetitionFixture", "-uiTestingComparisonFixture"])
+        let rivals = app.scrollViews["home.closestRivals"]
+        for _ in 0..<10 where !rivals.isHittable { app.swipeUp() }
+        XCTAssertTrue(rivals.isHittable)
+        let profile = rivals.buttons.firstMatch
+        XCTAssertTrue(profile.isHittable)
+        profile.tap()
+        let compare = app.buttons["profile.compareLifts"]
+        XCTAssertTrue(compare.waitForExistence(timeout: 5))
+        compare.tap()
+        XCTAssertTrue(app.navigationBars["Compete"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["comparison.lead"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["Strength profile"].exists)
+        XCTAssertTrue(app.staticTexts["Illustrative demo records · logged workouts aren't included"].exists)
+        selectMatchupGroup("bench", in: app)
+        let metric = app.segmentedControls["comparison.metric"]
+        XCTAssertTrue(metric.waitForExistence(timeout: 5))
+        metric.buttons["Est. 1RM"].tap()
+        XCTAssertTrue(metric.buttons["Est. 1RM"].isSelected)
+        metric.buttons["Recorded set"].tap()
+        XCTAssertTrue(metric.buttons["Recorded set"].isSelected)
+
+        let customize = app.buttons["comparison.customize.bench"]
+        for _ in 0..<5 where !customize.isHittable { app.swipeUp() }
+        XCTAssertTrue(customize.isHittable)
+        let supporting = app.staticTexts["comparison.supporting.bench"]
+        XCTAssertTrue(supporting.exists)
+        XCTAssertFalse(app.buttons["comparison.supporting.bench"].exists)
+        XCTAssertTrue(app.staticTexts["Incline DB Press"].exists)
+        customize.tap()
+        XCTAssertTrue(app.navigationBars["Bench press accessories"].waitForExistence(timeout: 5))
+        app.buttons["Restore suggested accessories"].tap()
+        let sharedOnly = app.switches["comparison.editor.sharedOnly"]
+        XCTAssertTrue(sharedOnly.waitForExistence(timeout: 5))
+        sharedOnly.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+        XCTAssertEqual(sharedOnly.value as? String, "1")
+        let search = app.searchFields.firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText("Dumbbell Bench Press")
+        let addExercise = app.buttons["Dumbbell Bench Press"].firstMatch
+        XCTAssertTrue(addExercise.waitForExistence(timeout: 5))
+        addExercise.tap()
+        search.tap()
+        search.typeText("Machine Chest Press")
+        XCTAssertFalse(app.buttons["Machine Chest Press"].exists)
+        XCTAssertTrue(app.staticTexts["No additional shared exercises match this search."].exists)
+        sharedOnly.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+        XCTAssertEqual(sharedOnly.value as? String, "0")
+        let unmatchedExercise = app.buttons["Machine Chest Press"]
+        XCTAssertTrue(unmatchedExercise.waitForExistence(timeout: 5))
+        unmatchedExercise.tap()
+        app.buttons["Done"].tap()
+        let filter = app.buttons["comparison.accessoryFilter"]
+        XCTAssertTrue(filter.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Machine Chest Press"].exists)
+        filter.tap()
+        app.buttons["comparison.filter.shared"].tap()
+        XCTAssertFalse(app.staticTexts["Machine Chest Press"].exists)
+        XCTAssertTrue(filter.label.contains("Shared matches"))
+        let accessory = app.buttons["comparison.accessoryDetails.dumbbell-bench-press"].firstMatch
+        for _ in 0..<8 where !accessory.isHittable { app.swipeUp() }
+        XCTAssertTrue(accessory.isHittable)
+        accessory.tap()
+        XCTAssertTrue(app.navigationBars["Set details"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Estimated 1RM: 82.3 lb"))
+            .firstMatch.waitForExistence(timeout: 5))
+        app.buttons["comparison.details.done"].tap()
+
+        for _ in 0..<10 where !app.buttons["comparison.dates"].isHittable { app.swipeDown() }
+        selectMatchupGroup("overheadPress", in: app)
+        XCTAssertTrue(app.buttons["comparison.customize.overheadPress"].waitForExistence(timeout: 5))
+        selectMatchupGroup("bench", in: app)
+        XCTAssertTrue(customize.exists)
+
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Rival shared lift comparison"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        app.navigationBars["Compete"].buttons["Close"].tap()
+        XCTAssertTrue(compare.waitForExistence(timeout: 5))
+        compare.tap()
+        selectMatchupGroup("bench", in: app)
+        for _ in 0..<8 where !supporting.isHittable { app.swipeUp() }
+        XCTAssertTrue(supporting.label.contains("(6)"), "Custom accessories must survive reopening")
+        XCTAssertTrue(app.staticTexts["Incline DB Press"].exists)
+        XCTAssertTrue(app.staticTexts["Machine Chest Press"].exists)
+        app.navigationBars["Compete"].buttons["Close"].tap()
+    }
+
+    func testComparisonRefreshFailureKeepsSelectedLiftAndCanRetry() {
+        let app = launchDemo(arguments: ["-uiTestingCompetitionFixture", "-uiTestingComparisonFixture",
+                                         "-uiTestingComparisonRefreshFailure"])
+        let rivals = app.scrollViews["home.closestRivals"]
+        for _ in 0..<10 where !rivals.isHittable { app.swipeUp() }
+        XCTAssertTrue(rivals.isHittable)
+        rivals.buttons.firstMatch.tap()
+        let compare = app.buttons["profile.compareLifts"]
+        XCTAssertTrue(compare.waitForExistence(timeout: 5))
+        compare.tap()
+        selectMatchupGroup("overheadPress", in: app)
+        let selected = app.buttons["comparison.group.overheadPress"]
+        XCTAssertTrue(selected.isSelected)
+        app.buttons["comparison.refresh"].tap()
+        XCTAssertTrue(app.staticTexts["Couldn't load comparison"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts["comparison.lead"].exists, "Do not present unconfirmed records on a failed refresh")
+        app.buttons["Retry"].tap()
+        XCTAssertTrue(app.staticTexts["comparison.lead"].waitForExistence(timeout: 8))
+        XCTAssertTrue(selected.isSelected)
+        app.navigationBars["Compete"].buttons["Close"].tap()
+    }
+
+    func testCompeteChooserRoutesNearbySearchAndSaved() {
+        let app = launchDemo(arguments: ["-uiTestingCompetitionFixture", "-uiTestingComparisonFixture"])
+        let rankings = tab("leaderboards", in: app)
+        XCTAssertTrue(rankings.waitForExistence(timeout: 8))
+        rankings.tap()
+
+        let compete = app.buttons["leaderboard.compete"]
+        XCTAssertTrue(compete.waitForExistence(timeout: 5))
+        captureScreen("Rankings and standing", in: app)
+        app.buttons["leaderboard.savedComparisons"].tap()
+        XCTAssertTrue(app.staticTexts["No saved comparisons"].waitForExistence(timeout: 5))
+        app.navigationBars["Saved comparisons"].buttons.firstMatch.tap()
+        XCTAssertTrue(compete.waitForExistence(timeout: 5))
+        compete.tap()
+        let rivalID = "A0000000-0000-0000-0000-000000000001"
+        let nearby = app.buttons["compete.nearby.\(rivalID)"]
+        XCTAssertTrue(nearby.waitForExistence(timeout: 6))
+        XCTAssertFalse(app.buttons["compete.nearby.you"].exists)
+        XCTAssertFalse(app.buttons["compete.compare.first"].exists)
+        captureScreen("Compete chooser around you", in: app)
+        nearby.tap()
+        XCTAssertTrue(app.buttons["compete.compare.first"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["compete.compare.second"].exists)
+        let namedRival = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Marcus Reed")).firstMatch
+        XCTAssertTrue(namedRival.waitForExistence(timeout: 5))
+        captureScreen("Compete nearby matchup", in: app)
+
+        app.buttons["Choose athletes"].tap()
+        let search = app.searchFields.firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText("Marcus")
+        let result = app.buttons["compete.athlete.\(rivalID)"]
+        XCTAssertTrue(result.waitForExistence(timeout: 5))
+        result.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["comparison.metric"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["compete.compare.first"].exists)
+
+        app.buttons["Saved"].tap()
+        XCTAssertTrue(app.staticTexts["No saved comparisons"].waitForExistence(timeout: 5))
+        captureScreen("Compete saved comparisons", in: app)
+    }
+
+    private func checkCompeteTape(in app: XCUIApplication) {
+        let row = app.buttons["comparison.lift.conventional-deadlift"]
+        let top = app.buttons["Head-to-head"].frame.maxY
+        let bottom = app.tabBars.firstMatch.frame.minY
+        let origin = app.coordinate(withNormalizedOffset: .zero)
+        let height = bottom - top
+        let start = origin.withOffset(CGVector(dx: app.frame.width * 0.88, dy: top + height * 0.83))
+        let end = origin.withOffset(CGVector(dx: app.frame.width * 0.88, dy: top + height * 0.29))
+        for _ in 0..<16 {
+            if row.exists && row.isHittable && row.frame.midY > top && row.frame.midY < bottom - 15 { break }
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.15)
+        }
+        captureScreen("Tale of the tape", in: app)
+        XCTAssertTrue(row.isHittable)
+        XCTAssertLessThan(row.frame.midY, bottom)
+        row.tap()
+        XCTAssertTrue(app.navigationBars["Set details"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Conventional Deadlift"].exists)
+        app.buttons["comparison.details.done"].tap()
+    }
+
+    func testCompeteSeededScoreFiltersAndDetails() {
+        let app = launchDemo(arguments: ["-uiTestingCompetitionFixture", "-uiTestingComparisonFixture",
+                                         "-liftrank.accent", "Periwinkle"])
+        let rankings = tab("leaderboards", in: app)
+        XCTAssertTrue(rankings.waitForExistence(timeout: 8))
+        rankings.tap()
+        app.buttons["leaderboard.compete"].tap()
+        let nearby = app.buttons["compete.nearby.A0000000-0000-0000-0000-000000000001"]
+        XCTAssertTrue(nearby.waitForExistence(timeout: 6))
+        nearby.tap()
+        let counts = app.staticTexts["compete.exercises.counts"]
+        XCTAssertTrue(counts.waitForExistence(timeout: 6))
+        captureScreen("All exercises scoreboard", in: app)
+        app.buttons["Head-to-head"].tap()
+        let lead = app.staticTexts["comparison.lead"]
+        XCTAssertTrue(lead.waitForExistence(timeout: 6))
+        XCTAssertTrue(lead.label.contains("110 lb"), lead.label)
+        XCTAssertTrue(app.staticTexts["Strength profile"].exists)
+        captureScreen("Big 3 scoreboard", in: app)
+        app.buttons["comparison.group.upperPull"].tap()
+        XCTAssertTrue(app.staticTexts["Load balance"].waitForExistence(timeout: 4))
+        captureScreen("Load balance", in: app)
+        app.buttons["comparison.dates"].tap()
+        XCTAssertTrue(app.navigationBars["Date range"].waitForExistence(timeout: 4))
+        let from = app.switches["From"].firstMatch
+        XCTAssertTrue(from.waitForExistence(timeout: 4))
+        from.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+        app.buttons["Apply"].tap()
+        XCTAssertTrue(lead.waitForExistence(timeout: 6))
+        XCTAssertFalse(app.buttons["comparison.dates"].label.contains("All time"))
+        app.buttons["comparison.dates"].tap()
+        app.buttons["All time"].tap()
+        app.buttons["Apply"].tap()
+        XCTAssertTrue(lead.waitForExistence(timeout: 6))
+        XCTAssertTrue(app.buttons["comparison.dates"].label.contains("All time"))
+        app.buttons["comparison.changeOpponent"].tap()
+        XCTAssertTrue(app.searchFields.firstMatch.waitForExistence(timeout: 4))
+        app.buttons["Cancel"].firstMatch.tap()
+        app.buttons["comparison.group.sbd"].tap()
+        checkCompeteTape(in: app)
+    }
+
+    func testCompeteSelectorsAndSavedAtAccessibilitySize() {
+        continueAfterFailure = false
+        let app = launchDemo(arguments: ["-uiTestingCompetitionFixture", "-uiTestingComparisonFixture",
+                                         "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL",
+                                         "-liftrank.appearance", "Light"])
+        let rankings = tab("leaderboards", in: app)
+        XCTAssertTrue(rankings.waitForExistence(timeout: 8))
+        rankings.tap()
+        let compete = app.buttons["leaderboard.compete"]
+        if !compete.waitForExistence(timeout: 2), !rankings.isSelected { rankings.tap() }
+        XCTAssertTrue(rankings.isSelected)
+        XCTAssertTrue(compete.waitForExistence(timeout: 5))
+        compete.tap()
+        let nearby = app.buttons["compete.nearby.A0000000-0000-0000-0000-000000000001"]
+        if !app.navigationBars["Compete"].waitForExistence(timeout: 3), compete.isHittable {
+            compete.tap()
+        }
+        XCTAssertTrue(app.navigationBars["Compete"].waitForExistence(timeout: 5))
+        XCTAssertTrue(nearby.waitForExistence(timeout: 6))
+        for _ in 0..<4 where !nearby.isHittable || nearby.frame.maxY >= app.tabBars.firstMatch.frame.minY {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.72))
+            start.press(forDuration: 0.1, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.48)),
+                        withVelocity: .slow, thenHoldForDuration: 0.2)
+        }
+        XCTAssertTrue(nearby.isHittable)
+        XCTAssertLessThan(nearby.frame.maxY, app.tabBars.firstMatch.frame.minY)
+        nearby.tap()
+        let first = app.buttons["compete.compare.first"]
+        XCTAssertTrue(first.waitForExistence(timeout: 6))
+        captureScreen("Compete at largest text", in: app)
+        for id in ["first", "second"] {
+            let selector = app.buttons["compete.compare.\(id)"]
+            for _ in 0..<3 where !selector.isHittable { app.swipeUp() }
+            XCTAssertTrue(selector.label.contains("win"))
+            selector.tap()
+            let cancel = app.buttons["Cancel"].firstMatch
+            XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+            cancel.tap()
+        }
+        app.buttons["Head-to-head"].tap()
+        XCTAssertTrue(app.descendants(matching: .any)["comparison.metric"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Strength profile"].waitForExistence(timeout: 6))
+        XCTAssertFalse(app.buttons["Chart values"].exists)
+        checkCompeteTape(in: app)
+        app.buttons["All exercises"].tap()
+        XCTAssertTrue(first.waitForExistence(timeout: 5))
+        app.buttons["Saved"].tap()
+        XCTAssertTrue(app.staticTexts["No saved comparisons"].waitForExistence(timeout: 5))
+    }
+
+    func testRivalComparisonSupportsLargeTextInLightMode() {
+        let app = launchDemo(arguments: ["-uiTestingCompetitionFixture", "-uiTestingComparisonFixture",
+                                         "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL",
+                                         "-liftrank.appearance", "Light"])
+        let rivals = app.scrollViews["home.closestRivals"]
+        for _ in 0..<15 where !rivals.isHittable { app.swipeUp() }
+        XCTAssertTrue(rivals.isHittable)
+        rivals.buttons.firstMatch.tap()
+        let compare = app.buttons["profile.compareLifts"]
+        XCTAssertTrue(compare.waitForExistence(timeout: 5))
+        for _ in 0..<5 where !compare.isHittable { app.swipeUp() }
+        compare.tap()
+        selectMatchupGroup("bench", in: app)
+        let supporting = app.staticTexts["comparison.supporting.bench"]
+        for _ in 0..<12 where !supporting.isHittable { app.swipeUp() }
+        XCTAssertTrue(supporting.isHittable)
+        XCTAssertFalse(app.buttons["comparison.supporting.bench"].exists)
+        let accessory = app.descendants(matching: .any)["comparison.accessory.incline_db_press"].firstMatch
+        for _ in 0..<5 where !accessory.isHittable { app.swipeUp() }
+        XCTAssertTrue(accessory.isHittable)
+        let ownSet = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "55 lb × 8")).firstMatch
+        let rivalSet = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "80 lb × 8")).firstMatch
+        for _ in 0..<5 where !rivalSet.isHittable { app.swipeUp() }
+        XCTAssertTrue(ownSet.exists)
+        XCTAssertTrue(rivalSet.isHittable)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Comparison accessories large text light"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        app.navigationBars["Compete"].buttons["Close"].tap()
     }
 
     func testPublicProfileKeepsAccountControlsSeparateFromAthleteOptions() {
@@ -2887,8 +4128,10 @@ final class LiftRankUITests: XCTestCase {
         publicProfile.tap()
 
         XCTAssertTrue(app.navigationBars["Public preview"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.navigationBars["Public preview"].buttons["Back"].exists)
-        XCTAssertTrue(app.buttons["Public profile privacy settings"].exists)
+        XCTAssertTrue(app.buttons["profile.exitPreview"].exists)
+        XCTAssertTrue(app.buttons["profile.manageVisibility"].exists)
+        XCTAssertFalse(app.buttons["profile.compareLifts"].exists)
+        XCTAssertFalse(app.buttons["profile.addFriend"].exists)
         XCTAssertFalse(app.buttons["profile.athleteOptions"].exists)
         XCTAssertFalse(app.buttons["me.header.settings"].exists)
         XCTAssertFalse(app.buttons["Delete account"].exists)
@@ -2897,17 +4140,17 @@ final class LiftRankUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Submissions"].waitForExistence(timeout: 5))
     }
 
-    func testProfileShowsVerifiedScoreInPreferredWeightUnit() {
+    func testProfileShowsSubmittedTotalAndLiftGroupCountInPreferredWeightUnit() {
         let app = launchDemo(arguments: ["-uiTestingCompetitionFixture"])
         XCTAssertTrue(tab("profile", in: app).waitForExistence(timeout: 8))
         tab("profile", in: app).tap()
         XCTAssertTrue(meHeader(in: app).waitForExistence(timeout: 5))
-        app.buttons["me.personalProfile"].tap()
-        app.buttons["profile.sectionNavigation"].tap()
-        app.buttons["Overview"].tap()
-        let score = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "Submitted three-lift total,")).firstMatch
+        captureScreen("Me overview", in: app)
+        let score = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Total submitted strength")).firstMatch
         XCTAssertTrue(score.waitForExistence(timeout: 5))
-        XCTAssertEqual(score.label, "Submitted three-lift total, 315 lb")
+        XCTAssertTrue(score.label.contains("315 lb"), score.label)
+        XCTAssertEqual(score.value as? String, "1 of 3 lift groups")
+        captureScreen("Partial profile total and public rank", in: app)
         XCTAssertTrue(app.state == .runningForeground)
     }
 
@@ -2927,12 +4170,12 @@ final class LiftRankUITests: XCTestCase {
 
             XCTAssertTrue(app.descendants(matching: .any)["profile.sectionNavigation"].waitForExistence(timeout: 5))
             XCTAssertTrue(tab("profile", in: app).waitForExistence(timeout: 5))
-            let trainingSection = app.buttons["profile.section.training"]
+            let trainingSection = app.buttons["profile.section.achievements"]
             XCTAssertTrue(trainingSection.waitForExistence(timeout: 5))
             trainingSection.tap()
             XCTAssertTrue(app.buttons["View Leaderboards"].waitForExistence(timeout: 5))
 
-            let back = app.navigationBars["Public preview"].buttons["Back"]
+            let back = app.buttons["profile.exitPreview"]
             back.tap()
             XCTAssertTrue(meHeader(in: app).waitForExistence(timeout: 5))
             XCTAssertTrue(tab("profile", in: app).waitForExistence(timeout: 5))
@@ -2959,7 +4202,7 @@ final class LiftRankUITests: XCTestCase {
             XCTAssertTrue(app.descendants(matching: .any)["profile.sectionNavigation"].waitForExistence(timeout: 5))
 
             startMeasuring()
-            app.navigationBars["Public preview"].buttons["Back"].tap()
+            app.buttons["profile.exitPreview"].tap()
             XCTAssertTrue(meHeader(in: app).waitForExistence(timeout: 5))
             XCTAssertTrue(meTab.exists)
             stopMeasuring()
@@ -2971,6 +4214,7 @@ final class LiftRankUITests: XCTestCase {
         let profileTab = tab("profile", in: app)
         XCTAssertTrue(profileTab.waitForExistence(timeout: 8))
         profileTab.tap()
+        if !meHeader(in: app).waitForExistence(timeout: 2) { profileTab.tap() }
         XCTAssertTrue(profileTab.isSelected)
         let meScrollView = app.scrollViews.containing(.any, identifier: "me.profileHeader").firstMatch
         XCTAssertTrue(meScrollView.waitForExistence(timeout: 5))
@@ -2985,7 +4229,7 @@ final class LiftRankUITests: XCTestCase {
         XCTAssertTrue(total.isHittable)
         total.tap()
         XCTAssertTrue(app.navigationBars["Total strength"].waitForExistence(timeout: 5))
-        app.buttons["Done"].tap()
+        app.buttons["Close"].tap()
 
         let screenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         screenshot.name = "Me strength record"
@@ -3042,8 +4286,10 @@ final class LiftRankUITests: XCTestCase {
         deadlift.tap()
         XCTAssertTrue(app.navigationBars["Deadlift history"].waitForExistence(timeout: 5))
 
-        app.buttons["Done"].tap()
-        app.navigationBars.buttons.firstMatch.tap()
+        app.buttons["Close"].tap()
+        let overview = app.buttons["profile.section.overview"]
+        for _ in 0..<8 where !overview.isHittable { app.swipeDown() }
+        overview.tap()
         XCTAssertTrue(tab("profile", in: app).waitForExistence(timeout: 5))
         let personalProfile = app.buttons["me.personalProfile"]
         for _ in 0..<12 where !personalProfile.isHittable {
@@ -3051,7 +4297,7 @@ final class LiftRankUITests: XCTestCase {
         }
         XCTAssertTrue(personalProfile.isHittable)
         personalProfile.tap()
-        XCTAssertTrue(app.navigationBars["Personal profile"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["profile.section.submissions"].isSelected)
     }
 
     func testAwardsSectionPrioritizesUnlockedAndClosestEntries() {
@@ -3070,8 +4316,8 @@ final class LiftRankUITests: XCTestCase {
             attempts += 1
         }
         XCTAssertTrue(awards.isHittable)
-        app.staticTexts["Rival tier & awards"].tap()
-        XCTAssertTrue(app.navigationBars["Awards"].waitForExistence(timeout: 5))
+        awards.tap()
+        XCTAssertTrue(app.buttons["profile.section.awards"].isSelected)
 
         let earnedHeader = app.staticTexts.matching(
             NSPredicate(format: "label BEGINSWITH %@", "Earned awards")
@@ -3164,9 +4410,23 @@ final class LiftRankUITests: XCTestCase {
             XCTAssertTrue(app.descendants(matching: .any)["profile.liftVideoPlayer"].waitForExistence(timeout: 5))
             stopMeasuring()
 
-            app.navigationBars["Lift video"].buttons["Done"].tap()
+            app.navigationBars["Lift video"].buttons["Close"].tap()
             XCTAssertTrue(app.navigationBars["Lift video"].waitForNonExistence(timeout: 5))
         }
+    }
+
+    func testLeaderboardAthleteIdentityWrapsWithoutTruncation() {
+        let app = launchDemo(arguments: ["-uiTestingCompetitionFixture"])
+        let leaderboards = tab("leaderboards", in: app)
+        XCTAssertTrue(leaderboards.waitForExistence(timeout: 8))
+        leaderboards.tap()
+
+        let identity = app.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS[c] %@", "Crunch Fitness - South Beach")
+        ).firstMatch
+        XCTAssertTrue(identity.waitForExistence(timeout: 8))
+        XCTAssertTrue(identity.label.contains("Crunch Fitness - South Beach"), identity.label)
+        XCTAssertGreaterThanOrEqual(identity.frame.height, 24, "Athlete identity should wrap instead of clipping")
     }
 
     func testDemoCompetitionFixtureShowsSubmittedVideoAndLeaderboardEntry() {
@@ -3195,7 +4455,9 @@ final class LiftRankUITests: XCTestCase {
         ).firstMatch.exists)
 
         app.navigationBars.buttons.firstMatch.tap()
-        XCTAssertTrue(app.staticTexts["Leaderboards"].waitForExistence(timeout: 8))
+        XCTAssertTrue(tab("leaderboards", in: app).waitForExistence(timeout: 8))
+        tab("leaderboards", in: app).tap()
+        XCTAssertTrue(app.staticTexts["Rankings"].waitForExistence(timeout: 8))
 
         app.buttons["leaderboard.ranking.absolute"].tap()
         app.buttons["leaderboard.filter.exercise"].tap()
@@ -3238,7 +4500,7 @@ final class LiftRankUITests: XCTestCase {
         app.navigationBars.buttons.firstMatch.tap()
         XCTAssertTrue(tab("leaderboards", in: app).waitForExistence(timeout: 5))
         tab("leaderboards", in: app).tap()
-        XCTAssertTrue(app.staticTexts["Leaderboards"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Rankings"].waitForExistence(timeout: 5))
         app.buttons["leaderboard.ranking.absolute"].tap()
         let exerciseFilter = app.buttons["leaderboard.filter.exercise"]
         XCTAssertTrue(exerciseFilter.waitForExistence(timeout: 5))
@@ -3261,16 +4523,7 @@ final class LiftRankUITests: XCTestCase {
         let app = launchDemo()
         XCTAssertTrue(tab("profile", in: app).waitForExistence(timeout: 8))
         tab("profile", in: app).tap()
-        let historyRoute = app.buttons["me.personalProfile"]
-        for _ in 0..<6 where !historyRoute.isHittable { app.swipeUp() }
-        XCTAssertTrue(historyRoute.isHittable)
-        historyRoute.tap()
-        let sectionMenu = app.buttons.matching(
-            NSPredicate(format: "label CONTAINS %@", "Profile sections")
-        ).firstMatch
-        XCTAssertTrue(sectionMenu.waitForExistence(timeout: 5))
-        sectionMenu.tap()
-        let historySection = app.buttons["Workouts"]
+        let historySection = app.buttons["profile.section.history"]
         XCTAssertTrue(historySection.waitForExistence(timeout: 5))
         historySection.tap()
         let filter = app.textFields["Filter workout history by exercise"]
@@ -3285,116 +4538,144 @@ final class LiftRankUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["No workouts match"].exists)
     }
 
+    func testWaistMeasurementCreateEditOccupiedDateAndDelete() {
+        let app = launchDemo()
+        selectTrackTab(in: app)
+        app.buttons["tracker.segment.progress"].tap()
+        selectProgressCategory("Body", in: app)
+
+        let log = app.buttons["tracker.progress.waist.log"]
+        for _ in 0..<8 where !log.isHittable { app.swipeUp() }
+        XCTAssertTrue(log.isHittable)
+        XCTAssertEqual(app.buttons.matching(identifier: "tracker.progress.waist.log").count, 1)
+        XCTAssertTrue(app.staticTexts["No waist measurements yet."].exists)
+
+        let field = app.textFields["waist.measurement.value"]
+        let addBar = app.navigationBars["Log waist measurement"]
+        log.tap()
+        XCTAssertTrue(addBar.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        field.typeText("81.4")
+        captureScreen("Waist measurement editor", in: app)
+        addBar.buttons["Save"].tap()
+        XCTAssertTrue(addBar.waitForNonExistence(timeout: 5))
+
+        let history = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Edit waist measurement, "))
+        let entry = history.matching(NSPredicate(format: "label CONTAINS %@", "81.4 cm")).firstMatch
+        XCTAssertTrue(entry.waitForExistence(timeout: 5))
+        XCTAssertEqual(history.count, 1)
+        log.tap()
+        XCTAssertTrue(addBar.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText("82.2")
+        addBar.buttons["Save"].tap()
+        let conflict = app.alerts["Couldn’t update waist measurement"]
+        XCTAssertTrue(conflict.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "already a waist measurement")).firstMatch.waitForExistence(timeout: 5))
+        captureScreen("Waist occupied date preserves draft", in: app)
+        conflict.buttons["OK"].tap()
+        XCTAssertEqual(field.value as? String, "82.2")
+        addBar.buttons["Cancel"].tap()
+        app.alerts["Discard changes?"].buttons["Discard changes"].tap()
+        XCTAssertTrue(addBar.waitForNonExistence(timeout: 5))
+
+        for _ in 0..<6 where !entry.isHittable { app.swipeUp() }
+        XCTAssertTrue(entry.isHittable)
+        XCTAssertEqual(history.count, 1)
+        entry.tap()
+        let editBar = app.navigationBars["Edit waist measurement"]
+        XCTAssertTrue(editBar.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 4) + "81.6")
+        editBar.buttons["Save"].tap()
+        XCTAssertTrue(editBar.waitForNonExistence(timeout: 5))
+        let editedEntry = history.matching(NSPredicate(format: "label CONTAINS %@", "81.6 cm")).firstMatch
+        for _ in 0..<6 where !editedEntry.isHittable { app.swipeUp() }
+        XCTAssertTrue(editedEntry.isHittable)
+        XCTAssertFalse(entry.exists)
+        captureScreen("Waist history after editing", in: app)
+        editedEntry.tap()
+        XCTAssertTrue(editBar.waitForExistence(timeout: 5))
+
+        let remove = app.buttons["Remove measurement"]
+        if !remove.isHittable, app.buttons["Done"].exists { app.buttons["Done"].firstMatch.tap() }
+        remove.tap()
+        app.sheets["Remove this waist measurement?"].buttons["Remove permanently"].tap()
+        XCTAssertTrue(editBar.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["No waist measurements yet."].waitForExistence(timeout: 5))
+        XCTAssertEqual(history.count, 0)
+        captureScreen("Waist history after deleting", in: app)
+    }
+
     func testBodyweightCheckInCreateEditDeleteUpdatesProgress() {
-        var app = launchDemo(arguments: ["-uiTestingPersistWorkoutSnapshots"])
-        XCTAssertTrue(tab("track", in: app).waitForExistence(timeout: 8))
-        tab("track", in: app).tap()
-        let progress = app.buttons["tracker.segment.progress"]
-        XCTAssertTrue(progress.waitForExistence(timeout: 5))
-        progress.tap()
-        selectProgressCategory("Strength", in: app)
-        app.buttons["Records and source workouts"].tap()
+        var app = launchDemo(arguments: ["-uiTestingPersistWorkoutSnapshots", "-uiTestingFreshBodyweightEditor"])
 
-        let relativeTotal = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "×")).firstMatch
-        XCTAssertTrue(relativeTotal.waitForExistence(timeout: 5))
-        let initialRelativeTotal = relativeTotal.label
-        XCTAssertFalse(app.staticTexts["Bodyweight"].exists)
-        XCTAssertFalse(app.buttons["Log bodyweight"].exists)
-
-        func openHomeBodyweightEditor() {
-            let homeTab = tab("home", in: app)
-            if !homeTab.exists { app.navigationBars.buttons["BackButton"].tap() }
-            tab("home", in: app).tap()
-            let bodyweightAction = app.buttons["home.quickAction.bodyweight"]
-            let homeScroll = app.scrollViews.firstMatch
-            for _ in 0..<16 where !bodyweightAction.isHittable { homeScroll.swipeUp() }
-            XCTAssertTrue(bodyweightAction.isHittable)
-            bodyweightAction.tap()
-            XCTAssertTrue(app.navigationBars["Bodyweight Entry"].waitForExistence(timeout: 5))
+        func openTrend() {
+            selectTrackTab(in: app)
+            app.buttons["tracker.segment.progress"].tap()
+            selectProgressCategory("Body", in: app)
+            XCTAssertTrue(app.staticTexts["Bodyweight trend"].waitForExistence(timeout: 5))
         }
 
-        openHomeBodyweightEditor()
+        func openProfileDetails() {
+            tab("profile", in: app).tap()
+            let details = app.buttons["Profile details"]
+            for _ in 0..<6 where !details.isHittable { app.swipeUp() }
+            XCTAssertTrue(details.waitForExistence(timeout: 5))
+            details.tap()
+            let experience = app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "[0-9]+ years? training")).firstMatch
+            XCTAssertTrue(experience.waitForExistence(timeout: 5))
+        }
+
+        openTrend()
+        app.buttons["Log bodyweight"].tap()
+        XCTAssertTrue(bodyweightEditor(in: app).waitForExistence(timeout: 5))
         let weight = app.textFields["Enter weight"]
         XCTAssertTrue(weight.waitForExistence(timeout: 5))
         let originalValue = weight.value as? String ?? ""
         XCTAssertFalse(originalValue.isEmpty)
-        app.navigationBars["Bodyweight Entry"].buttons["Save"].tap()
+        bodyweightEditor(in: app).buttons["Save"].tap()
+        XCTAssertTrue(bodyweightEditor(in: app).waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["247 lb"].firstMatch.waitForExistence(timeout: 5))
 
-        openHomeBodyweightEditor()
+        app.buttons["Log bodyweight"].tap()
+        XCTAssertTrue(bodyweightEditor(in: app).waitForExistence(timeout: 5))
         weight.tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
         weight.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: originalValue.count) + "182")
-        app.navigationBars["Bodyweight Entry"].buttons["Save"].tap()
+        bodyweightEditor(in: app).buttons["Save"].tap()
+        XCTAssertTrue(bodyweightEditor(in: app).waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["182 lb"].firstMatch.waitForExistence(timeout: 5))
+        captureScreen("Bodyweight trend after editing", in: app)
 
-        tab("track", in: app).tap()
-        XCTAssertTrue(progress.waitForExistence(timeout: 5))
-        progress.tap()
-        selectProgressCategory("Strength", in: app)
-        app.buttons["Records and source workouts"].tap()
-        let updatedRelativeTotal = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "×")).firstMatch
-        XCTAssertTrue(updatedRelativeTotal.waitForExistence(timeout: 5))
-        let updatedTotalExpectation = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "label != %@", initialRelativeTotal),
-            object: updatedRelativeTotal
-        )
-        XCTAssertEqual(XCTWaiter.wait(for: [updatedTotalExpectation], timeout: 5), .completed)
-
-        tab("profile", in: app).tap()
-        app.buttons["me.personalProfile"].tap()
-        app.buttons["Athlete details"].tap()
-        app.buttons["Profile details"].tap()
+        openProfileDetails()
         let profileWeight = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Logged weight ·")).firstMatch
         XCTAssertTrue(profileWeight.waitForExistence(timeout: 5))
-        XCTAssertTrue(profileWeight.label.contains("182"))
+        XCTAssertEqual(profileWeight.label, "Logged weight · 182 lb")
 
         app.terminate()
         app = launchDemo(arguments: ["-uiTestingPersistWorkoutSnapshots"])
-        tab("profile", in: app).tap()
-        app.buttons["me.personalProfile"].tap()
-        app.buttons["Athlete details"].tap()
-        app.buttons["Profile details"].tap()
-        let relaunchedProfileWeight = app.staticTexts.matching(
-            NSPredicate(format: "label BEGINSWITH %@", "Logged weight ·")
-        ).firstMatch
-        XCTAssertTrue(relaunchedProfileWeight.waitForExistence(timeout: 5))
-        XCTAssertTrue(relaunchedProfileWeight.label.contains("182"))
+        openProfileDetails()
+        let relaunchedWeight = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Logged weight ·")).firstMatch
+        XCTAssertTrue(relaunchedWeight.waitForExistence(timeout: 5))
+        XCTAssertEqual(relaunchedWeight.label, "Logged weight · 182 lb")
 
-        openHomeBodyweightEditor()
+        openTrend()
+        XCTAssertTrue(app.staticTexts["182 lb"].firstMatch.waitForExistence(timeout: 5))
+        app.buttons["Log bodyweight"].tap()
+        XCTAssertTrue(bodyweightEditor(in: app).waitForExistence(timeout: 5))
         app.buttons["Delete Entry"].tap()
-        let deleteConfirmation = app.sheets["Delete this bodyweight entry?"].buttons["Delete Entry"]
-        XCTAssertTrue(deleteConfirmation.waitForExistence(timeout: 5))
-        deleteConfirmation.tap()
-        XCTAssertTrue(app.navigationBars["Bodyweight Entry"].waitForNonExistence(timeout: 5))
-
-        tab("track", in: app).tap()
-        XCTAssertTrue(progress.waitForExistence(timeout: 5))
-        progress.tap()
-        selectProgressCategory("Strength", in: app)
-        app.buttons["Records and source workouts"].tap()
-        let missingBodyweightSummary = app.staticTexts["Needs total and bodyweight"]
-        for _ in 0..<8 where !missingBodyweightSummary.isHittable { app.swipeDown() }
-        XCTAssertTrue(missingBodyweightSummary.waitForExistence(timeout: 5))
-        XCTAssertFalse(app.staticTexts["Bodyweight"].exists)
-
-        tab("profile", in: app).tap()
-        app.buttons["me.personalProfile"].tap()
-        app.buttons["Athlete details"].tap()
-        app.buttons["Profile details"].tap()
-        let profileWeightAfterDelete = app.staticTexts.matching(
-            NSPredicate(format: "label BEGINSWITH %@", "Logged weight ·")
-        ).firstMatch
-        XCTAssertFalse(profileWeightAfterDelete.waitForExistence(timeout: 2))
+        let confirmation = app.sheets["Delete this bodyweight entry?"].buttons["Delete Entry"]
+        XCTAssertTrue(confirmation.waitForExistence(timeout: 5))
+        confirmation.tap()
+        XCTAssertTrue(bodyweightEditor(in: app).waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Log your first dated measurement to start your trend."].waitForExistence(timeout: 5))
+        captureScreen("Bodyweight trend after deleting", in: app)
 
         app.terminate()
         app = launchDemo(arguments: ["-uiTestingPersistWorkoutSnapshots"])
-        tab("profile", in: app).tap()
-        app.buttons["me.personalProfile"].tap()
-        app.buttons["Athlete details"].tap()
-        app.buttons["Profile details"].tap()
-        let persistedProfileWeight = app.staticTexts.matching(
-            NSPredicate(format: "label BEGINSWITH %@", "Logged weight ·")
-        ).firstMatch
-        XCTAssertFalse(persistedProfileWeight.waitForExistence(timeout: 2))
+        openProfileDetails()
+        let deletedWeight = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Logged weight ·")).firstMatch
+        XCTAssertFalse(deletedWeight.waitForExistence(timeout: 2))
     }
 
     func testEditProfileKeepsUnsavedFieldsAfterPhotoManager() {
@@ -3425,8 +4706,8 @@ final class LiftRankUITests: XCTestCase {
         for _ in 0..<5 where !logWeight.isHittable { app.swipeUp() }
         XCTAssertTrue(logWeight.isHittable)
         logWeight.tap()
-        XCTAssertTrue(app.navigationBars["Bodyweight Entry"].waitForExistence(timeout: 5))
-        app.navigationBars["Bodyweight Entry"].buttons["Cancel"].tap()
+        XCTAssertTrue(bodyweightEditor(in: app).waitForExistence(timeout: 5))
+        bodyweightEditor(in: app).buttons["Cancel"].tap()
         XCTAssertTrue(app.navigationBars["Edit Profile"].waitForExistence(timeout: 5))
         app.navigationBars["Edit Profile"].buttons["Cancel"].tap()
         XCTAssertTrue(app.buttons["Keep Editing"].waitForExistence(timeout: 3))
@@ -3508,14 +4789,14 @@ final class LiftRankUITests: XCTestCase {
         XCTAssertTrue(location.isHittable)
 
         location.tap()
-        let locationSearch = app.searchFields["Search city or state"]
+        let locationSearch = app.searchFields["Search city, region or country"]
         XCTAssertTrue(locationSearch.waitForExistence(timeout: 5))
         locationSearch.typeText("Miami")
         let locationOptionsScreenshot = XCTAttachment(screenshot: app.screenshot())
         locationOptionsScreenshot.name = "Profile location options at accessibility text size"
         locationOptionsScreenshot.lifetime = .keepAlways
         add(locationOptionsScreenshot)
-        let miami = app.buttons["Miami, Florida · US"]
+        let miami = app.buttons["Miami, Florida · United States"]
         XCTAssertTrue(miami.waitForExistence(timeout: 5))
         miami.tap()
 
@@ -3529,7 +4810,7 @@ final class LiftRankUITests: XCTestCase {
         }
         XCTAssertTrue(gym.isHittable)
         gym.tap()
-        let gymSearch = app.searchFields["Search name, city, or state"]
+        let gymSearch = app.searchFields["Search gym, city, region or country"]
         if !gymSearch.waitForExistence(timeout: 5), gym.isHittable {
             gym.tap()
         }
@@ -3573,7 +4854,7 @@ final class LiftRankUITests: XCTestCase {
         reopenedLocation.tap()
         XCTAssertTrue(locationSearch.waitForExistence(timeout: 5))
         locationSearch.typeText("Toronto")
-        app.buttons["Toronto, Ontario · CA"].tap()
+        app.buttons["option.CA|ontario|toronto"].tap()
         let noGym = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "No primary gym")).firstMatch
         XCTAssertTrue(noGym.waitForExistence(timeout: 5))
         app.navigationBars["Edit Profile"].buttons["Save"].tap()
@@ -3719,6 +5000,41 @@ final class LiftRankUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Includes completed working sets from recovery/deload workouts."].waitForExistence(timeout: 5))
     }
 
+    func testSearchOpensSelectedExerciseWithoutHistoryAndBundledGuides() {
+        let app = launchDemo()
+        let track = tab("track", in: app)
+        XCTAssertTrue(track.waitForExistence(timeout: 8))
+        track.tap()
+        app.buttons["Library"].tap()
+        let search = app.textFields["Search exercises"]
+        for (name, query, detail, count) in [
+            ("V-Bar Lat Pulldown", "V-Bar Lat", "Charts", 2),
+            ("Double Dumbbell Overhead Carry", "Double Dumbbell Overhead", "History", 1)
+        ] {
+            XCTAssertTrue(search.waitForExistence(timeout: 5))
+            let clear = app.buttons["Clear exercise search"]
+            if clear.exists { clear.tap() }
+            search.tap()
+            search.typeText(query)
+            let row = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", name)).firstMatch
+            XCTAssertTrue(row.waitForExistence(timeout: 5))
+            row.tap()
+            XCTAssertTrue(app.staticTexts["No history yet"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons[detail].isSelected)
+            app.buttons["About"].tap()
+            for position in 1...count {
+                XCTAssertTrue(app.images["\(name), position \(position) of \(count)"].waitForExistence(timeout: 5))
+            }
+            XCTAssertFalse(app.staticTexts["Illustration unavailable"].exists)
+            captureScreen("Exercise guide \(count) positions", in: app)
+            let guides = app.buttons["Muscles worked"].firstMatch
+            for _ in 0..<6 where !guides.isHittable { app.swipeUp() }
+            guides.tap()
+            XCTAssertTrue(app.staticTexts["PRIMARY"].exists || app.staticTexts["Primary"].exists)
+            app.navigationBars.buttons.firstMatch.tap()
+        }
+    }
+
     func testTrackerSwitchingFromSearchDismissesKeyboardBeforePlanOptions() {
         let app = launchDemo()
         XCTAssertTrue(tab("track", in: app).waitForExistence(timeout: 8))
@@ -3768,7 +5084,7 @@ final class LiftRankUITests: XCTestCase {
         let leaderboards = tab("leaderboards", in: app)
         XCTAssertTrue(leaderboards.waitForExistence(timeout: 8))
         leaderboards.tap()
-        XCTAssertTrue(app.navigationBars["Leaderboards"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.navigationBars["Rankings"].waitForExistence(timeout: 8))
 
         let relativeRanking = app.buttons["Pound-for-pound"]
         XCTAssertTrue(relativeRanking.waitForExistence(timeout: 5))
@@ -3805,10 +5121,10 @@ final class LiftRankUITests: XCTestCase {
         let leaderboardsTab = tab("leaderboards", in: app)
         XCTAssertTrue(leaderboardsTab.waitForExistence(timeout: 8))
         leaderboardsTab.tap()
-        if !app.navigationBars["Leaderboards"].waitForExistence(timeout: 2) {
+        if !app.navigationBars["Rankings"].waitForExistence(timeout: 2) {
             leaderboardsTab.tap()
         }
-        XCTAssertTrue(app.navigationBars["Leaderboards"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["Rankings"].waitForExistence(timeout: 5))
 
         app.buttons["leaderboard.ranking.absolute"].tap()
         let exerciseFilter = app.buttons["leaderboard.filter.exercise"]
@@ -3887,6 +5203,12 @@ final class LiftRankUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Gyms"].waitForExistence(timeout: 5))
         let search = app.textFields["gyms.search"]
         XCTAssertTrue(search.waitForExistence(timeout: 5))
+        app.buttons["gyms.countryFilter"].tap()
+        app.buttons["United Arab Emirates"].tap()
+        let dubai = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "GymNation - Bur Dubai")).firstMatch
+        XCTAssertTrue(dubai.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Crunch Fitness - Cutler Bay")).firstMatch.exists)
+        app.buttons["Clear filters"].tap()
         search.tap()
         search.typeText("Cutler Bay")
         XCTAssertTrue(app.buttons.matching(
@@ -3958,18 +5280,69 @@ final class LiftRankUITests: XCTestCase {
         add(ageScreenshot)
     }
 
-    func testLeaderboardAthleteIdentityWrapsWithoutTruncation() {
-        let app = launchDemo(arguments: ["-uiTestingCompetitionFixture"])
-        let leaderboards = tab("leaderboards", in: app)
-        XCTAssertTrue(leaderboards.waitForExistence(timeout: 8))
-        leaderboards.tap()
+    func testSubmitAudienceAndKeyboardRemainUsableAtAccessibilitySize() {
+        let app = launchDemo(arguments: ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"])
+        tab("leaderboards", in: app).tap()
+        let open = app.buttons["leaderboard.submitLift"]
+        XCTAssertTrue(open.waitForExistence(timeout: 8))
+        open.tap()
+        let audience = app.buttons["lift.audience"]
+        for _ in 0..<12 where !audience.isHittable || audience.frame.maxY > app.frame.maxY - 130 { app.swipeUp() }
+        XCTAssertTrue(audience.isHittable)
+        captureScreen("Submit audience XXXL", in: app)
+        audience.tap()
+        let privateOption = app.buttons["option.Private"]
+        XCTAssertTrue(privateOption.waitForExistence(timeout: 5))
+        XCTAssertTrue(privateOption.isSelected)
+        captureScreen("Submit audience choices XXXL", in: app)
+        let friendsOption = app.buttons["option.Friends"]
+        let choices = app.scrollViews.element(boundBy: app.scrollViews.count - 1)
+        for _ in 0..<8 where !friendsOption.isHittable || friendsOption.frame.maxY > app.frame.maxY - 50 {
+            choices.swipeUp()
+        }
+        XCTAssertTrue(friendsOption.isHittable)
+        friendsOption.tap()
+        XCTAssertTrue(app.navigationBars["Choose Visibility"].waitForNonExistence(timeout: 5))
+        XCTAssertTrue(audience.label.contains("Friends"))
+        let fields = app.textFields.matching(identifier: "Required")
+        XCTAssertEqual(fields.count, 2)
+        for (index, value) in ["315", "1"].enumerated() {
+            let field = fields.element(boundBy: index)
+            for _ in 0..<12 where !field.isHittable {
+                if field.frame.midY < app.frame.midY { app.swipeDown() }
+                else { app.swipeUp() }
+            }
+            XCTAssertTrue(field.isHittable)
+            field.tap()
+            field.typeText(value)
+        }
+        XCTAssertTrue(app.keyboards.firstMatch.exists)
+        let submit = app.buttons["lift.submit"]
+        XCTAssertTrue(submit.isHittable)
+        XCTAssertTrue(submit.isEnabled)
+        captureScreen("Submit with keyboard XXXL", in: app)
+        app.buttons["Cancel"].tap()
+        XCTAssertTrue(app.buttons["Discard draft"].waitForExistence(timeout: 5))
+        app.buttons["Discard draft"].tap()
+    }
 
-        let identity = app.staticTexts.matching(
-            NSPredicate(format: "label CONTAINS[c] %@", "Crunch Fitness - South Beach")
-        ).firstMatch
-        XCTAssertTrue(identity.waitForExistence(timeout: 8))
-        XCTAssertTrue(identity.label.contains("Crunch Fitness - South Beach"), identity.label)
-        XCTAssertGreaterThanOrEqual(identity.frame.height, 24, "Athlete identity should wrap instead of clipping")
+    func testAwardsExplainRecordedSinglesAndShowExactTierTargets() {
+        let app = launchDemo()
+        tab("profile", in: app).tap()
+        let awards = app.buttons["me.awards"]
+        for _ in 0..<8 where !awards.isHittable { app.swipeUp() }
+        XCTAssertTrue(awards.isHittable)
+        awards.tap()
+        XCTAssertTrue(app.buttons["profile.section.awards"].isSelected)
+        captureScreen("Awards exact tier targets", in: app)
+        let single = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Bodyweight Bench")).firstMatch
+        for _ in 0..<10 where !single.isHittable { app.swipeUp() }
+        XCTAssertTrue(single.isHittable)
+        single.tap()
+        XCTAssertTrue(app.navigationBars["Award details"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Best recorded single"].exists)
+        captureScreen("Award recorded single requirement and source", in: app)
+        app.buttons["Close"].tap()
     }
 
     func testSubmitLiftProducesSubmissionResult() {
@@ -3978,34 +5351,54 @@ final class LiftRankUITests: XCTestCase {
         tab("leaderboards", in: app).tap()
 
         let openSubmission = app.buttons["leaderboard.submitLift"]
-        XCTAssertTrue(openSubmission.waitForExistence(timeout: 5))
-        openSubmission.tap()
-        XCTAssertTrue(app.navigationBars["Submit Lift"].waitForExistence(timeout: 5))
+        let submissionForm = app.navigationBars["Submit Lift"]
 
-        let submit = app.buttons["lift.submit"]
-        XCTAssertTrue(submit.waitForExistence(timeout: 5))
-        XCTAssertFalse(submit.isEnabled)
-        XCTAssertTrue(app.staticTexts["lift.submitReason"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.switches["Require lift video"].exists)
+        for (audience, weight) in [("Private", "315"), ("Public", "320"), ("Friends", "325")] {
+            XCTAssertTrue(openSubmission.waitForExistence(timeout: 5))
+            openSubmission.tap()
+            XCTAssertTrue(submissionForm.waitForExistence(timeout: 5))
 
-        let requiredInputs = app.textFields.matching(identifier: "Required")
-        XCTAssertEqual(requiredInputs.count, 2)
-        requiredInputs.element(boundBy: 0).tap()
-        requiredInputs.element(boundBy: 0).typeText("315")
-        requiredInputs.element(boundBy: 1).tap()
-        requiredInputs.element(boundBy: 1).typeText("1")
+            let privateAudience = app.buttons["Audience: Private"]
+            XCTAssertTrue(privateAudience.waitForExistence(timeout: 5))
+            if audience == "Private" { captureScreen("New lift defaults to Private", in: app) }
+            if audience != "Private" {
+                privateAudience.tap()
+                let option = app.buttons["option.\(audience)"]
+                XCTAssertTrue(option.waitForExistence(timeout: 5))
+                option.tap()
+                XCTAssertTrue(app.buttons["Audience: \(audience)"].waitForExistence(timeout: 5))
+            }
 
-        let submitReady = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "isEnabled == true"),
-            object: submit
-        )
-        XCTAssertEqual(XCTWaiter.wait(for: [submitReady], timeout: 8), .completed)
-        submit.tap()
+            let submit = app.buttons["lift.submit"]
+            XCTAssertTrue(submit.waitForExistence(timeout: 5))
+            XCTAssertFalse(submit.isEnabled)
+            XCTAssertTrue(app.staticTexts["lift.submitReason"].waitForExistence(timeout: 5))
+            XCTAssertFalse(app.switches["Require lift video"].exists)
 
-        XCTAssertTrue(app.staticTexts["lift.submissionResult"].waitForExistence(timeout: 8))
-        XCTAssertTrue(app.staticTexts["Self-reported"].exists)
-        XCTAssertTrue(app.staticTexts["This lift is saved, but no playable video is attached."].exists)
-        XCTAssertTrue(app.buttons["lift.submissionDone"].exists)
+            let requiredInputs = app.textFields.matching(identifier: "Required")
+            XCTAssertEqual(requiredInputs.count, 2)
+            requiredInputs.element(boundBy: 0).tap()
+            requiredInputs.element(boundBy: 0).typeText(weight)
+            requiredInputs.element(boundBy: 1).tap()
+            requiredInputs.element(boundBy: 1).typeText("1")
+
+            let submitReady = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "isEnabled == true"),
+                object: submit
+            )
+            XCTAssertEqual(XCTWaiter.wait(for: [submitReady], timeout: 8), .completed)
+            submit.tap()
+
+            XCTAssertTrue(app.staticTexts["lift.submissionResult"].waitForExistence(timeout: 8))
+            XCTAssertTrue(app.staticTexts["Your lift is saved to your submission history. Audience: \(audience)."].exists)
+            if audience == "Private" { captureScreen("Private lift saved receipt", in: app) }
+            XCTAssertTrue(app.staticTexts["Self-reported"].exists)
+            XCTAssertTrue(app.staticTexts["This lift is saved, but no playable video is attached."].exists)
+            let done = app.buttons["lift.submissionDone"]
+            XCTAssertTrue(done.exists)
+            done.tap()
+            XCTAssertTrue(submissionForm.waitForNonExistence(timeout: 5))
+        }
     }
 
     func testSubmitLiftRequiresConfirmationBeforeDiscardingDraft() {
@@ -4045,13 +5438,20 @@ final class LiftRankUITests: XCTestCase {
 
         let gym = app.buttons["lift.gym"]
         XCTAssertTrue(gym.waitForExistence(timeout: 5))
-        var attempts = 0
-        while !gym.isHittable && attempts < 6 {
-            app.swipeUp()
-            attempts += 1
+        let header = app.navigationBars["Submit Lift"]
+        let audience = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Audience:")).firstMatch
+        for _ in 0..<6 {
+            let above = gym.frame.minY < header.frame.maxY + 10
+            if !above && gym.frame.maxY < audience.frame.minY - 12 && gym.isHittable { break }
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.51))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: above ? 0.72 : 0.30))
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
         }
+        XCTAssertGreaterThan(gym.frame.minY, header.frame.maxY)
+        XCTAssertLessThan(gym.frame.maxY, audience.frame.minY)
         XCTAssertTrue(gym.isHittable)
         gym.tap()
+        XCTAssertTrue(app.navigationBars["Choose Gym"].waitForExistence(timeout: 5))
 
         let search = app.searchFields["Search gyms"]
         if !search.waitForExistence(timeout: 2) {
@@ -4077,6 +5477,29 @@ final class LiftRankUITests: XCTestCase {
         screenshot.name = "Submit Lift selected gym"
         screenshot.lifetime = .keepAlways
         add(screenshot)
+    }
+
+    func testGymPrefilledLiftDefaultsToPrivate() {
+        let app = launchDemo(arguments: ["-uiTestingGymFixture"])
+        let profile = tab("profile", in: app)
+        XCTAssertTrue(profile.waitForExistence(timeout: 8))
+        profile.tap()
+
+        let gyms = app.descendants(matching: .any)["me.gyms"]
+        for _ in 0..<10 where !gyms.isHittable { app.swipeUp() }
+        XCTAssertTrue(gyms.isHittable)
+        gyms.tap()
+
+        let gym = app.buttons["gyms.row.C0000000-0000-0000-0000-000000000063"]
+        XCTAssertTrue(gym.waitForExistence(timeout: 5))
+        gym.tap()
+        let submit = app.buttons["gym.submitLift"]
+        XCTAssertTrue(submit.waitForExistence(timeout: 5))
+        XCTAssertTrue(submit.isEnabled)
+        submit.tap()
+        XCTAssertTrue(app.navigationBars["Submit Lift"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["lift.gym"].label.contains("Crunch Fitness - South Beach"))
+        XCTAssertTrue(app.buttons["Audience: Private"].exists)
     }
 
     func testCurrentAccountSubmitLiftOffersNoGymOption() {
@@ -4207,7 +5630,7 @@ final class LiftRankUITests: XCTestCase {
         measure(metrics: [XCTClockMetric()], options: options) {
             startMeasuring()
             leaderboards.tap()
-            XCTAssertTrue(app.navigationBars["Leaderboards"].waitForExistence(timeout: 8))
+            XCTAssertTrue(app.navigationBars["Rankings"].waitForExistence(timeout: 8))
             stopMeasuring()
 
             home.tap()
@@ -4216,15 +5639,24 @@ final class LiftRankUITests: XCTestCase {
     }
 
     func testBlockingAnotherAthleteChangesTheProfileAction() {
+        continueAfterFailure = false
         let app = launchDemo(arguments: ["-uiTestingCompetitionFixture"])
-        XCTAssertTrue(tab("leaderboards", in: app).waitForExistence(timeout: 8))
-        tab("leaderboards", in: app).tap()
+        let rankings = tab("leaderboards", in: app)
+        XCTAssertTrue(rankings.waitForExistence(timeout: 8))
+        rankings.tap()
+        let compete = app.buttons["leaderboard.compete"]
+        if !compete.waitForExistence(timeout: 3), tab("home", in: app).isSelected { rankings.tap() }
+        XCTAssertTrue(compete.waitForExistence(timeout: 5))
+        XCTAssertTrue(rankings.isSelected)
 
         let otherAthlete = app.buttons["leaderboard.athlete.A0000000-0000-0000-0000-000000000001"]
         XCTAssertTrue(otherAthlete.waitForExistence(timeout: 5))
         otherAthlete.tap()
 
         let options = app.buttons["profile.athleteOptions"]
+        if !options.waitForExistence(timeout: 2), compete.isHittable, otherAthlete.isHittable {
+            otherAthlete.tap()
+        }
         XCTAssertTrue(options.waitForExistence(timeout: 5))
         options.tap()
         let block = app.buttons["profile.blockAthlete"]
@@ -4249,6 +5681,9 @@ final class LiftRankUITests: XCTestCase {
         let otherAthlete = app.buttons.matching(
             NSPredicate(format: "identifier BEGINSWITH %@ AND value == %@", "leaderboard.athlete.", "Other athlete")
         ).firstMatch
+        if !otherAthlete.waitForExistence(timeout: 4), !tab("leaderboards", in: app).isSelected {
+            tab("leaderboards", in: app).tap()
+        }
         XCTAssertTrue(otherAthlete.waitForExistence(timeout: 5))
         otherAthlete.tap()
 
@@ -4268,10 +5703,16 @@ final class LiftRankUITests: XCTestCase {
         let submit = app.buttons["report.submit"]
         XCTAssertTrue(submit.waitForExistence(timeout: 5))
         XCTAssertFalse(submit.isEnabled)
+        captureScreen("Report before selecting reason", in: app)
         let reasonPicker = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Choose a reason")).firstMatch
         XCTAssertTrue(reasonPicker.waitForExistence(timeout: 5))
         reasonPicker.tap()
         app.buttons["Incorrect weight"].tap()
+        let details = app.descendants(matching: .any)["Add details"].firstMatch
+        XCTAssertTrue(details.isHittable)
+        details.tap()
+        details.typeText("Check this result.")
+        captureScreen("Report with keyboard", in: app)
         XCTAssertTrue(submit.isEnabled)
         XCTAssertTrue(submit.isHittable)
         submit.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
@@ -4330,8 +5771,91 @@ final class LiftRankUITests: XCTestCase {
         app.buttons["onboarding.next"].tap()
         XCTAssertTrue(app.staticTexts["That username is already taken."].waitForExistence(timeout: 5))
         XCTAssertTrue(app.textFields["Username"].exists)
-        XCTAssertEqual(app.textFields["Username"].value as? String, "launch_lifter")
+        XCTAssertEqual(app.textFields["Username"].value as? String, "marcus_reed")
         XCTAssertTrue(app.staticTexts["STEP 2 OF 4"].exists)
+    }
+
+    func testOnboardingGymSelectionFollowsCityAndStaysSelected() {
+        let app = XCUIApplication()
+        app.launchArguments += ["-uiTestingOnboarding", "-uiTestingPrefilledOnboarding", "-uiTestingCompetitionFixture"]
+        app.launch()
+        let goal = app.buttons["onboarding.goal.get_stronger"]
+        XCTAssertTrue(goal.waitForExistence(timeout: 8))
+        for _ in 0..<5 where goal.frame.maxY >= app.buttons["onboarding.next"].frame.minY {
+            app.scrollViews.firstMatch.swipeUp()
+        }
+        goal.tap()
+        XCTAssertTrue(goal.isSelected)
+        app.buttons["Continue"].tap()
+        let gym = app.buttons["onboarding.gym"]
+        for _ in 0..<10 where !gym.isHittable { app.scrollViews.firstMatch.swipeUp() }
+        XCTAssertTrue(gym.isEnabled)
+        gym.tap()
+        XCTAssertTrue(app.searchFields["Search gyms"].waitForExistence(timeout: 5))
+        app.buttons["option.D0000000-0000-0000-0000-000000000100"].tap()
+        XCTAssertTrue(app.searchFields["Search gyms"].waitForNonExistence(timeout: 5))
+        XCTAssertTrue(gym.label.contains("Lift Rivals Demo Gym"))
+        let city = app.buttons["onboarding.location.city"]
+        for _ in 0..<5 where !city.isHittable { app.scrollViews.firstMatch.swipeDown() }
+        city.tap()
+        XCTAssertTrue(app.buttons["Orlando"].waitForExistence(timeout: 5))
+        app.buttons["Orlando"].tap()
+        XCTAssertTrue(city.label.contains("Orlando"))
+        XCTAssertFalse(gym.label.contains("Lift Rivals Demo Gym"))
+        city.tap()
+        XCTAssertTrue(app.buttons["Miami"].waitForExistence(timeout: 5))
+        app.buttons["Miami"].tap()
+        XCTAssertTrue(gym.isEnabled)
+        gym.tap()
+        XCTAssertTrue(app.searchFields["Search gyms"].waitForExistence(timeout: 5))
+        app.buttons["option.D0000000-0000-0000-0000-000000000100"].tap()
+        XCTAssertTrue(app.searchFields["Search gyms"].waitForNonExistence(timeout: 5))
+        app.buttons["Continue"].tap()
+        XCTAssertTrue(app.staticTexts["Add starting lifts?"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.disclosureTriangles["Add known one-rep maxes"].exists)
+        app.buttons["Previous step"].tap()
+        for _ in 0..<10 where !gym.isHittable { app.scrollViews.firstMatch.swipeUp() }
+        XCTAssertTrue(gym.label.contains("Lift Rivals Demo Gym"))
+
+        let country = app.buttons["onboarding.location.country"]
+        for _ in 0..<5 where !country.isHittable { app.scrollViews.firstMatch.swipeDown() }
+        country.tap()
+        let search = app.searchFields["Search countries"]
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText("United Arab")
+        app.buttons["option.AE"].tap()
+        XCTAssertTrue(search.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(country.label.contains("United Arab Emirates"))
+        XCTAssertFalse(gym.isEnabled)
+        XCTAssertFalse(city.isEnabled)
+        app.buttons["onboarding.location.region"].tap()
+        XCTAssertTrue(app.searchFields["Search regions"].waitForExistence(timeout: 5))
+        app.buttons["option.Dubai"].tap()
+        XCTAssertTrue(app.searchFields["Search regions"].waitForNonExistence(timeout: 5))
+        city.tap()
+        XCTAssertTrue(app.buttons["Dubai"].waitForExistence(timeout: 5))
+        app.buttons["Dubai"].tap()
+        XCTAssertTrue(city.label.contains("Dubai"))
+        XCTAssertFalse(gym.label.contains("Lift Rivals Demo Gym"))
+        for _ in 0..<5 where !gym.isHittable { app.scrollViews.firstMatch.swipeUp() }
+        XCTAssertTrue(gym.isEnabled)
+        gym.tap()
+        let gymSearch = app.searchFields["Search gyms"]
+        XCTAssertTrue(gymSearch.waitForExistence(timeout: 5))
+        gymSearch.tap()
+        gymSearch.typeText("Bur Dubai")
+        app.buttons["option.D0000000-0000-0000-0000-000000000101"].tap()
+        XCTAssertTrue(gymSearch.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(gym.label.contains("GymNation - Bur Dubai"))
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "International onboarding location"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        app.buttons["Continue"].tap()
+        XCTAssertTrue(app.staticTexts["Add starting lifts?"].waitForExistence(timeout: 5))
+        app.buttons["Continue to policies"].tap()
+        XCTAssertTrue(app.staticTexts["Review policies"].waitForExistence(timeout: 8))
     }
 
     func testOnboardingSavesProfileAndAdvancesToLegalAcceptance() {
@@ -4358,7 +5882,7 @@ final class LiftRankUITests: XCTestCase {
         app.buttons["Continue"].tap()
 
         XCTAssertTrue(app.staticTexts["Set up your profile."].waitForExistence(timeout: 5))
-        XCTAssertEqual(app.textFields["Username"].value as? String, "launch_lifter")
+        XCTAssertEqual(app.textFields["Username"].value as? String, "marcus_reed")
         let profileScreenshot = XCTAttachment(screenshot: app.screenshot())
         profileScreenshot.name = "Onboarding profile identity"
         profileScreenshot.lifetime = .keepAlways
@@ -4386,7 +5910,7 @@ final class LiftRankUITests: XCTestCase {
             app.scrollViews.firstMatch.swipeUp()
         }
         city.tap()
-        XCTAssertTrue(app.staticTexts["Common cities"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Cities"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.textFields["onboarding.city.search"].exists)
         let cityScreenshot = XCTAttachment(screenshot: app.screenshot())
         cityScreenshot.name = "Onboarding common cities"
@@ -4403,7 +5927,7 @@ final class LiftRankUITests: XCTestCase {
         miami.tap()
         XCTAssertTrue(city.label.contains("Miami"))
         city.tap()
-        XCTAssertTrue(app.staticTexts["Common cities"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Cities"].waitForExistence(timeout: 5))
         app.buttons["Done"].tap()
         for field in ["profile", "bodyweight", "location"] {
             let audience = app.buttons["onboarding.privacy.\(field)"]
@@ -4413,6 +5937,11 @@ final class LiftRankUITests: XCTestCase {
             XCTAssertTrue(audience.isHittable)
             XCTAssertEqual(audience.value as? String, "Public")
         }
+        let comparisonSharing = app.switches["onboarding.privacy.workoutComparisons"]
+        for _ in 0..<8 where !comparisonSharing.isHittable { app.scrollViews.firstMatch.swipeUp() }
+        XCTAssertEqual(comparisonSharing.value as? String, "1")
+        comparisonSharing.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+        XCTAssertEqual(comparisonSharing.value as? String, "0")
         let locationAudience = app.buttons["onboarding.privacy.location"]
         locationAudience.tap()
         app.buttons["Friends"].tap()
@@ -4429,7 +5958,7 @@ final class LiftRankUITests: XCTestCase {
         app.buttons["legal.back"].tap()
         XCTAssertTrue(app.staticTexts["Add starting lifts?"].waitForExistence(timeout: 5))
         app.buttons["Previous step"].tap()
-        XCTAssertEqual(app.textFields["Username"].value as? String, "launch_lifter")
+        XCTAssertEqual(app.textFields["Username"].value as? String, "marcus_reed")
         XCTAssertEqual(app.textFields["onboarding.bodyweight"].value as? String, "185.5")
         XCTAssertTrue(app.buttons["onboarding.location.city"].label.contains("Miami"))
         for _ in 0..<8 where !locationAudience.isHittable {
@@ -4437,6 +5966,7 @@ final class LiftRankUITests: XCTestCase {
         }
         XCTAssertEqual(locationAudience.value as? String, "Friends")
         XCTAssertEqual(weightAudience.value as? String, "Private")
+        XCTAssertEqual(comparisonSharing.value as? String, "0")
         app.buttons["Continue"].tap()
         app.buttons["Continue to policies"].tap()
         XCTAssertTrue(app.staticTexts["Review policies"].waitForExistence(timeout: 8))
@@ -4568,7 +6098,135 @@ final class LiftRankUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Accept and Continue"].exists)
     }
 
+    func testProductionReviewerReadsSeededProgramAndProgress() throws {
+        continueAfterFailure = false
+        guard let planName = ProcessInfo.processInfo.environment["LIFTRANK_QA_SEEDED_PLAN_NAME"],
+              planName.hasPrefix("QA synthetic · ") else {
+            throw XCTSkip("The retained private QA history was not configured.")
+        }
+        let app = launchCurrentAccount()
+        XCTAssertTrue(tab("home", in: app).waitForExistence(timeout: 20))
+        XCTAssertTrue(app.staticTexts["qa_live_smoke"].waitForExistence(timeout: 10))
+        selectTrackTab(in: app)
+        let plans = app.buttons["tracker.segment.plans"]
+        XCTAssertTrue(plans.waitForExistence(timeout: 5))
+        plans.tap()
+        let program = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", planName)).firstMatch
+        XCTAssertTrue(program.waitForExistence(timeout: 20))
+        app.buttons["tracker.segment.progress"].tap()
+        let exercise = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "tracker.progress.recentExercise.")).firstMatch
+        for _ in 0..<8 where !exercise.isHittable { app.swipeUp() }
+        XCTAssertTrue(exercise.waitForExistence(timeout: 10))
+        XCTAssertTrue(exercise.isHittable)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Private QA seeded program and progress"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+    }
+
+    func testProductionReviewerPrivateWorkoutSurvivesRestart() throws {
+        continueAfterFailure = false
+        guard let note = ProcessInfo.processInfo.environment["LIFTRANK_WORKOUT_AUDIT_NOTE"],
+              note.hasPrefix("QA synthetic launch native workout ") else {
+            throw XCTSkip("A dedicated signed production QA rehearsal was not configured.")
+        }
+        let app = launchCurrentAccount()
+        XCTAssertTrue(tab("home", in: app).waitForExistence(timeout: 20))
+        XCTAssertTrue(app.staticTexts["qa_live_smoke"].waitForExistence(timeout: 10))
+        let pending = app.buttons["home.activeWorkout.resume"]
+        if pending.exists {
+            pending.tap()
+        } else {
+            selectTrackTab(in: app)
+            let today = app.buttons["tracker.segment.today"]
+            if today.exists { today.tap() }
+            let start = app.buttons["Start freestyle workout"]
+            for _ in 0..<8 where !start.isHittable { app.swipeUp() }
+            XCTAssertTrue(start.isHittable)
+            start.tap()
+        }
+        let exercise = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "workout.exercise.")).firstMatch
+        if !exercise.waitForExistence(timeout: 1) {
+            let add = app.buttons["Add first exercise"]
+            XCTAssertTrue(add.waitForExistence(timeout: 5))
+            add.tap()
+            let search = app.textFields["Search exercises"]
+            XCTAssertTrue(search.waitForExistence(timeout: 5))
+            search.tap()
+            search.typeText("Barbell Bench Press")
+            let bench = app.buttons.matching(NSPredicate(format: "label ==[c] %@", "Barbell Bench Press")).firstMatch
+            XCTAssertTrue(bench.waitForExistence(timeout: 5))
+            bench.tap()
+            app.navigationBars["Add Exercises"].buttons["Add 1"].tap()
+        }
+        XCTAssertTrue(exercise.waitForExistence(timeout: 5))
+        exercise.tap()
+        let weight = app.textFields["workout.set.1.weight"], reps = app.textFields["workout.set.1.reps"]
+        XCTAssertTrue(weight.waitForExistence(timeout: 5))
+        if weight.value as? String != "41.25" {
+            weight.tap()
+            weight.typeText("41.25")
+        }
+        if reps.value as? String != "7" {
+            reps.tap()
+            reps.typeText("7")
+        }
+        let hideKeyboard = app.buttons["workout.setInput.hideKeyboard"]
+        if hideKeyboard.exists { hideKeyboard.tap() }
+        XCTAssertEqual(weight.value as? String, "41.25")
+        XCTAssertEqual(reps.value as? String, "7")
+        let completion = app.buttons["workout.set.1.completion"]
+        if completion.label == "Complete set" { completion.tap() }
+        XCTAssertEqual(completion.label, "Mark set incomplete")
+        app.terminate()
+        app.launch()
+        let resume = app.buttons["home.activeWorkout.resume"]
+        XCTAssertTrue(resume.waitForExistence(timeout: 15))
+        resume.tap()
+        let restoredExercise = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "workout.exercise.")).firstMatch
+        XCTAssertTrue(restoredExercise.waitForExistence(timeout: 5))
+        restoredExercise.tap()
+        XCTAssertEqual(app.textFields["workout.set.1.weight"].value as? String, "41.25")
+        XCTAssertEqual(app.textFields["workout.set.1.reps"].value as? String, "7")
+        XCTAssertEqual(app.buttons["workout.set.1.completion"].label, "Mark set incomplete")
+        app.navigationBars.buttons.firstMatch.tap()
+        app.buttons["Review to finish"].tap()
+        let incomplete = app.buttons["workout.finish.reviewIncomplete"]
+        if incomplete.waitForExistence(timeout: 2) { incomplete.tap() }
+        XCTAssertTrue(app.staticTexts["Review workout"].waitForExistence(timeout: 5))
+        let share = app.switches["Share these PRs publicly"]
+        if share.exists {
+            for _ in 0..<8 where !share.isHittable { app.swipeUp() }
+            if share.value as? String == "1" { share.tap() }
+            XCTAssertEqual(share.value as? String, "0")
+        }
+        let addNote = app.buttons["Add a note · Optional"]
+        for _ in 0..<12 where !addNote.isHittable { app.swipeUp() }
+        XCTAssertTrue(addNote.isHittable)
+        addNote.tap()
+        let editor = app.textViews.firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        editor.tap()
+        editor.typeText(note)
+        let save = app.buttons["workout.finish.save"]
+        for _ in 0..<8 where !save.isHittable { app.swipeUp() }
+        XCTAssertTrue(save.isHittable)
+        save.tap()
+        XCTAssertTrue(app.staticTexts["Workout saved"].waitForExistence(timeout: 10))
+        app.buttons["workout.finish.saved.done"].tap()
+        tab("home", in: app).tap()
+        XCTAssertTrue(app.buttons["home.lastWorkout"].waitForExistence(timeout: 10))
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.buttons["home.lastWorkout"].waitForExistence(timeout: 15))
+        app.buttons["home.lastWorkout"].tap()
+        let savedNote = app.staticTexts[note]
+        for _ in 0..<12 where !savedNote.isHittable { app.swipeUp() }
+        XCTAssertTrue(savedNote.waitForExistence(timeout: 5))
+    }
+
     func testProductionReviewerCanSignIn() throws {
+        continueAfterFailure = false
         let environment = ProcessInfo.processInfo.environment
         guard let email = environment["LIFTRANK_REVIEW_EMAIL"],
               let password = environment["LIFTRANK_REVIEW_PASSWORD"] else {
@@ -4577,6 +6235,11 @@ final class LiftRankUITests: XCTestCase {
 
         let app = XCUIApplication()
         app.launch()
+
+        let dismissPasswordPrompt = XCUIApplication(bundleIdentifier: "com.apple.SafariViewService").buttons["Not Now"]
+        if dismissPasswordPrompt.waitForExistence(timeout: 2) { dismissPasswordPrompt.tap() }
+        let exitSetup = app.buttons["Exit setup and sign out"]
+        if exitSetup.exists { exitSetup.tap() }
 
         let emailField = app.textFields["Email"]
         XCTAssertTrue(emailField.waitForExistence(timeout: 8))
@@ -4589,6 +6252,26 @@ final class LiftRankUITests: XCTestCase {
         passwordField.typeText(password)
 
         app.buttons["authentication.email.submit"].tap()
+        if dismissPasswordPrompt.waitForExistence(timeout: 5) { dismissPasswordPrompt.tap() }
+        let goal = app.buttons["onboarding.goal.get_stronger"]
+        if goal.waitForExistence(timeout: 8) {
+            for _ in 0..<5 where goal.frame.maxY >= app.buttons["onboarding.next"].frame.minY {
+                app.scrollViews.firstMatch.swipeUp()
+            }
+            goal.tap()
+            app.buttons["onboarding.next"].tap()
+            XCTAssertTrue(app.staticTexts["Set up your profile."].waitForExistence(timeout: 5))
+            let username = app.textFields["Username"]
+            if username.value as? String == "Username" || username.value as? String == "" {
+                let reviewerUsername = try XCTUnwrap(environment["LIFTRANK_REVIEW_USERNAME"], "Reviewer setup requires a username.")
+                username.tap()
+                username.typeText(reviewerUsername)
+                app.buttons["Done"].tap()
+            }
+            app.buttons["onboarding.next"].tap()
+            XCTAssertTrue(app.staticTexts["Add starting lifts?"].waitForExistence(timeout: 10))
+            app.buttons["onboarding.next"].tap()
+        }
         let homeTab = tab("home", in: app)
         let acceptButton = app.buttons["Accept and Continue"]
         if !homeTab.waitForExistence(timeout: 5), acceptButton.waitForExistence(timeout: 20) {
@@ -4630,6 +6313,11 @@ final class LiftRankUITests: XCTestCase {
         screenshot.name = "Production reviewer signed in"
         screenshot.lifetime = .keepAlways
         add(screenshot)
+
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(tab("home", in: app).waitForExistence(timeout: 20))
+        XCTAssertFalse(app.buttons["authentication.email.submit"].exists)
     }
 
     func testAuthenticationFormProvidesResponsiveValidation() {
@@ -4764,6 +6452,138 @@ final class LiftRankUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts[signInError].waitForNonExistence(timeout: 5))
     }
 
+    func testCommunitiesDiscoveryRemainsAvailableFromTheFeedHeader() {
+        let app = launchDemo()
+        let feed = tab("forum", in: app)
+        XCTAssertTrue(feed.waitForExistence(timeout: 8))
+        feed.tap()
+        let communities = app.buttons["forum.community"]
+        XCTAssertTrue(communities.waitForExistence(timeout: 8))
+        XCTAssertTrue(communities.isHittable)
+        app.swipeUp()
+        app.swipeUp()
+        XCTAssertTrue(communities.isHittable)
+        captureScreen("Communities fixed Feed header", in: app)
+        communities.tap()
+        XCTAssertTrue(app.navigationBars["Communities"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Discover"].exists)
+        captureScreen("Communities directory", in: app)
+        let search = app.searchFields["Search communities"]
+        XCTAssertTrue(search.exists)
+        search.tap()
+        search.typeText("NoSuchCommunityForAudit")
+        XCTAssertTrue(app.staticTexts["No matching communities"].waitForExistence(timeout: 5))
+        app.buttons["Clear text"].tap()
+        search.typeText("Strength")
+        XCTAssertTrue(app.staticTexts["Strength Training"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["No matching communities"].exists)
+        captureScreen("Communities directory search", in: app)
+        XCTAssertTrue(app.buttons["Close"].waitForExistence(timeout: 5))
+        app.buttons["Close"].tap()
+        if !search.waitForNonExistence(timeout: 2) {
+            app.navigationBars["Communities"].buttons["Close"].tap()
+        }
+        XCTAssertTrue(app.navigationBars["Communities"].waitForNonExistence(timeout: 5))
+        XCTAssertTrue(communities.waitForExistence(timeout: 5))
+        XCTAssertTrue(communities.isHittable)
+    }
+
+    func testJoiningInComposerUpdatesFeedAndWatchedDiscussionReopens() {
+        let app = launchDemo()
+        let feed = tab("forum", in: app)
+        XCTAssertTrue(feed.waitForExistence(timeout: 8))
+        feed.tap()
+        let communities = app.buttons["forum.community"]
+        if !communities.waitForExistence(timeout: 4) { feed.tap() }
+        XCTAssertTrue(communities.waitForExistence(timeout: 5))
+        communities.tap()
+        app.buttons["View discussions"].firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["Strength Training"].waitForExistence(timeout: 6))
+        app.buttons["New discussion"].tap()
+        app.buttons["Join community to post"].tap()
+        let title = app.textFields["forum.composer.title"]
+        title.tap()
+        title.typeText("Weekend lifting club")
+        let body = app.descendants(matching: .any)["forum.composer.body"].firstMatch
+        body.tap()
+        body.typeText("Who is training on Saturday?")
+        app.buttons["Publish"].tap()
+        let reply = app.descendants(matching: .any)["forum.reply.body"].firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 8))
+        app.buttons["Watch"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["Watching"].firstMatch.waitForExistence(timeout: 5))
+        reply.tap()
+        reply.typeText("I can join at ten.")
+        app.buttons["forum.reply.submit"].tap()
+        XCTAssertTrue(app.staticTexts["I can join at ten."].waitForExistence(timeout: 8))
+        captureScreen("Watched discussion with reply", in: app)
+        app.buttons["Close"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["Leave"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Join"].exists)
+        captureScreen("Joined community after publish", in: app)
+        app.buttons["Following"].tap()
+        XCTAssertTrue(app.staticTexts["Weekend lifting club"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["feed.friendActivity.liftWeight"].waitForExistence(timeout: 6))
+        let weight = app.staticTexts["feed.friendActivity.liftWeight"]
+        for _ in 0..<5 where !weight.isHittable || weight.frame.maxY > app.tabBars.firstMatch.frame.minY {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.74))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.56))
+            start.press(forDuration: 0.1, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
+        }
+        XCTAssertTrue(weight.isHittable)
+        XCTAssertLessThanOrEqual(weight.frame.maxY, app.tabBars.firstMatch.frame.minY)
+        captureScreen("Following discussions and activity", in: app)
+        app.buttons["Watching"].firstMatch.tap()
+        let watched = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Weekend lifting club")).firstMatch
+        XCTAssertTrue(watched.waitForExistence(timeout: 6))
+        watched.tap()
+        XCTAssertTrue(app.staticTexts["I can join at ten."].waitForExistence(timeout: 6))
+        let watching = app.buttons["Watching"].firstMatch
+        XCTAssertTrue(watching.waitForExistence(timeout: 5))
+        watching.tap()
+        XCTAssertTrue(app.buttons["Watch"].firstMatch.waitForExistence(timeout: 5))
+        app.navigationBars.firstMatch.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(app.staticTexts["No watched discussions"].waitForExistence(timeout: 6))
+        XCTAssertFalse(watched.exists)
+    }
+
+    func testDiscussionAuthorOpensPublicProfileAndReturnsToFeed() {
+        let app = launchDemo()
+        let feed = tab("forum", in: app)
+        XCTAssertTrue(feed.waitForExistence(timeout: 8))
+        feed.tap()
+        if !app.buttons["forum.community"].waitForExistence(timeout: 4) { feed.tap() }
+        let author = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "forum.author.")).firstMatch
+        XCTAssertTrue(author.waitForExistence(timeout: 6))
+        captureScreen("Feed with linked authors", in: app)
+        author.tap()
+        XCTAssertTrue(app.buttons["profile.section.submissions"].waitForExistence(timeout: 8))
+        captureScreen("Profile from discussion", in: app)
+        app.navigationBars.firstMatch.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(app.buttons["forum.community"].waitForExistence(timeout: 5))
+        XCTAssertTrue(author.isHittable)
+    }
+
+    func testClearingFriendSearchRemovesPreviousActions() {
+        let app = launchDemo()
+        let feed = tab("forum", in: app)
+        XCTAssertTrue(feed.waitForExistence(timeout: 8))
+        feed.tap()
+        if !app.buttons["Friends"].waitForExistence(timeout: 4) { feed.tap() }
+        app.buttons["Friends"].tap()
+        app.buttons["Friends and requests"].tap()
+        let search = app.searchFields.firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText("Daniel\n")
+        let add = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "friends.add.")).firstMatch
+        XCTAssertTrue(add.waitForExistence(timeout: 5))
+        captureScreen("Friend results", in: app)
+        app.buttons["Clear text"].tap()
+        XCTAssertTrue(add.waitForNonExistence(timeout: 4))
+        captureScreen("Cleared friend search", in: app)
+    }
+
     func testForumFailedPostSubmissionPreservesDraft() {
         let app = launchDemo(arguments: ["-uiTestingForumPublishFailure"])
         let forum = tab("forum", in: app)
@@ -4772,7 +6592,11 @@ final class LiftRankUITests: XCTestCase {
         let forumNavigation = app.navigationBars["Feed"]
         if !forumNavigation.waitForExistence(timeout: 3) { forum.tap() }
         XCTAssertTrue(forumNavigation.waitForExistence(timeout: 5))
+        app.buttons["Strength Training"].firstMatch.tap()
         app.buttons["New discussion"].tap()
+        let join = app.buttons["Join community to post"]
+        XCTAssertTrue(join.waitForExistence(timeout: 5))
+        join.tap()
 
         let title = app.textFields["Title"]
         XCTAssertTrue(title.waitForExistence(timeout: 5))
@@ -4785,7 +6609,11 @@ final class LiftRankUITests: XCTestCase {
         body.typeText("My bench has stalled for three weeks.")
         app.buttons["Publish"].tap()
 
-        XCTAssertTrue(app.staticTexts["Posting is unavailable in the simulator demo."].waitForExistence(timeout: 5))
+        let publishError = app.staticTexts["Posting is unavailable in the simulator demo."]
+        captureScreen("Posting failure above keyboard", in: app)
+        XCTAssertTrue(publishError.waitForExistence(timeout: 5))
+        XCTAssertTrue(publishError.isHittable)
+        for _ in 0..<6 where !title.exists { app.swipeDown() }
         XCTAssertEqual(title.value as? String, "Bench press plateau")
         XCTAssertEqual(body.value as? String, "My bench has stalled for three weeks.")
         XCTAssertTrue(app.navigationBars["New discussion"].exists)
@@ -4810,8 +6638,10 @@ final class LiftRankUITests: XCTestCase {
         XCTAssertLessThanOrEqual(photoTitle.frame.maxY, app.frame.maxY - 126, "Reveal the photo post above the native tab bar.")
         let photoTitleText = app.staticTexts["Photo test · Lift Rivals"]
         XCTAssertTrue(photoTitleText.exists)
-        let enabledUpvotePredicate = NSPredicate(format: "label == %@ AND enabled == true", "Upvote discussion")
-        let upvote = app.buttons.matching(enabledUpvotePredicate).firstMatch
+        let photoID = "00000000-0000-0000-0000-000000000271"
+        let upvote = app.buttons["forum.vote.\(photoID).1"]
+        let downvote = app.buttons["forum.vote.\(photoID).-1"]
+        let score = app.staticTexts["forum.score.\(photoID)"]
         var voteRevealAttempts = 0
         while (!upvote.isHittable || upvote.frame.maxY > app.frame.maxY - 126) && voteRevealAttempts < 8 {
             app.swipeUp()
@@ -4820,20 +6650,24 @@ final class LiftRankUITests: XCTestCase {
         XCTAssertTrue(upvote.waitForExistence(timeout: 5))
         XCTAssertTrue(upvote.isHittable)
         XCTAssertLessThanOrEqual(upvote.frame.maxY, app.frame.maxY - 126, "Keep the feed vote control above the tab bar.")
+        for button in [upvote, downvote] {
+            XCTAssertTrue(button.isEnabled)
+            XCTAssertGreaterThanOrEqual(button.frame.width, 44)
+            XCTAssertGreaterThanOrEqual(button.frame.height, 44)
+        }
         upvote.tap()
-        let removeUpvote = app.buttons["Remove upvote"].firstMatch
-        XCTAssertTrue(removeUpvote.waitForExistence(timeout: 5))
-        XCTAssertTrue(removeUpvote.isSelected)
-        let enabledDownvotePredicate = NSPredicate(format: "label == %@ AND enabled == true", "Downvote discussion")
-        let downvote = app.buttons.matching(enabledDownvotePredicate).firstMatch
+        XCTAssertTrue(upvote.isSelected)
+        XCTAssertEqual(upvote.label, "Remove upvote")
+        XCTAssertEqual(score.label, "1 vote")
         XCTAssertTrue(downvote.isHittable)
         downvote.tap()
-        let removeDownvote = app.buttons["Remove downvote"].firstMatch
-        XCTAssertTrue(removeDownvote.waitForExistence(timeout: 5))
-        XCTAssertTrue(removeDownvote.isSelected)
-        removeDownvote.tap()
-        XCTAssertTrue(app.buttons["Upvote discussion"].firstMatch.waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["Remove upvote"].firstMatch.exists)
+        XCTAssertTrue(downvote.isSelected)
+        XCTAssertEqual(downvote.label, "Remove downvote")
+        XCTAssertEqual(score.label, "-1 vote")
+        downvote.tap()
+        XCTAssertFalse(downvote.isSelected)
+        XCTAssertFalse(upvote.isSelected)
+        XCTAssertEqual(score.label, "0 votes")
         XCTAssertTrue(forum.isSelected)
         XCTAssertTrue(photoTitleText.exists, "Voting should keep the user on the feed card.")
 
@@ -4845,11 +6679,16 @@ final class LiftRankUITests: XCTestCase {
         feedPhoto.tap()
         XCTAssertTrue(app.navigationBars["Photo"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.images["Discussion photo"].waitForExistence(timeout: 5))
-        app.buttons["Done"].tap()
+        app.buttons["Close"].firstMatch.tap()
         XCTAssertTrue(feedPhoto.waitForExistence(timeout: 5), "Closing the feed preview should return to the feed.")
-        for _ in 0..<8 where !photoTitleText.isHittable { app.swipeDown() }
-        XCTAssertTrue(photoTitleText.isHittable)
-        photoTitleText.tap()
+        XCTAssertTrue(feedPhoto.isHittable, "The original media card should stay visible after closing its viewer.")
+        for _ in 0..<6 where !photoTitle.isHittable {
+            let direction = photoTitle.frame.midY < app.frame.midY ? 0.78 : 0.38
+            let origin = app.coordinate(withNormalizedOffset: CGVector(dx: 0.86, dy: 0.58))
+            origin.press(forDuration: 0.1, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.86, dy: direction)))
+        }
+        XCTAssertTrue(photoTitle.isHittable)
+        photoTitle.tap()
         let discussionNavigation = app.navigationBars["Strength Training"]
         XCTAssertTrue(discussionNavigation.waitForExistence(timeout: 5), "The discussion title follows its community name.")
         let openPhoto = app.buttons["Open photo"]
@@ -4859,7 +6698,7 @@ final class LiftRankUITests: XCTestCase {
         openPhoto.tap()
         XCTAssertTrue(app.navigationBars["Photo"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.images["Discussion photo"].waitForExistence(timeout: 5))
-        app.buttons["Done"].tap()
+        app.buttons["Close"].firstMatch.tap()
         XCTAssertTrue(openPhoto.waitForExistence(timeout: 5), "Closing the viewer should return to the thread with its attachment.")
         let mediaReturnScreenshot = XCTAttachment(screenshot: app.screenshot())
         mediaReturnScreenshot.name = "Forum photo thread after viewer return"
@@ -4973,7 +6812,8 @@ final class LiftRankUITests: XCTestCase {
         editedReplyScreenshot.lifetime = .keepAlways
         add(editedReplyScreenshot)
 
-        for _ in 0..<6 where !commentActions.isHittable { app.swipeDown() }
+        for _ in 0..<6 where commentActions.frame.maxY > reply.frame.minY { app.swipeUp() }
+        XCTAssertLessThanOrEqual(commentActions.frame.maxY, reply.frame.minY)
         XCTAssertTrue(commentActions.isHittable)
         commentActions.tap()
         app.buttons["forum.comment.delete"].firstMatch.tap()

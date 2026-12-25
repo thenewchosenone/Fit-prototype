@@ -4,6 +4,7 @@ struct ActiveWorkoutSubstitutePickerView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
     let exercise: WorkoutExerciseSnapshot
+    var onSubstituted: (() -> Void)? = nil
     @State private var pendingSubstitute: TrainingExerciseCatalogItem?
 
     private var hasUnfinishedInput: Bool {
@@ -52,8 +53,7 @@ struct ActiveWorkoutSubstitutePickerView: View {
                                         if hasUnfinishedInput {
                                             pendingSubstitute = substitute
                                         } else {
-                                            _ = appState.substituteActiveWorkoutExercise(exercise, with: substitute)
-                                            dismiss()
+                                            applySubstitute(substitute)
                                         }
                                     } label: {
                                         HStack(spacing: 13) {
@@ -105,8 +105,7 @@ struct ActiveWorkoutSubstitutePickerView: View {
             ) {
                 Button("Clear entries and substitute") {
                     if let pendingSubstitute {
-                        _ = appState.substituteActiveWorkoutExercise(exercise, with: pendingSubstitute)
-                        dismiss()
+                        applySubstitute(pendingSubstitute)
                     }
                     pendingSubstitute = nil
                 }
@@ -120,6 +119,12 @@ struct ActiveWorkoutSubstitutePickerView: View {
                 }
             }
         }
+    }
+
+    private func applySubstitute(_ substitute: TrainingExerciseCatalogItem) {
+        guard appState.substituteActiveWorkoutExercise(exercise, with: substitute) != nil else { return }
+        onSubstituted?()
+        dismiss()
     }
 }
 

@@ -216,26 +216,75 @@ enum MeasurementFormatting {
 
     static func awardDisplay(for achievement: Achievement, unit: UnitSystem) -> Achievement {
         var display = achievement
-        if achievement.title == "1 Training Hours" {
+        if achievement.title.contains("Verified Lift") {
+            display.title = achievement.title.replacingOccurrences(of: "Verified", with: "Evidence-marked")
+            display.description = "Counts submissions marked for video evidence, community verification, or competition verification. Review approval and ranking eligibility are tracked separately."
+        } else if achievement.title == "First Lift Logged" || achievement.title.hasSuffix(" Lifts Logged") {
+            display.title = achievement.title.replacingOccurrences(of: "Logged", with: "Submitted")
+            display.description = "Record lift submissions. Public sharing and ranking approval are not required."
+        } else if achievement.title == "1 Training Hours" {
             display.title = "1 Training Hour"
             display.description = "Accumulate 1 hour of training time."
         } else if achievement.title == "1 Programs Started" {
             display.title = "1 Program Started"
             display.description = "Start 1 structured training program."
         } else if let liftMilestone = liftAwardMilestone(for: achievement.title) {
-            let formattedWeight = formattedAwardWeight(pounds: liftMilestone.pounds, unit: unit)
+            let formattedWeight = formattedAwardWeight(pounds: liftMilestone.pounds, unit: .pounds)
             display.title = "\(formattedWeight) \(liftMilestone.exercise)"
-            display.description = "\(liftMilestone.exercise) \(formattedWeight.lowercased())."
+            display.description = "Log a \(liftMilestone.pounds.formatted()) lb \(liftMilestone.exercise.lowercased()) single in a completed working set or lift submission. Estimated 1RMs do not count."
         } else if let totalPounds = totalAwardPounds(for: achievement.title) {
-            let formattedTotal = formattedAwardWeight(pounds: totalPounds, unit: unit)
+            let formattedTotal = formattedAwardWeight(pounds: totalPounds, unit: .pounds)
             display.title = "\(formattedTotal) Total"
-            display.description = "Build a \(formattedTotal) bench, squat, and deadlift total."
+            display.description = "Build a \(totalPounds.formatted()) lb total from your best recorded bench, squat, and deadlift singles. Estimated 1RMs do not count."
         } else if let volumeKilograms = volumeAwardKilograms(for: achievement.title) {
-            let formattedVolume = formattedAwardWeight(kilograms: volumeKilograms, unit: unit)
+            let formattedVolume = formattedAwardWeight(kilograms: volumeKilograms, unit: .kilograms)
             display.title = "\(formattedVolume) Lifted Volume"
-            display.description = "Move \(formattedVolume) of lifted working-set volume."
+            display.description = "Move \(volumeKilograms.formatted()) kg of lifted working-set volume."
+        }
+        if achievement.title.contains("Bodyweight"),
+           ["Bench", "Squat", "Deadlift"].contains(where: achievement.title.contains) {
+            display.description += " Use a recorded single from a completed working set or lift submission; estimated 1RMs do not count."
         }
         return display
+    }
+
+    static func awardWeightProgress(currentKilograms: Double, targetKilograms: Double, unit: UnitSystem) -> String {
+        let progress = awardMetricProgress(
+            current: convert(currentKilograms, from: .kilograms, to: unit),
+            target: convert(targetKilograms, from: .kilograms, to: unit),
+            unit: unit.shortLabel,
+            remaining: targetKilograms - currentKilograms
+                > 0 ? convert(targetKilograms - currentKilograms, from: .kilograms, to: unit) : 0
+        )
+        guard currentKilograms < targetKilograms else { return progress }
+        let target = convert(targetKilograms, from: .kilograms, to: unit)
+        let nearestInput = (target * 100).rounded() / 100
+        let minimum = awardMinimumWeight(kilograms: targetKilograms, unit: unit)
+        guard minimum > nearestInput else { return progress }
+        let minimumLabel = minimum.formatted(.number.precision(.fractionLength(0...2)))
+        return "\(progress) · Log at least \(minimumLabel) \(unit.shortLabel)"
+    }
+
+    static func awardMinimumWeight(kilograms: Double, unit: UnitSystem) -> Double {
+        let converted = convert(kilograms, from: .kilograms, to: unit)
+        var hundredths = (converted * 100).rounded()
+        if normalizeToKilograms(hundredths / 100, unit: unit) < kilograms {
+            hundredths += 1
+        }
+        return hundredths / 100
+    }
+
+    static func awardMetricProgress(current: Double, target: Double, unit: String, remaining: Double? = nil) -> String {
+        func label(_ value: Double) -> String {
+            "\(value.formatted(.number.precision(.fractionLength(0...2)))) \(unit)"
+        }
+        let currentLabel = label(current)
+        let targetLabel = label(target)
+        let progress = "\(currentLabel) / \(targetLabel)"
+        let remaining = remaining ?? (target - current)
+        guard remaining > 0, currentLabel == targetLabel else { return progress }
+        let remainder = remaining < 0.01 ? "<\(label(0.01))" : label(remaining)
+        return "\(progress) · \(remainder) remaining"
     }
 
     static func formattedAwardWeight(pounds: Double, unit: UnitSystem) -> String {

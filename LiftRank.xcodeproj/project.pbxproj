@@ -38,6 +38,10 @@
 		100000000000000000000027 /* Services/AppServiceContainer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000029 /* Services/AppServiceContainer.swift */; };
 		100000000000000000000028 /* Supabase in Frameworks */ = {isa = PBXBuildFile; productRef = B00000000000000000000001 /* Supabase */; };
 		100000000000000000000029 /* BackendFoundationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000030 /* BackendFoundationTests.swift */; };
+		A91212000000000000000005 /* program-reference.json in Resources */ = {isa = PBXBuildFile; fileRef = B91212000000000000000005 /* program-reference.json */; };
+		A91212000000000000000004 /* MediaRecoveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B91212000000000000000004 /* MediaRecoveryTests.swift */; };
+		A91212000000000000000003 /* WorkoutProgramParityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B91212000000000000000003 /* WorkoutProgramParityTests.swift */; };
+		A91212000000000000000002 /* CompeteTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B91212000000000000000002 /* CompeteTests.swift */; };
 		100000000000000000000031 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000032 /* Assets.xcassets */; };
 		100000000000000000000032 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000033 /* PrivacyInfo.xcprivacy */; };
 		100000000000000000000363 /* ThirdPartyNotices.txt in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000363 /* ThirdPartyNotices.txt */; };
@@ -65,6 +69,8 @@
 		100000000000000000000054 /* Data/Supabase/SupabaseProfileMapper.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000057 /* Data/Supabase/SupabaseProfileMapper.swift */; };
 		100000000000000000000055 /* Domain/Competition/WeightClassCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000058 /* Domain/Competition/WeightClassCatalog.swift */; };
 		100000000000000000000056 /* Features/Competition/CompetitionStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000059 /* Features/Competition/CompetitionStore.swift */; };
+		A91212000000000000000001 /* Features/Competition/CompeteView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B91212000000000000000001 /* Features/Competition/CompeteView.swift */; };
+		A912120000000000000000EF /* Features/Competition/MatchupDashboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B912120000000000000000EF /* Features/Competition/MatchupDashboard.swift */; };
 		100000000000000000000071 /* Core/DesignSystem/NumericInputControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000074 /* Core/DesignSystem/NumericInputControls.swift */; };
 		100000000000000000000072 /* Core/DesignSystem/LiftButtonsAndEmptyStates.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000075 /* Core/DesignSystem/LiftButtonsAndEmptyStates.swift */; };
 		100000000000000000000073 /* Core/DesignSystem/LiftSurfaces.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000076 /* Core/DesignSystem/LiftSurfaces.swift */; };
@@ -124,9 +130,13 @@
 		100000000000000000000163 /* Features/Profile/TopLiftCardDetails.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000306 /* Features/Profile/TopLiftCardDetails.swift */; };
 		100000000000000000000161 /* Features/Community/ForumStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000304 /* Features/Community/ForumStore.swift */; };
 		100000000000000000000351 /* Features/Community/ForumViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000351 /* Features/Community/ForumViews.swift */; };
+		100000000000000000000355 /* Features/Community/FollowingFeedView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000355 /* Features/Community/FollowingFeedView.swift */; };
+		100000000000000000000356 /* Features/Competition/RivalSeasonView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000356 /* Features/Competition/RivalSeasonView.swift */; };
+		100000000000000000000357 /* Features/Training/Progress/TrainingAnalyticsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000357 /* Features/Training/Progress/TrainingAnalyticsView.swift */; };
 		100000000000000000000360 /* Features/Community/ForumMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000360 /* Features/Community/ForumMedia.swift */; };
 		100000000000000000000361 /* forum-demo-photo.png in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000361 /* forum-demo-photo.png */; };
 		100000000000000000000362 /* forum-demo-video.mp4 in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000362 /* forum-demo-video.mp4 */; };
+		A91212000000000000000000 /* ExerciseGuides in Resources */ = {isa = PBXBuildFile; fileRef = B91212000000000000000000 /* ExerciseGuides */; };
 		100000000000000000000162 /* Features/Community/ReportViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000305 /* Features/Community/ReportViews.swift */; };
 		100000000000000000000157 /* Features/Training/Library/ExerciseCatalogIcon.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000301 /* Features/Training/Library/ExerciseCatalogIcon.swift */; };
 		100000000000000000000158 /* Features/Training/Library/ExerciseLibraryDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000302 /* Features/Training/Library/ExerciseLibraryDetailView.swift */; };
@@ -200,6 +210,10 @@
 		200000000000000000000028 /* Services/SupabaseServices.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Services/SupabaseServices.swift; sourceTree = "<group>"; };
 		200000000000000000000029 /* Services/AppServiceContainer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Services/AppServiceContainer.swift; sourceTree = "<group>"; };
 		200000000000000000000030 /* BackendFoundationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackendFoundationTests.swift; sourceTree = "<group>"; };
+		B91212000000000000000005 /* program-reference.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = program-reference.json; sourceTree = "<group>"; };
+		B91212000000000000000004 /* MediaRecoveryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaRecoveryTests.swift; sourceTree = "<group>"; };
+		B91212000000000000000003 /* WorkoutProgramParityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkoutProgramParityTests.swift; sourceTree = "<group>"; };
+		B91212000000000000000002 /* CompeteTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompeteTests.swift; sourceTree = "<group>"; };
 		200000000000000000000032 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		200000000000000000000033 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		200000000000000000000363 /* ThirdPartyNotices.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = ThirdPartyNotices.txt; sourceTree = "<group>"; };
@@ -229,6 +243,8 @@
 		200000000000000000000057 /* Data/Supabase/SupabaseProfileMapper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Data/Supabase/SupabaseProfileMapper.swift; sourceTree = "<group>"; };
 		200000000000000000000058 /* Domain/Competition/WeightClassCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Domain/Competition/WeightClassCatalog.swift; sourceTree = "<group>"; };
 		200000000000000000000059 /* Features/Competition/CompetitionStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Features/Competition/CompetitionStore.swift; sourceTree = "<group>"; };
+		B91212000000000000000001 /* Features/Competition/CompeteView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Features/Competition/CompeteView.swift; sourceTree = "<group>"; };
+		B912120000000000000000EF /* Features/Competition/MatchupDashboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Features/Competition/MatchupDashboard.swift; sourceTree = "<group>"; };
 		200000000000000000000074 /* Core/DesignSystem/NumericInputControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Core/DesignSystem/NumericInputControls.swift; sourceTree = "<group>"; };
 		200000000000000000000075 /* Core/DesignSystem/LiftButtonsAndEmptyStates.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Core/DesignSystem/LiftButtonsAndEmptyStates.swift; sourceTree = "<group>"; };
 		200000000000000000000076 /* Core/DesignSystem/LiftSurfaces.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Core/DesignSystem/LiftSurfaces.swift; sourceTree = "<group>"; };
@@ -299,9 +315,13 @@
 		200000000000000000000303 /* Features/Training/Library/ExerciseMuscleMapView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Features/Training/Library/ExerciseMuscleMapView.swift; sourceTree = "<group>"; };
 		200000000000000000000304 /* Features/Community/ForumStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Features/Community/ForumStore.swift; sourceTree = "<group>"; };
 		200000000000000000000351 /* Features/Community/ForumViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Features/Community/ForumViews.swift; sourceTree = "<group>"; };
+		200000000000000000000355 /* Features/Community/FollowingFeedView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Features/Community/FollowingFeedView.swift; sourceTree = "<group>"; };
+		200000000000000000000356 /* Features/Competition/RivalSeasonView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Features/Competition/RivalSeasonView.swift; sourceTree = "<group>"; };
+		200000000000000000000357 /* Features/Training/Progress/TrainingAnalyticsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Features/Training/Progress/TrainingAnalyticsView.swift; sourceTree = "<group>"; };
 		200000000000000000000360 /* Features/Community/ForumMedia.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Features/Community/ForumMedia.swift; sourceTree = "<group>"; };
 		200000000000000000000361 /* forum-demo-photo.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = Resources/DemoMedia/forum-demo-photo.png; sourceTree = "<group>"; };
 		200000000000000000000362 /* forum-demo-video.mp4 */ = {isa = PBXFileReference; lastKnownFileType = file; path = Resources/DemoMedia/forum-demo-video.mp4; sourceTree = "<group>"; };
+		B91212000000000000000000 /* ExerciseGuides */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Resources/ExerciseGuides; sourceTree = "<group>"; };
 		200000000000000000000305 /* Features/Community/ReportViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Features/Community/ReportViews.swift; sourceTree = "<group>"; };
 		200000000000000000000306 /* Features/Profile/TopLiftCardDetails.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Features/Profile/TopLiftCardDetails.swift; sourceTree = "<group>"; };
 		200000000000000000000311 /* WorkoutPresentationFormattingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkoutPresentationFormattingTests.swift; sourceTree = "<group>"; };
@@ -422,9 +442,13 @@
 				200000000000000000000303 /* Features/Training/Library/ExerciseMuscleMapView.swift */,
 				200000000000000000000304 /* Features/Community/ForumStore.swift */,
 				200000000000000000000351 /* Features/Community/ForumViews.swift */,
+				200000000000000000000355 /* Features/Community/FollowingFeedView.swift */,
+				200000000000000000000356 /* Features/Competition/RivalSeasonView.swift */,
+				200000000000000000000357 /* Features/Training/Progress/TrainingAnalyticsView.swift */,
 				200000000000000000000360 /* Features/Community/ForumMedia.swift */,
 				200000000000000000000361 /* forum-demo-photo.png */,
 				200000000000000000000362 /* forum-demo-video.mp4 */,
+				B91212000000000000000000 /* ExerciseGuides */,
 				200000000000000000000305 /* Features/Community/ReportViews.swift */,
 				200000000000000000000045 /* Features/Training/Summary/WorkoutSummaryView.swift */,
 				200000000000000000000046 /* Features/Training/CompletedWorkout/CompletedWorkoutDetailView.swift */,
@@ -452,6 +476,8 @@
 				200000000000000000000058 /* Domain/Competition/WeightClassCatalog.swift */,
 				200000000000000000000260 /* Domain/Competition/LeaderboardDomainModels.swift */,
 				200000000000000000000059 /* Features/Competition/CompetitionStore.swift */,
+				B91212000000000000000001 /* Features/Competition/CompeteView.swift */,
+				B912120000000000000000EF /* Features/Competition/MatchupDashboard.swift */,
 				200000000000000000000074 /* Core/DesignSystem/NumericInputControls.swift */,
 				200000000000000000000075 /* Core/DesignSystem/LiftButtonsAndEmptyStates.swift */,
 				200000000000000000000076 /* Core/DesignSystem/LiftSurfaces.swift */,
@@ -498,6 +524,10 @@
 			children = (
 				200000000000000000000019 /* RankingCalculatorTests.swift */,
 				200000000000000000000030 /* BackendFoundationTests.swift */,
+				B91212000000000000000005 /* program-reference.json */,
+				B91212000000000000000004 /* MediaRecoveryTests.swift */,
+				B91212000000000000000003 /* WorkoutProgramParityTests.swift */,
+				B91212000000000000000002 /* CompeteTests.swift */,
 				200000000000000000000311 /* WorkoutPresentationFormattingTests.swift */,
 			);
 			path = LiftRankTests;
@@ -638,6 +668,7 @@
 				100000000000000000000363 /* ThirdPartyNotices.txt in Resources */,
 				100000000000000000000361 /* forum-demo-photo.png in Resources */,
 				100000000000000000000362 /* forum-demo-video.mp4 in Resources */,
+				A91212000000000000000000 /* ExerciseGuides in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -645,6 +676,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A91212000000000000000005 /* program-reference.json in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -730,6 +762,9 @@
 				100000000000000000000159 /* Features/Training/Library/ExerciseMuscleMapView.swift in Sources */,
 				100000000000000000000161 /* Features/Community/ForumStore.swift in Sources */,
 				100000000000000000000351 /* Features/Community/ForumViews.swift in Sources */,
+				100000000000000000000355 /* Features/Community/FollowingFeedView.swift in Sources */,
+				100000000000000000000356 /* Features/Competition/RivalSeasonView.swift in Sources */,
+				100000000000000000000357 /* Features/Training/Progress/TrainingAnalyticsView.swift in Sources */,
 				100000000000000000000360 /* Features/Community/ForumMedia.swift in Sources */,
 				100000000000000000000162 /* Features/Community/ReportViews.swift in Sources */,
 				100000000000000000000042 /* Features/Training/Summary/WorkoutSummaryView.swift in Sources */,
@@ -757,6 +792,8 @@
 				100000000000000000000266 /* Domain/Workouts/WorkoutProgramDomainModels.swift in Sources */,
 				100000000000000000000314 /* Domain/IdentityDomainModels.swift in Sources */,
 				100000000000000000000056 /* Features/Competition/CompetitionStore.swift in Sources */,
+				A91212000000000000000001 /* Features/Competition/CompeteView.swift in Sources */,
+				A912120000000000000000EF /* Features/Competition/MatchupDashboard.swift in Sources */,
 				100000000000000000000071 /* Core/DesignSystem/NumericInputControls.swift in Sources */,
 				100000000000000000000072 /* Core/DesignSystem/LiftButtonsAndEmptyStates.swift in Sources */,
 				100000000000000000000073 /* Core/DesignSystem/LiftSurfaces.swift in Sources */,
@@ -801,6 +838,9 @@
 			files = (
 				100000000000000000000019 /* RankingCalculatorTests.swift in Sources */,
 				100000000000000000000029 /* BackendFoundationTests.swift in Sources */,
+				A91212000000000000000004 /* MediaRecoveryTests.swift in Sources */,
+				A91212000000000000000003 /* WorkoutProgramParityTests.swift in Sources */,
+				A91212000000000000000002 /* CompeteTests.swift in Sources */,
 				100000000000000000000323 /* WorkoutPresentationFormattingTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -954,7 +994,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = LiftRankApp/LiftRankDebug.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 52;
+				CURRENT_PROJECT_VERSION = 56;
 				DEVELOPMENT_ASSET_PATHS = "";
 				DEVELOPMENT_TEAM = 32TGWTQNP8;
 				ENABLE_PREVIEWS = YES;
@@ -968,7 +1008,7 @@
 				LIFTRANK_BACKEND_ENVIRONMENT = staging;
 				LIFTRANK_SUPABASE_ANON_KEY = "sb_publishable_-E0_LDnNoeWSsumsaRn1ww_gPYt89mY";
 				LIFTRANK_SUPABASE_URL = "https://dfpvamnucwyafxklnjwt.supabase.co";
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 1.0.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.liftrank.app;
 				PRODUCT_NAME = LiftRank;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -987,7 +1027,7 @@
 				CODE_SIGN_ENTITLEMENTS = LiftRankApp/LiftRank.entitlements;
 				CODE_SIGN_IDENTITY = "Apple Distribution";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 52;
+				CURRENT_PROJECT_VERSION = 56;
 				DEVELOPMENT_ASSET_PATHS = "";
 				DEVELOPMENT_TEAM = 32TGWTQNP8;
 				ENABLE_CODE_COVERAGE = NO;
@@ -1008,7 +1048,7 @@
 				LIFTRANK_BACKEND_ENVIRONMENT = production;
 				LIFTRANK_SUPABASE_ANON_KEY = "sb_publishable_5dg5sIRy7DCibFdf-_cKlA_WZZmp8yf";
 				LIFTRANK_SUPABASE_URL = "https://ikjgbsrlriqiusuvezco.supabase.co";
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 1.0.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.liftrank.app;
 				PRODUCT_NAME = LiftRank;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";

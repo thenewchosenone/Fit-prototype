@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import AuthenticationServices
 
 enum SettingsSection: String, Hashable {
     case units
@@ -53,6 +54,7 @@ struct SettingsView: View {
     }
     @State private var confirmingSignOut = false
     @State private var confirmingDeletion = false
+    @State private var appleDeletionCode: String?
     @State private var confirmingDemoReset = false
     @State private var isSavingSettings = false
     @State private var hasLoadedDraft = false
@@ -62,7 +64,10 @@ struct SettingsView: View {
     @State private var guestPassword = ""
     @Environment(\.openURL) private var openURL
 
-    init(initialSection: SettingsSection? = nil) {
+    private let fromPublicPreview: Bool
+
+    init(initialSection: SettingsSection? = nil, fromPublicPreview: Bool = false) {
+        self.fromPublicPreview = fromPublicPreview
         _activeSection = State(initialValue: initialSection)
     }
 
@@ -138,6 +143,33 @@ struct SettingsView: View {
                         Button("Sign Out", role: .destructive) { confirmingSignOut = true }
                             .disabled(appState.accountOperationInProgress)
                         if appState.isAuthenticated && !appState.isDemoMode {
+                            if appState.hasAppleAuthorization {
+                                Text(appleDeletionCode == nil
+                                    ? "Before deleting, confirm with Apple to also revoke Apple access automatically. If Apple confirmation is unavailable, you can still delete below and revoke access in Apple Settings."
+                                    : "Apple confirmed. You can now delete your account and revoke Apple access.")
+                                    .font(.caption).foregroundStyle(Color.liftMuted)
+                                SignInWithAppleButton(.continue) { request in
+                                    request.requestedScopes = []
+                                } onCompletion: { result in
+                                    switch result {
+                                    case .success(let authorization):
+                                        guard let credential = authorization.credential as? ASAuthorizationAppleIDCredential,
+                                              credential.user == AppleIdentityStore.userIdentifier,
+                                              let data = credential.authorizationCode,
+                                              let code = String(data: data, encoding: .utf8) else {
+                                            appleDeletionCode = nil
+                                            appState.accountMessage = "Confirm with the Apple account linked to Lift Rivals."
+                                            return
+                                        }
+                                        appleDeletionCode = code
+                                    case .failure(let error):
+                                        appleDeletionCode = nil
+                                        appState.accountMessage = error.localizedDescription
+                                    }
+                                }
+                                .frame(height: 44)
+                                .disabled(appState.accountOperationInProgress)
+                            }
                             Button("Delete Account", role: .destructive) {
                                 appState.accountMessage = nil
                                 confirmingDeletion = true
@@ -161,9 +193,16 @@ struct SettingsView: View {
                             get: { privacy.workoutStatsAudience ?? .privateProfile },
                             set: { privacy.workoutStatsAudience = $0 }
                         ))
-                        Text("Workout stats share only workout counts and the latest workout date. Your full workout history and sets stay private.")
+                        Text("Workout stats share only workout counts and the latest workout date. This setting does not share individual sets.")
                             .font(.caption)
                             .foregroundStyle(Color.liftMuted)
+                        Toggle("Share workout sets for comparisons", isOn: Binding(
+                            get: { privacy.shareWorkoutComparisons ?? false },
+                            set: { privacy.shareWorkoutComparisons = $0 }
+                        ))
+                        .accessibilityIdentifier("settings.shareWorkoutComparisons")
+                        Text("When your profile is Public, signed-in lifters can compare your completed weighted working sets: exercise, weight, reps, date and recorded equipment setup. Comparisons do not include notes, bodyweight or full workouts. Turning this off stops future comparison requests from receiving workout sets; public lift submissions stay public.")
+                            .font(.caption).foregroundStyle(Color.liftMuted)
                         Toggle("Share workout starts with friends", isOn: Binding(
                             get: { privacy.shareWorkoutStartsWithFriends ?? false },
                             set: { privacy.shareWorkoutStartsWithFriends = $0 }
@@ -172,24 +211,21 @@ struct SettingsView: View {
                             get: { privacy.sharePRsWithFriends ?? false },
                             set: { privacy.sharePRsWithFriends = $0 }
                         ))
-                        Text("Activity is off by default and visible only to accepted friends. Shared top lifts must also be visible to friends and clear of moderation restrictions.")
+                        Text("Activity is off by default. Accepted friends must also be able to view your profile. Shared top lifts must be visible to friends and clear of moderation restrictions.")
                             .font(.caption)
                             .foregroundStyle(Color.liftMuted)
                         Toggle("Show lift videos", isOn: $privacy.showLiftVideos)
                         DisclosureGroup("How visibility works") {
-                            Text("Profile visibility limits who can open your profile. Field settings apply within that audience. Achievements and unlocked badges stay private. Relative-strength values may indirectly reveal bodyweight.")
+                            Text("Profile visibility limits who can open your profile. Field settings apply within that audience. Personal awards and unlocked badges stay private. Public achievements reflect shared lifts and rankings. Relative-strength values may indirectly reveal bodyweight.")
                                 .font(.caption)
                                 .foregroundStyle(Color.liftMuted)
                         }
-                        Button {
-                            showingPublicPreview = true
-                        } label: {
-                            settingsDestinationLabel("Preview public profile")
+                        if !fromPublicPreview {
+                            Button { showingPublicPreview = true } label: {
+                                settingsDestinationLabel("View as public")
+                            }
+                            .disabled(isSavingSettings || hasDraftChanges)
                         }
-                        .disabled(isSavingSettings || hasDraftChanges)
-                        Text("Audience: public visitor")
-                            .font(.caption)
-                            .foregroundStyle(Color.liftMuted)
                     }
                     .listRowBackground(Color.liftCard)
                     .id(SettingsSection.privacy)
@@ -214,6 +250,7 @@ struct SettingsView: View {
                             Label("Support", systemImage: "arrow.up.right.square")
                                 .frame(minHeight: LiftDesign.minimumTouchTarget)
                         }
+                        Link(RepDBExerciseMedia.attribution, destination: URL(string: "https://repdb.co")!)
                         LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "Prototype")
                         LabeledContent("Build", value: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "Local")
                     }
@@ -292,7 +329,7 @@ struct SettingsView: View {
                 sharingAnalytics = AnalyticsStore.isSharingEnabled(for: profile.id)
             }
             .toolbar {
-                if activeSection != nil {
+                if activeSection != nil && !fromPublicPreview {
                     ToolbarItem(placement: .topBarLeading) {
                         Button("Settings", systemImage: "chevron.left") { activeSection = nil }
                             .labelStyle(.titleAndIcon)
@@ -305,6 +342,8 @@ struct SettingsView: View {
                     } label: {
                         if isSavingSettings {
                             ProgressView().accessibilityLabel("Saving settings")
+                        } else if fromPublicPreview {
+                            Text("Done")
                         } else {
                             Label("Close", systemImage: "xmark").labelStyle(.iconOnly)
                         }
@@ -322,7 +361,7 @@ struct SettingsView: View {
                 SettingsInfoView(page: page)
             }
             .navigationDestination(isPresented: $showingPublicPreview) {
-                ProfileView(profile: profileSettingsUpdate().profile, surface: .public, viewerID: UUID(), showsDismissButton: false) {
+                ProfileView(profile: profileSettingsUpdate().profile, surface: .public, showsDismissButton: false) {
                     showingPublicPreview = false
                     activeSection = .privacy
                 }
@@ -347,16 +386,17 @@ struct SettingsView: View {
             .alert("Permanently delete your Lift Rivals account?", isPresented: $confirmingDeletion) {
                 Button(appState.accountOperationInProgress ? "Deleting..." : "Delete Account and Local Data", role: .destructive) {
                     Task {
-                        await appState.deleteAuthenticatedAccount()
+                        await appState.deleteAuthenticatedAccount(appleAuthorizationCode: appleDeletionCode)
+                        appleDeletionCode = nil
                         if !appState.isAuthenticated { dismiss() }
                     }
                 }
                 .disabled(appState.accountOperationInProgress)
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text(appState.hasAppleAuthorization
+                Text(appState.hasAppleAuthorization && appleDeletionCode == nil
                     ? "For security, you may need to sign in again before deleting your account. Your account data, workout backup, and local training data will be removed. After deletion, also remove Lift Rivals from Settings > your name > Sign in with Apple to revoke Apple authorization. This cannot be undone."
-                    : "For security, you may need to sign in again before deleting your account. Your account data, workout backup, and local training data will be removed. This cannot be undone.")
+                    : "For security, you may need to sign in again before deleting your account. Your account data, workout backup, and local training data will be removed. Any confirmed Apple authorization will also be revoked. This cannot be undone.")
             }
             .confirmationDialog("Reset demo data?", isPresented: $confirmingDemoReset, titleVisibility: .visible) {
                 Button("Reset Demo Data", role: .destructive) { appState.resetDemoData() }
@@ -373,6 +413,8 @@ struct SettingsView: View {
             Text("Some changes may already have reached your account. Retry to confirm your saved settings.")
         }
         .preferredColorScheme(LiftAppearance(rawValue: appearance)?.colorScheme)
+        .onDisappear { appleDeletionCode = nil }
+        .onChange(of: appState.currentProfile.id) { appleDeletionCode = nil }
         .onChange(of: preferredUnit) { saveSettingsAutomatically() }
         .onChange(of: trainingFocus) { saveSettingsAutomatically() }
         .onChange(of: privacy) { saveSettingsAutomatically() }
@@ -429,7 +471,7 @@ struct SettingsView: View {
                                 get: { privacy.gymOvertakeAlerts == true },
                                 set: { privacy.gymOvertakeAlerts = $0 }
                             ))
-                            Text("Video-backed single-lift rankings in your primary gym, age group, and division. Requires public profile, age group, and division. At most one alert per lift each day.")
+                            Text("Video-backed single-lift rankings in your primary gym, age group, and division. Requires public profile, age group, division, and lift videos. At most one alert per lift each day.")
                                 .font(.caption).foregroundStyle(Color.liftMuted)
                         }
                         Toggle("Workout day reminders", isOn: Binding(
@@ -526,14 +568,14 @@ struct SettingsView: View {
                         Text("Eligible PRs only. An attached video does not mean verified.")
                             .font(.caption)
                             .foregroundStyle(Color.liftMuted)
-                        if appState.pendingWorkoutPRSubmissions.contains(where: { $0.state == .failed }) {
-                            let failedUploads = appState.pendingWorkoutPRSubmissions.filter { $0.state == .failed }
-                            Label("\(failedUploads.count) uploads need attention", systemImage: "exclamationmark.triangle")
+                        let retryable = appState.pendingWorkoutPRSubmissions.filter(\.canRetry)
+                        if !retryable.isEmpty {
+                            Label("\(retryable.count) PR uploads to retry", systemImage: "exclamationmark.triangle")
                                 .foregroundStyle(Color.liftRed)
-                            if let error = failedUploads.first?.lastError {
+                            if let error = retryable.compactMap(\.lastError).first {
                                 Text(error).font(.caption).foregroundStyle(Color.liftMuted)
                             }
-                            Button(isRetryingPRUploads ? "Retrying uploads…" : "Retry failed PR uploads") {
+                            Button(isRetryingPRUploads ? "Retrying uploads…" : "Retry PR uploads") {
                                 isRetryingPRUploads = true
                                 Task {
                                     await appState.retryFailedWorkoutPRSubmissions()
@@ -625,6 +667,12 @@ struct SettingsView: View {
                 .accessibilityIdentifier("settings.theme.\(theme.id)")
                 .accessibilityAddTraits(LiftThemeSelection.shared.value == theme ? .isSelected : [])
             }
+            Section {
+                Text("Choosing a theme also sets its matching accent color. You can change the accent separately afterward.")
+                    .font(.caption)
+                    .foregroundStyle(Color.liftMuted)
+            }
+            .listRowBackground(Color.liftCard)
         }
         .scrollContentBackground(.hidden)
         .background(Color.liftBackground)

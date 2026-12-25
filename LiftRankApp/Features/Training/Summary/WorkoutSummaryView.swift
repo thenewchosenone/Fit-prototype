@@ -6,7 +6,7 @@ struct WorkoutSummaryView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     private let initialSummary: WorkoutSummary
-    let onComplete: (Int, String, [UUID: URL], Set<UUID>, Bool) -> Bool
+    let onComplete: (Int, String, [UUID: URL], Set<UUID>, Date) -> Bool
     let onDone: () -> Void
     @Binding private var effort: Int
     @Binding private var notes: String
@@ -14,12 +14,17 @@ struct WorkoutSummaryView: View {
     @Binding private var selectedPRSetIDs: Set<UUID>
     @Binding private var selectedVideoItems: [UUID: PhotosPickerItem]
     @Binding private var videoURLsBySetID: [UUID: URL]
-    @State private var loadingVideoSetIDs: Set<UUID> = []
+    @State private var videoLoadIDs: [UUID: UUID] = [:]
     @State private var videoError: String?
     @State private var hasSavedWorkout = false
-    @State private var keepWorkoutPrivate = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var celebrated = false
     @State private var savedSummary: WorkoutSummary?
-    @State private var completionHighlights: [String] = []
+    @State private var savedMilestones: [String] = []
+    @State private var savedPRCandidates: [WorkoutPRCandidate] = []
+    @State private var savedVolumeRecord: WorkoutPRDetector.VolumeRecord?
+    @State private var savedEstimateGains: [WorkoutPRDetector.EstimateGain] = []
+    @State private var savedComparison: WorkoutComparison?
     @State private var savedAchievementBadges: [Achievement] = []
     @State private var sharedPRCandidates: [WorkoutPRCandidate] = []
     @State private var savedAchievementProgress: (title: String, progress: Double, status: String)?
@@ -27,6 +32,7 @@ struct WorkoutSummaryView: View {
     @State private var showsNotes = false
     @State private var finishedDuration: TimeInterval?
     @State private var finishedUnit: UnitSystem?
+    @State private var celebrationUnit: UnitSystem = .pounds
 
     init(
         summary: WorkoutSummary,
@@ -37,7 +43,7 @@ struct WorkoutSummaryView: View {
         selectedVideoItems: Binding<[UUID: PhotosPickerItem]>,
         videoURLsBySetID: Binding<[UUID: URL]>,
         onDone: @escaping () -> Void,
-        onComplete: @escaping (Int, String, [UUID: URL], Set<UUID>, Bool) -> Bool
+        onComplete: @escaping (Int, String, [UUID: URL], Set<UUID>, Date) -> Bool
     ) {
         self.initialSummary = summary
         self.onComplete = onComplete
@@ -73,28 +79,74 @@ struct WorkoutSummaryView: View {
         appState.activeWorkoutPRCandidates()
     }
 
+    private func recordsCompletionDate(at date: Date) -> Date {
+        guard let workout = appState.activeWorkout else { return date }
+        return workout.historyCompletionDate(at: date) ?? max(date, workout.startedAt)
+    }
+
+    private func estimateGains(before completionDate: Date) -> [WorkoutPRDetector.EstimateGain] {
+        guard let workout = appState.activeWorkout else { return [] }
+        return WorkoutPRDetector.estimateGains(exercises: workout.exercises,
+            sets: appState.workoutSetLogs.filter { $0.workoutID == workout.id },
+            history: appState.completedWorkouts.filter { $0.completedAt < completionDate },
+            excluding: workout.id, catalog: appState.trainingExerciseLibrary)
+    }
+
+    @ViewBuilder private func estimateCard(_ gains: [WorkoutPRDetector.EstimateGain]) -> some View {
+        if !gains.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Label("New estimated 1RM", systemImage: "trophy.fill")
+                    .font(LiftTypography.cardTitle).foregroundStyle(Color.liftGold)
+                ForEach(gains) { gain in
+                    VStack(alignment: .leading) {
+                        Text(gain.name).font(.subheadline.weight(.semibold))
+                        let unit = appState.currentProfile.preferredUnit
+                        Text("\(MeasurementFormatting.formatDisplayedWeight(gain.previous, unit: unit)) → \(MeasurementFormatting.formatDisplayedWeight(gain.current, unit: unit))")
+                            .font(.subheadline.monospacedDigit())
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(14).background(Color.liftGold.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+        }
+    }
+
+    private func exerciseComparison(_ previous: CompletedWorkout) -> WorkoutComparison {
+        WorkoutComparison(exercises: appState.activeWorkout?.exercises ?? [],
+            sets: appState.workoutSetLogs.filter { $0.workoutID == appState.activeWorkout?.id },
+            previous: previous, catalog: appState.trainingExerciseLibrary)
+    }
+
+    @ViewBuilder private func lineupChanges(_ comparison: WorkoutComparison) -> some View {
+        if !comparison.added.isEmpty || !comparison.omitted.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Changes since last session").font(LiftTypography.cardTitle)
+                if !comparison.added.isEmpty {
+                    Label("Added · " + comparison.added.joined(separator: ", "), systemImage: "plus.circle.fill")
+                        .foregroundStyle(Color.liftGreen)
+                }
+                if !comparison.omitted.isEmpty {
+                    Label("Left out · " + comparison.omitted.joined(separator: ", "), systemImage: "minus.circle")
+                        .foregroundStyle(Color.orange)
+                }
+            }
+            .font(.subheadline.weight(.semibold))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(14).background(Color.liftCard, in: RoundedRectangle(cornerRadius: 14))
+        }
+    }
+
     private var activeDuration: TimeInterval {
         appState.activeWorkout?.elapsedDuration() ?? 0
     }
 
-    private var plannedSessionProgress: (plannedSets: Int, isComplete: Bool)? {
-        guard let activeWorkout = appState.activeWorkout,
-              let sessionID = activeWorkout.sourceSessionID,
-              let session = appState.workoutSessions.first(where: { $0.id == sessionID }) else { return nil }
+    private var plannedSessionProgress: WorkoutPlanProgress? {
+        guard let workout = appState.activeWorkout,
+              let session = appState.workoutSessions.first(where: { $0.id == workout.sourceSessionID }) else { return nil }
         let prescriptions = appState.prescriptions(for: session)
-        let plannedSets = prescriptions.reduce(0) { $0 + $1.sets }
-        guard plannedSets > 0 else { return nil }
-        let isComplete = prescriptions.allSatisfy { prescription in
-            let exercises = activeWorkout.exercises.filter { $0.sourcePrescriptionID == prescription.id }
-            guard !exercises.isEmpty else {
-                return false
-            }
-            let completedSets = exercises.reduce(0) { total, exercise in
-                total + appState.activeWorkoutExerciseProgress(for: exercise).completedWorkingSets
-            }
-            return completedSets >= prescription.sets
-        }
-        return (plannedSets, isComplete)
+        guard !prescriptions.isEmpty else { return nil }
+        return WorkoutPlanProgress(prescriptions: prescriptions, exercises: workout.exercises,
+                                   sets: appState.workoutSetLogs.filter { $0.workoutID == workout.id })
     }
 
     private var plannedProgramMilestone: String? {
@@ -115,8 +167,8 @@ struct WorkoutSummaryView: View {
         guard !priorCompletedSessionIDs.contains(sessionID) else { return nil }
         let priorCompletedCount = priorCompletedSessionIDs.count
         let completedCount = priorCompletedCount + 1
-        if completedCount == 1 { return "First planned session complete" }
         if completedCount >= plannedSessionCount { return "Program complete: \(plan.name)" }
+        if completedCount == 1 { return "First planned session complete" }
         let halfway = max(2, Int(ceil(Double(plannedSessionCount) / 2)))
         return completedCount == halfway ? "Halfway through \(plan.name)" : nil
     }
@@ -139,26 +191,6 @@ struct WorkoutSummaryView: View {
         ).current
     }
 
-    private var volumePRDetails: (current: Double, previous: Double, unit: UnitSystem)? {
-        let currentUnit = appState.activeWorkout?.unit ?? appState.currentProfile.preferredUnit
-        let currentKilograms = MeasurementFormatting.normalizeToKilograms(summary.totalVolume, unit: currentUnit)
-        let previousKilograms = appState.completedWorkouts
-                .filter { $0.id != summary.id }
-                .map({ $0.totalVolume(in: .kilograms, catalog: appState.trainingExerciseLibrary) })
-                .max()
-        guard currentKilograms > 0,
-              let previousKilograms,
-              currentKilograms > previousKilograms else {
-            return nil
-        }
-        let displayUnit = appState.currentProfile.preferredUnit
-        return (
-            MeasurementFormatting.convert(currentKilograms, from: .kilograms, to: displayUnit),
-            MeasurementFormatting.convert(previousKilograms, from: .kilograms, to: displayUnit),
-            displayUnit
-        )
-    }
-
     private func nextAchievementProgress() -> (title: String, progress: Double, status: String)? {
         let stats = appState.competitiveStatistics
         let unlockedTitles = Set(appState.achievementUnlocks.map(\.title))
@@ -179,24 +211,18 @@ struct WorkoutSummaryView: View {
                 guard progress > 0, progress < 1 else { continue }
                 let status: String
                 if item.suffix == " kg Lifted Volume" {
-                    status = "\(formattedAchievementVolume(item.current)) / \(formattedAchievementVolume(target))"
+                    status = MeasurementFormatting.awardWeightProgress(currentKilograms: item.current, targetKilograms: target, unit: appState.currentProfile.preferredUnit)
                 } else if item.unit == "hrs" {
-                    status = "\(MeasurementFormatting.localizedDecimalText(item.current, minimumFractionDigits: 1, maximumFractionDigits: 1)) / \(Int(target)) hrs"
+                    status = MeasurementFormatting.awardMetricProgress(current: item.current, target: target, unit: "hrs")
                 } else {
                     status = "\(Int(item.current)) / \(Int(target)) \(item.unit)"
                 }
-                return (title: displayAchievementTitle(achievement.title), progress: progress, status: status)
+                return (title: MeasurementFormatting.awardDisplay(for: achievement, unit: celebrationUnit).title,
+                        progress: progress, status: status)
             }
             return nil
         }
         .max { $0.progress < $1.progress }
-    }
-
-    private func formattedAchievementVolume(_ kilograms: Double) -> String {
-        MeasurementFormatting.formatDisplayedWeight(
-            kilograms,
-            unit: appState.currentProfile.preferredUnit
-        ) { Int($0.rounded()).formatted() }
     }
 
     static func newlyUnlockedTitles(
@@ -206,37 +232,9 @@ struct WorkoutSummaryView: View {
         projected.filter { !alreadyEarned.contains($0) }
     }
 
-    private func projectedStrengthTierSummary(workingSets: [WorkoutSetLog]) -> StrengthTierSummary {
-        guard let workout = appState.activeWorkout else {
-            return appState.strengthTierSummary
-        }
-        let exercisesByID = Dictionary(uniqueKeysWithValues: workout.exercises.map { ($0.id, $0) })
-        let performances = workingSets.compactMap { set -> StrengthLiftPerformance? in
-            guard let exercise = exercisesByID[set.prescriptionID],
-                  let weight = set.weight, weight > 0,
-                  let repetitions = set.reps, (1...10).contains(repetitions) else { return nil }
-            let exerciseID = exercise.rankingExerciseID ?? exercise.exerciseID
-            guard RankingCalculator.strengthTierExerciseIDs.contains(exerciseID) else { return nil }
-            let kilograms = MeasurementFormatting.normalizeToKilograms(weight, unit: set.recordedUnit)
-            return StrengthLiftPerformance(
-                exerciseID: exerciseID,
-                estimatedOneRepMaxKilograms: RankingCalculator.epleyOneRepMax(
-                    weight: kilograms,
-                    repetitions: repetitions
-                )
-            )
-        }
-        return appState.strengthTierSummary(including: performances)
-    }
-
     var body: some View {
         let activeDuration = activeDuration
         let summaryUnit = appState.activeWorkout?.unit ?? appState.currentProfile.preferredUnit
-        let workingSets = currentWorkoutWorkingSets
-        let projectedStrengthTierSummary = projectedStrengthTierSummary(workingSets: workingSets)
-        let advancedStrengthLifts = projectedStrengthTierSummary.advancedLifts(
-            comparedTo: appState.strengthTierSummary
-        )
 
         NavigationStack {
             AppBackground {
@@ -251,21 +249,36 @@ struct WorkoutSummaryView: View {
                             Text((appState.activeWorkout?.startedAt ?? .now).formatted(date: .abbreviated, time: .omitted))
                                 .font(.subheadline)
                                 .foregroundStyle(Color.liftMuted)
-                            Text("\(summary.completedExercises)/\(summary.totalExercises) exercises · \(summary.totalSets) working \(summary.totalSets == 1 ? "set" : "sets") · \(durationText(activeDuration))")
+                            Text("\(summary.completedExercises)/\(summary.totalExercises) exercises with logged work · \(summary.totalSets) working \(summary.totalSets == 1 ? "set" : "sets") · \(durationText(activeDuration))")
                                 .font(.subheadline.weight(.semibold))
                                 .fixedSize(horizontal: false, vertical: true)
                             Text("Total volume: \(formattedVolume(summary.totalVolume, unit: summaryUnit))")
                                 .font(.headline.weight(.bold).monospacedDigit())
                             if let plannedSessionProgress {
+                                Text("Plan reference").font(.caption.weight(.semibold))
                                 Label(
-                                    plannedSessionProgress.isComplete ? "Will complete planned session" : "Will save shortened session",
+                                    plannedSessionProgress.isComplete ? "All planned sets logged" : "Some planned sets are missing",
                                     systemImage: plannedSessionProgress.isComplete ? "checkmark.circle" : "minus.circle"
                                 )
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(plannedSessionProgress.isComplete ? Color.liftGreen : Color.liftGold)
-                                Text("\(summary.totalSets) of \(plannedSessionProgress.plannedSets) planned working sets logged")
+                                Text("\(plannedSessionProgress.matchedSets) of \(plannedSessionProgress.plannedSets) planned sets logged · \(plannedSessionProgress.extraSets) extra sets")
                                     .font(.caption)
                                     .foregroundStyle(Color.liftMuted)
+                                ForEach(plannedSessionProgress.unmetTargets, id: \.self) { target in
+                                    Text(target).font(.caption).foregroundStyle(Color.liftMuted)
+                                }
+                            }
+                            if let workout = appState.activeWorkout {
+                                let unknownMachines = workout.exercises.filter { exercise in
+                                    exercise.machineLoadType == nil &&
+                                    MachineLoadType.applies(to: exercise.equipment, trackingType: exercise.trackingType ?? "Weight + Reps") &&
+                                    appState.setLogs(for: exercise).contains(where: \.isComplete)
+                                }
+                                if !unknownMachines.isEmpty {
+                                    Text("Setup not recorded: \(unknownMachines.map(\.exerciseName).joined(separator: ", ")). Choose a setup in Review exercises & sets, or save with setup not recorded.")
+                                        .font(.caption).foregroundStyle(Color.liftGold)
+                                }
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -282,22 +295,14 @@ struct WorkoutSummaryView: View {
                                 .foregroundStyle(Color.liftMuted)
                         }
 
+                        estimateCard(estimateGains(before: recordsCompletionDate(at: .now)))
                         exerciseReviewSection
                         if !prCandidates.isEmpty { prSubmissionSection }
 
-                        if !hasSavedWorkout {
-                            LiftCard {
-                                VStack(alignment: .leading, spacing: 8) {
-                                    Toggle("Keep workout private", isOn: $keepWorkoutPrivate)
-                                        .accessibilityIdentifier("workout.summary.keepPrivate")
-                                    Text("Your public profile shows a workout summary. Notes, bodyweight, and gym details stay private.")
-                                        .font(.caption).foregroundStyle(Color.liftMuted)
-                                }
-                            }
-                        }
-
                         if let previous = previousComparableWorkout {
-                            comparisonSection(previous)
+                            let comparison = exerciseComparison(previous)
+                            lineupChanges(comparison)
+                            comparisonSection(previous, comparison: comparison)
                         }
 
                         VStack(alignment: .leading, spacing: 12) {
@@ -331,39 +336,10 @@ struct WorkoutSummaryView: View {
                     .scrollDismissesKeyboard(.interactively)
                     .safeAreaInset(edge: .bottom) {
                         PrimaryButton(title: "Save & finish", symbolName: "checkmark.circle.fill") {
-                            let reviewedDuration = activeDuration
-                            let prHighlights = prCandidates.prefix(2).map { candidate in
-                                "New \(candidate.exerciseName) PR: \(MeasurementFormatting.recordedLiftSetText(weight: candidate.weight, unit: candidate.unit, repetitions: candidate.repetitions))"
-                            }
-                            let highlights = Self.orderedCompletionHighlights(
-                                prHighlights: prHighlights,
-                                hasVolumePR: volumePRDetails != nil,
-                                plannedSessionComplete: plannedSessionProgress?.isComplete == true,
-                                programMilestone: plannedProgramMilestone,
-                                achievements: []
-                            )
-                            let reviewedSummary = summary
-                            let reviewedPRCandidates = prCandidates
-                            let eligibleIDs = Set(reviewedPRCandidates.map(\.setID))
-                            let sharedIDs = sharePRs ? selectedPRSetIDs.intersection(eligibleIDs) : []
-                            let previouslyUnlocked = Set(appState.achievementUnlocks.map(\.title))
-                            if onComplete(effort, notes, videoURLsBySetID.filter { sharedIDs.contains($0.key) }, sharedIDs, !keepWorkoutPrivate) {
-                                let earnedNow = Set(Self.newlyUnlockedTitles(
-                                    projected: appState.achievementUnlocks.map(\.title),
-                                    alreadyEarned: previouslyUnlocked
-                                ))
-                                savedSummary = reviewedSummary
-                                completionHighlights = Array((highlights + advancedStrengthLifts.map { "\($0.exerciseName) reached \($0.currentTier.label)" }).prefix(1))
-                                savedAchievementBadges = Array(appState.achievements.filter { earnedNow.contains($0.title) }.prefix(completionHighlights.isEmpty ? 2 : 1))
-                                savedAchievementProgress = nextAchievementProgress()
-                                sharedPRCandidates = reviewedPRCandidates.filter { sharedIDs.contains($0.setID) }
-                                finishedDuration = reviewedDuration
-                                finishedUnit = summaryUnit
-                                hasSavedWorkout = true
-                            }
+                            saveWorkout()
                         }
                         .accessibilityIdentifier("workout.finish.save")
-                        .disabled(!loadingVideoSetIDs.isEmpty || appState.activeWorkoutFinishReadiness == .empty)
+                        .disabled(!videoLoadIDs.isEmpty || appState.activeWorkoutFinishReadiness == .empty)
                         .padding(.horizontal, 18)
                         .padding(.vertical, 12)
                         .background(.ultraThinMaterial)
@@ -378,7 +354,8 @@ struct WorkoutSummaryView: View {
             } message: {
                 Text(appState.workoutCompletionError ?? "Your workout draft is still available. Try saving again.")
             }
-            .interactiveDismissDisabled(!loadingVideoSetIDs.isEmpty)
+            .onDisappear { videoLoadIDs.removeAll() }
+            .interactiveDismissDisabled(!videoLoadIDs.isEmpty)
             .navigationTitle(hasSavedWorkout ? "Workout saved" : "Review workout")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -390,7 +367,7 @@ struct WorkoutSummaryView: View {
                     ToolbarItem(placement: .topBarLeading) {
                         Button("Back to workout", systemImage: "chevron.left") { dismiss() }
                             .labelStyle(.iconOnly)
-                            .disabled(!loadingVideoSetIDs.isEmpty)
+                            .disabled(!videoLoadIDs.isEmpty)
                     }
                 }
             }
@@ -398,80 +375,264 @@ struct WorkoutSummaryView: View {
         }
     }
 
+    private func saveWorkout() {
+        let saveDate = Date.now
+        let completionDate = recordsCompletionDate(at: saveDate)
+        let reviewedSummary = summary
+        let workout = appState.activeWorkout
+        let recordedUnit = workout?.unit ?? appState.currentProfile.preferredUnit
+        let displayUnit = appState.currentProfile.preferredUnit
+        let reviewedDuration = workout?.elapsedDuration(at: saveDate) ?? 0
+        let workingSets = currentWorkoutWorkingSets
+        let reviewedPRCandidates = appState.activeWorkoutPRCandidates(at: saveDate)
+        let volumeRecord = WorkoutPRDetector.volumeRecord(
+            workingSets: workingSets,
+            history: appState.completedWorkouts,
+            excluding: reviewedSummary.id,
+            before: completionDate,
+            catalog: appState.trainingExerciseLibrary
+        )
+        let gains = estimateGains(before: completionDate)
+        let comparison = previousComparableWorkout.map(exerciseComparison)
+        let programMilestone = plannedProgramMilestone
+            ?? (plannedSessionProgress?.isComplete == true ? "Planned program session complete" : nil)
+        let previousStrengthTiers = appState.strengthTierSummary
+
+        let eligibleIDs = Set(reviewedPRCandidates.map(\.setID))
+        let sharedIDs = sharePRs ? selectedPRSetIDs.intersection(eligibleIDs) : []
+        let previouslyUnlocked = Set(appState.achievementUnlocks.map(\.title))
+        guard onComplete(effort, notes, videoURLsBySetID.filter { sharedIDs.contains($0.key) }, sharedIDs, saveDate) else { return }
+
+        let earnedNow = Set(Self.newlyUnlockedTitles(
+            projected: appState.achievementUnlocks.map(\.title),
+            alreadyEarned: previouslyUnlocked
+        ))
+        let advancedLifts = appState.strengthTierSummary.advancedLifts(comparedTo: previousStrengthTiers)
+        savedSummary = reviewedSummary
+        savedPRCandidates = reviewedPRCandidates
+        savedVolumeRecord = volumeRecord
+        savedEstimateGains = gains
+        savedComparison = comparison
+        savedMilestones = [programMilestone].compactMap { $0 }
+            + advancedLifts.map { "\($0.exerciseName) reached \($0.currentTier.label)" }
+        savedAchievementBadges = appState.achievements.filter { earnedNow.contains($0.title) }
+        sharedPRCandidates = reviewedPRCandidates.filter { sharedIDs.contains($0.setID) }
+        finishedDuration = reviewedDuration
+        finishedUnit = recordedUnit
+        celebrationUnit = displayUnit
+        savedAchievementProgress = nextAchievementProgress()
+        hasSavedWorkout = true
+    }
+
     private var savedWorkoutContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-            VStack(spacing: 10) {
-                Image(systemName: "checkmark")
-                    .font(.largeTitle.weight(.bold))
-                    .foregroundStyle(Color.liftOnGreen)
-                    .frame(width: 72, height: 72)
-                    .background(Color.liftGreen)
-                    .clipShape(Circle())
-                    .symbolEffect(.bounce, value: hasSavedWorkout)
-                Text("Workout saved")
-                    .font(LiftTypography.sectionTitle)
-                Text(summary.workoutName)
-                    .font(.headline)
-                    .foregroundStyle(Color.liftMuted)
-                Text(savedWorkoutStatus)
-                    .font(.caption)
-                    .foregroundStyle(Color.liftMuted)
-            }
-            .frame(maxWidth: .infinity)
-
-            savedSummaryMetrics
-
-            if let workout = appState.completedWorkouts.first(where: { $0.id == summary.id }) {
-                WorkoutTrainingResultView(workout: workout)
-            }
-
-            if !sharedPRCandidates.isEmpty {
-                prSharingStatus
-            }
-
-            if completionHighlights.isEmpty && savedAchievementBadges.isEmpty {
-                Text("Session saved. Keep building toward your next milestone.")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Color.liftMuted)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                celebrationHero
+                savedSummaryMetrics
+                if !savedMilestones.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        celebrationHeading("Milestones")
+                        ForEach(savedMilestones.indices, id: \.self) { index in
+                            celebrationRow(savedMilestones[index], symbol: "flag.checkered", accent: .liftPurple)
+                        }
+                    }
+                }
+                personalRecords
+                earnedAwards
+                if !sharedPRCandidates.isEmpty {
+                    prSharingStatus
+                }
+                if let workout = appState.completedWorkouts.first(where: { $0.id == summary.id }) {
+                    DisclosureGroup("Training details") {
+                        VStack(alignment: .leading, spacing: 12) {
+                            if let savedComparison { lineupChanges(savedComparison) }
+                            WorkoutTrainingResultView(workout: workout)
+                        }
+                        .padding(.top, 8)
+                    }
+                    .font(LiftTypography.rowEmphasis)
+                    .tint(Color.liftAccentText)
                     .padding(14)
-                    .background(Color.liftCard)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            } else {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Workout highlights")
-                        .font(LiftTypography.cardTitle)
-                    ForEach(completionHighlights, id: \.self) { highlight in
-                        Label(highlight, systemImage: "trophy.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Color.liftGold)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .symbolEffect(.bounce, value: highlight)
-                    }
+                    .liftSurface()
                 }
-                .padding(14)
-                .background(Color.liftGold.opacity(0.09))
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                savedAchievementAndProgramContent
             }
+            .padding(18)
+        }
+        .scrollIndicators(.hidden)
+        .safeAreaInset(edge: .bottom) {
+            PrimaryButton(title: "Done", symbolName: "checkmark", action: onDone)
+                .accessibilityIdentifier("workout.finish.saved.done")
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+                .background(.ultraThinMaterial)
+        }
+    }
 
-            if !savedAchievementBadges.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(savedAchievementBadges.count == 1 ? "Badge earned" : "Badges earned")
-                        .font(LiftTypography.cardTitle)
-                    ForEach(savedAchievementBadges) { achievement in
-                        achievementBadgeRow(achievement, fallbackTitle: achievement.title)
+    private var celebrationHero: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 20) {
+                Image(systemName: "sparkle")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(Color.liftPurple)
+                    .offset(y: 8)
+                Image(systemName: "checkmark.seal.fill")
+                    .font(.system(size: 48, weight: .semibold))
+                    .foregroundStyle(Color.liftGreen)
+                    .frame(width: 76, height: 76)
+                    .background(Color.liftGreen.opacity(0.12), in: Circle())
+                    .overlay(Circle().strokeBorder(Color.liftGreen.opacity(0.24)))
+                    .scaleEffect(celebrated || reduceMotion ? 1 : 0.78)
+                    .onAppear {
+                        guard !celebrated else { return }
+                        withAnimation(reduceMotion ? nil : .spring(duration: 0.45, bounce: 0.36)) { celebrated = true }
                     }
-                }
-                .padding(14)
-                .background(Color.liftGold.opacity(0.08))
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .sensoryFeedback(.success, trigger: celebrated)
+                Image(systemName: "sparkles")
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(Color.liftGold)
+                    .offset(y: -9)
+            }
+            .accessibilityHidden(true)
+            Text("Workout saved")
+                .font(.largeTitle.weight(.bold))
+                .accessibilityAddTraits(.isHeader)
+            Text(summary.workoutName)
+                .font(.headline)
+            Text(savedWorkoutStatus)
+                .font(.caption)
+                .foregroundStyle(Color.liftMuted)
+        }
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 20)
+        .background {
+            RoundedRectangle(cornerRadius: 24)
+                .fill(Color.liftCard)
                 .overlay {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .stroke(Color.liftGold.opacity(0.28), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 24).fill(
+                        LinearGradient(
+                            colors: [.liftPurple.opacity(0.20), .liftGreen.opacity(0.14), .liftGold.opacity(0.16)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing
+                        )
+                    )
+                }
+        }
+        .overlay(RoundedRectangle(cornerRadius: 24).strokeBorder(Color.liftPurple.opacity(0.24)))
+    }
+
+    @ViewBuilder private var personalRecords: some View {
+        if !savedPRCandidates.isEmpty || !savedEstimateGains.isEmpty || savedVolumeRecord != nil {
+            VStack(alignment: .leading, spacing: 8) {
+                celebrationHeading("Personal records")
+                ForEach(savedPRCandidates) { candidate in
+                    celebrationRow(
+                        candidate.exerciseName,
+                        category: Self.loggedRecordTitle(candidate),
+                        detail: MeasurementFormatting.recordedLiftSetText(
+                            weight: candidate.weight, unit: candidate.unit,
+                            repetitions: candidate.repetitions, includeRepLabel: true
+                        ),
+                        symbol: candidate.repetitions == 1 ? "trophy.fill" : "dumbbell.fill",
+                        accent: .liftGreen
+                    )
+                }
+                ForEach(savedEstimateGains) { gain in
+                    celebrationRow(
+                        gain.name, category: "Estimated 1RM improvement",
+                        detail: recordProgress(previous: gain.previous, current: gain.current),
+                        symbol: "chart.line.uptrend.xyaxis", accent: .liftPurple
+                    )
+                }
+                if let record = savedVolumeRecord {
+                    celebrationRow(
+                        "Workout volume PR",
+                        detail: recordProgress(previous: record.previousKilograms, current: record.currentKilograms),
+                        categoryDetail: "Weight × reps across weighted working sets",
+                        symbol: "bolt.fill", accent: .liftRed
+                    )
                 }
             }
+            .accessibilityIdentifier("workout.finish.saved.records")
+        }
+    }
 
+    @ViewBuilder private var earnedAwards: some View {
+        if !savedAchievementBadges.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                celebrationHeading("Awards unlocked")
+                ForEach(savedAchievementBadges) { achievement in
+                    let displayed = MeasurementFormatting.awardDisplay(for: achievement, unit: celebrationUnit)
+                    celebrationRow(displayed.title, symbol: displayed.symbolName, accent: .liftGold)
+                }
+            }
+            .accessibilityIdentifier("workout.finish.saved.awards")
+        }
+    }
+
+    private func celebrationHeading(_ title: String) -> some View {
+        Text(title)
+            .font(LiftTypography.sectionTitle)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func celebrationRow(
+        _ title: String, category: String? = nil, detail: String? = nil, categoryDetail: String? = nil,
+        symbol: String, accent: Color
+    ) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: symbol)
+                .font(.system(size: 15, weight: .bold))
+                .foregroundStyle(accent)
+                .frame(width: 36, height: 36)
+                .background(accent.opacity(0.15), in: RoundedRectangle(cornerRadius: 10))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                if let category {
+                    Text(category)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(accent)
+                }
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                if let detail {
+                    Text(detail)
+                        .font(.subheadline.monospacedDigit())
+                }
+                if let categoryDetail {
+                    Text(categoryDetail)
+                        .font(.caption)
+                        .foregroundStyle(Color.liftMuted)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(accent.opacity(0.22)))
+    }
+
+    static func loggedRecordTitle(_ candidate: WorkoutPRCandidate) -> String {
+        if candidate.repetitions == 1 {
+            return candidate.previousBestKilograms == nil ? "First logged 1-rep best" : "Logged 1-rep PR"
+        }
+        return candidate.previousBestKilograms == nil
+            ? "First recorded \(candidate.repetitions)-rep best"
+            : "\(candidate.repetitions)-rep PR"
+    }
+
+    private func recordProgress(previous: Double, current: Double) -> String {
+        func formatted(_ kilograms: Double) -> String {
+            MeasurementFormatting.formatDisplayedWeight(kilograms, unit: celebrationUnit) {
+                $0.formatted(.number.precision(.fractionLength(0...2)))
+            }
+        }
+        return "\(formatted(previous)) → \(formatted(current))"
+    }
+
+    @ViewBuilder private var savedAchievementAndProgramContent: some View {
             if let savedAchievementProgress {
                 achievementProgressCard(savedAchievementProgress)
             }
@@ -496,7 +657,8 @@ struct WorkoutSummaryView: View {
                         .font(LiftTypography.cardTitle)
                     ForEach(appState.achievements) { achievement in
                         let isUnlocked = appState.achievementUnlocks.contains { $0.title == achievement.title }
-                        Label(displayAchievementTitle(achievement.title), systemImage: isUnlocked ? achievement.symbolName : "lock.fill")
+                        Label(MeasurementFormatting.awardDisplay(for: achievement, unit: celebrationUnit).title,
+                              systemImage: isUnlocked ? achievement.symbolName : "lock.fill")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(isUnlocked ? Color.liftGold : Color.liftMuted)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -522,26 +684,6 @@ struct WorkoutSummaryView: View {
                 Text("Next: \(next.session.name) · \(LiftTimeFormatter.shortDateNoTime(next.date))")
                     .font(.subheadline).foregroundStyle(Color.liftMuted)
             }
-            PrimaryButton(title: "Done", symbolName: "checkmark", action: onDone)
-                .accessibilityIdentifier("workout.finish.saved.done")
-            }
-            .padding(18)
-        }
-        .scrollIndicators(.hidden)
-    }
-
-    private func achievementBadgeRow(_ achievement: Achievement?, fallbackTitle: String) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: achievement?.symbolName ?? "medal.fill")
-                .font(LiftTypography.cardTitle)
-                .foregroundStyle(Color.liftGold)
-                .frame(width: 38, height: 38)
-                .background(Color.liftGold.opacity(0.14))
-                .clipShape(Circle())
-            Text(displayAchievementTitle(fallbackTitle))
-                .font(.subheadline.weight(.semibold))
-            Spacer(minLength: 0)
-        }
     }
 
     private func achievementProgressCard(
@@ -572,6 +714,11 @@ struct WorkoutSummaryView: View {
             Text(sharePRs ? "\(selectedPRSetIDs.intersection(Set(prCandidates.map(\.setID))).count) selected · PRs appear on your profile and eligible rankings after submission. Friends can see new top lifts in Feed when sharing is enabled. Your full workout stays private. An attached video does not mean the lift has been reviewed." : "No PRs will be published from this workout.")
                 .font(.caption)
                 .foregroundStyle(Color.liftMuted)
+            if sharePRs {
+                Text("Proof videos can be up to 50 MB and 30 seconds.")
+                    .font(.caption)
+                    .foregroundStyle(Color.liftMuted)
+            }
 
             let groupedRecords = Dictionary(grouping: prCandidates, by: \.rankingExerciseID)
             ForEach(groupedRecords.keys.sorted(), id: \.self) { exerciseID in
@@ -613,24 +760,21 @@ struct WorkoutSummaryView: View {
                                         get: { selectedVideoItems[candidate.setID] },
                                         set: { item in
                                             selectedVideoItems[candidate.setID] = item
-                                            guard let item else {
-                                                videoURLsBySetID.removeValue(forKey: candidate.setID)
-                                                return
-                                            }
+                                            guard let item else { return }
                                             loadVideo(item, for: candidate)
                                         }
                                     ),
                                     matching: .videos
                                 ) {
                                     HStack {
-                                        if loadingVideoSetIDs.contains(candidate.setID) {
+                                        if videoLoadIDs[candidate.setID] != nil {
                                             ProgressView()
                                         } else {
                                             Image(systemName: videoURLsBySetID[candidate.setID] == nil ? "video.badge.plus" : "checkmark.circle.fill")
                                         }
                                         Text(videoURLsBySetID[candidate.setID] == nil ? "Attach lift video" : "Video attached")
                                         Spacer()
-                                        if videoURLsBySetID[candidate.setID] != nil {
+                                        if videoURLsBySetID[candidate.setID] != nil && videoLoadIDs[candidate.setID] == nil {
                                             Text("Ready")
                                                 .foregroundStyle(Color.liftGreen)
                                         }
@@ -639,6 +783,8 @@ struct WorkoutSummaryView: View {
                                     .foregroundStyle(Color.liftAccentText)
                                     .frame(minHeight: 44)
                                 }
+                                .disabled(videoLoadIDs[candidate.setID] != nil)
+                                .accessibilityHint("Choose a video up to 50 MB and 30 seconds.")
                             }
                         }
                         if candidate.id != records.last?.id { Divider() }
@@ -664,7 +810,7 @@ struct WorkoutSummaryView: View {
         }
     }
 
-    private func comparisonSection(_ previous: CompletedWorkout) -> some View {
+    private func comparisonSection(_ previous: CompletedWorkout, comparison: WorkoutComparison) -> some View {
         let currentUnit = appState.activeWorkout?.unit ?? appState.currentProfile.preferredUnit
         let displayUnit = appState.currentProfile.preferredUnit
         let previousVolume = MeasurementFormatting.displayRecordedVolume(
@@ -681,12 +827,6 @@ struct WorkoutSummaryView: View {
         let volumeDelta = currentVolume - previousVolume
         let setDelta = summary.totalSets - previousSets
         let durationDelta = activeDuration - previous.duration
-        let exercises = appState.activeWorkout?.exercises ?? []
-        let previousExerciseIDs = Set(previous.exercises.map(\.exerciseID))
-        let weightedExerciseIDs = Set(currentWorkoutWorkingSets.map(\.prescriptionID))
-        let matchingExercises = exercises.filter {
-            previousExerciseIDs.contains($0.exerciseID) && weightedExerciseIDs.contains($0.id)
-        }
         return DisclosureGroup("View comparison") {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Last \(previous.name) · \(previous.completedAt.formatted(date: .abbreviated, time: .omitted))")
@@ -694,41 +834,13 @@ struct WorkoutSummaryView: View {
                 Text("Session totals; more volume or time does not necessarily mean better performance.")
                     .font(.caption)
                     .foregroundStyle(Color.liftMuted)
-                LabeledContent("Volume change", value: "\(signedValue(volumeDelta)) \(displayUnit.shortLabel)")
+                LabeledContent("Session volume change (all work)", value: "\(signedValue(volumeDelta)) \(displayUnit.shortLabel)")
                 LabeledContent("Working set change", value: signedValue(Double(setDelta)))
                 LabeledContent("Duration", value: "\(durationText(abs(durationDelta))) \(durationDelta >= 0 ? "longer" : "shorter")")
                 Text("Previous: \(formattedVolume(previousVolume, unit: displayUnit)) in \(previousSets) sets")
                     .font(.caption)
                     .foregroundStyle(Color.liftMuted)
-                if matchingExercises.isEmpty {
-                    Text("No matching weighted exercises to compare. Session totals may reflect different exercises.")
-                        .font(.caption)
-                        .foregroundStyle(Color.liftMuted)
-                } else {
-                    Text("Matching weighted exercises · Volume")
-                        .font(LiftTypography.rowEmphasis)
-                    ForEach(matchingExercises) { exercise in
-                        let currentSets = currentWorkoutWorkingSets.filter { $0.prescriptionID == exercise.id }
-                        let priorIDs = Set(previous.exercises.filter {
-                            $0.exerciseID == exercise.exerciseID && $0.machineLoadType == exercise.machineLoadType
-                        }.map(\.id))
-                        let priorSets = previous.completedWorkingSets.filter { priorIDs.contains($0.prescriptionID) }
-                        let current = currentSets.reduce(0) { $0 + $1.volume(in: displayUnit) }
-                        let prior = priorSets.reduce(0) { $0 + $1.volume(in: displayUnit) }
-                        if !currentSets.isEmpty && !priorSets.isEmpty {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(exercise.exerciseName)
-                                    .font(.subheadline.weight(.semibold))
-                                if let machineLoadType = exercise.machineLoadType {
-                                    Text(machineLoadType.rawValue).font(.caption).foregroundStyle(Color.liftMuted)
-                                }
-                                Text("\(formattedVolume(prior, unit: displayUnit)) → \(formattedVolume(current, unit: displayUnit))")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(Color.liftMuted)
-                            }
-                        }
-                    }
-                }
+                WorkoutComparisonDetailsView(comparison: comparison, unit: displayUnit)
             }
         }
         .padding(14)
@@ -825,74 +937,44 @@ struct WorkoutSummaryView: View {
         }
     }
 
-    static func orderedCompletionHighlights(
-        prHighlights: [String],
-        hasVolumePR: Bool,
-        plannedSessionComplete: Bool,
-        programMilestone: String?,
-        achievements: [String],
-        limit: Int = 3
-    ) -> [String] {
-        guard limit > 0 else { return [] }
-        var highlights: [String] = []
-        if let programMilestone {
-            highlights.append(programMilestone)
-        }
-        highlights.append(contentsOf: prHighlights)
-        if hasVolumePR {
-            highlights.append("New workout volume PR")
-        }
-        if plannedSessionComplete {
-            highlights.append("Planned program session complete")
-        }
-        highlights.append(contentsOf: achievements)
-        return Array(highlights.prefix(limit))
-    }
-
-    private func displayAchievementTitle(_ title: String) -> String {
-        let suffix = " kg Lifted Volume"
-        guard title.hasSuffix(suffix),
-              let kilograms = MeasurementFormatting.parseGroupedInteger(String(title.dropLast(suffix.count))) else {
-            return title
-        }
-        let formattedVolume = MeasurementFormatting.formatDisplayedWeight(
-            Double(kilograms),
-            unit: appState.currentProfile.preferredUnit
-        ) { value in
-            Int(value.rounded()).formatted()
-        }
-        return "\(formattedVolume) Lifted Volume"
-    }
-
     private func loadVideo(_ item: PhotosPickerItem, for candidate: WorkoutPRCandidate) {
-        loadingVideoSetIDs.insert(candidate.setID)
+        let setID = candidate.setID
+        let ownerID = appState.currentProfile.id
+        let workoutID = appState.activeWorkout?.id
+        let loadID = UUID()
+        videoLoadIDs[setID] = loadID
         videoError = nil
-        Task {
+        Task { @MainActor in
+            @MainActor func isCurrentSelection() -> Bool {
+                appState.currentProfile.id == ownerID && appState.activeWorkout?.id == workoutID
+                    && workoutID != nil && !hasSavedWorkout && sharePRs && selectedPRSetIDs.contains(setID)
+                    && videoLoadIDs[setID] == loadID && selectedVideoItems[setID] == item
+            }
+            defer {
+                if videoLoadIDs[setID] == loadID { videoLoadIDs.removeValue(forKey: setID) }
+            }
             do {
                 guard let pickedVideo = try await item.loadTransferable(type: PickedWorkoutVideo.self) else {
                     throw CocoaError(.fileReadUnknown)
                 }
                 defer { try? FileManager.default.removeItem(at: pickedVideo.temporaryURL) }
+                guard isCurrentSelection() else { return }
                 let url = try await appState.persistWorkoutVideo(
                     from: pickedVideo.temporaryURL,
                     fileExtension: pickedVideo.temporaryURL.pathExtension
                 )
-                await MainActor.run {
-                    videoURLsBySetID[candidate.setID] = url
-                    loadingVideoSetIDs.remove(candidate.setID)
+                var accepted = false
+                defer {
+                    if !accepted { try? FileManager.default.removeItem(at: url) }
                 }
+                guard isCurrentSelection() else { return }
+                videoURLsBySetID[setID] = url
+                accepted = true
             } catch {
-                await MainActor.run {
-                    loadingVideoSetIDs.remove(candidate.setID)
-                    if let policyError = error as? LiftVideoPolicyError {
-                        videoError = switch policyError {
-                        case .tooLong: "Videos must be 30 seconds or shorter."
-                        case .invalidOrTooLarge: "Videos must be 500 MB or smaller. Choose a smaller video."
-                        }
-                    } else {
-                        videoError = "That video could not be prepared. Choose it again before saving."
-                    }
-                }
+                guard isCurrentSelection() else { return }
+                selectedVideoItems.removeValue(forKey: setID)
+                videoError = (error as? LiftVideoPolicyError)?.errorDescription
+                    ?? "That video could not be prepared. Choose it again before saving."
             }
         }
     }
@@ -958,7 +1040,7 @@ struct WorkoutSummaryView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("PR sharing")
                 .font(LiftTypography.cardTitle)
-            Text("Your workout is saved privately. Each selected PR is submitted separately for ranking review.")
+            Text("Each selected PR is submitted separately for ranking review.")
                 .font(.caption)
                 .foregroundStyle(Color.liftMuted)
             ForEach(sharedPRCandidates) { candidate in
@@ -983,10 +1065,10 @@ struct WorkoutSummaryView: View {
             }
             if sharedPRCandidates.contains(where: { candidate in
                 appState.pendingWorkoutPRSubmissions.contains {
-                    $0.candidate.setID == candidate.setID && $0.state == .failed
+                    $0.candidate.setID == candidate.setID && $0.canRetry
                 }
             }) {
-                Button("Retry failed PR submissions") {
+                Button("Retry PR submissions") {
                     Task { await appState.retryFailedWorkoutPRSubmissions() }
                 }
                 .font(LiftTypography.rowEmphasis)
@@ -1040,5 +1122,41 @@ struct WorkoutSummaryView: View {
         let rawTrackingType = exercise.trackingType ??
             appState.trainingExerciseLibrary.first(where: { $0.id == exercise.exerciseID })?.trackingType
         return ExerciseTrackingKind(rawTrackingType ?? "Weight + Reps")
+    }
+}
+
+struct WorkoutComparisonDetailsView: View {
+    let comparison: WorkoutComparison
+    let unit: UnitSystem
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("\(comparison.matchedCount) of \(comparison.entries.count) exercises compared")
+                .font(.subheadline.weight(.semibold))
+            Text("Only matching exercises and recorded setups are compared. Added, missing, or substituted work changes session totals.")
+                .font(.caption).foregroundStyle(Color.liftMuted)
+            ForEach(comparison.entries) { entry in
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(entry.name + (entry.setup.map { " · \($0)" } ?? ""))
+                        .font(.subheadline.weight(.semibold))
+                    if let reason = entry.exclusionReason {
+                        Text("Not compared: \(reason) \(entry.currentSets) sets logged.")
+                            .font(.caption).foregroundStyle(Color.liftMuted)
+                    } else if let prior = entry.previousVolumeKilograms {
+                        Text("\(volume(prior)) → \(volume(entry.currentVolumeKilograms)) · \(entry.previousSets) → \(entry.currentSets) sets")
+                            .font(.caption.monospacedDigit()).foregroundStyle(Color.liftMuted)
+                    }
+                }
+            }
+            if !comparison.previousOnly.isEmpty {
+                Text("Previous work not repeated with the same setup: \(comparison.previousOnly.joined(separator: "; "))")
+                    .font(.caption).foregroundStyle(Color.liftMuted)
+            }
+        }
+    }
+
+    private func volume(_ kilograms: Double) -> String {
+        let value = MeasurementFormatting.convert(kilograms, from: .kilograms, to: unit)
+        return "\(Int(value.rounded()).formatted()) \(unit.shortLabel) × reps"
     }
 }

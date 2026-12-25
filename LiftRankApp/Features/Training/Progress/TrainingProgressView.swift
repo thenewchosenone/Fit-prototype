@@ -14,7 +14,7 @@ enum TrackerProgressCategory: String, CaseIterable, Identifiable {
         case .consistency: "Progress"
         case .strength: "Exercise progress"
         case .muscle: "Muscle workload"
-        case .body: "Bodyweight"
+        case .body: "Body measurements"
         }
     }
 }
@@ -31,13 +31,24 @@ extension TrainingFocus {
 
 extension TrainingTrackerView {
     var progress: some View {
-        return LazyVStack(alignment: .leading, spacing: 18) {
+        return VStack(alignment: .leading, spacing: 18) {
             progressSyncStatus
             if selectedProgressCategory == .consistency {
-                recentTrainingSummary
+                Picker("Overview period", selection: $progressOverviewDays) {
+                    Text("1M").tag(30)
+                    Text("3M").tag(90)
+                    Text("1Y").tag(365)
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("tracker.progress.overviewPeriod")
+                TrainingAnalyticsView(overviewDays: progressOverviewDays)
+                RivalStrengthTrend(days: progressOverviewDays)
                 recentExerciseProgress
-                progressDestination(.muscle, subtitle: "Weekly working sets and when you last trained each muscle", symbol: "figure.strengthtraining.traditional")
-                progressDestination(.body, subtitle: bodyweightOverviewText, symbol: "scalemass")
+                muscleWorkloadPreview
+                bodyweightPreview
+                Button("View training recap") { showingTrainingRecap = true }
+                    .font(.subheadline.weight(.semibold)).frame(minHeight: 44)
+                    .accessibilityIdentifier("tracker.progress.recaps")
                 NavigationLink {
                     AppBackground {
                         ScrollView {
@@ -54,17 +65,7 @@ extension TrainingTrackerView {
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 }
                 .accessibilityIdentifier("tracker.progress.history")
-                NavigationLink {
-                    AppBackground {
-                        ScrollView { activityHeatmapSection.padding(16) }
-                    }
-                    .navigationTitle("Training pattern")
-                    .toolbar(.visible, for: .navigationBar)
-                } label: {
-                    Label("Long-term training pattern", systemImage: "square.grid.3x3")
-                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                }
-                .accessibilityIdentifier("tracker.progress.pattern")
+
             }
 
             if selectedProgressCategory == .strength {
@@ -78,16 +79,23 @@ extension TrainingTrackerView {
 
             if selectedProgressCategory == .body {
                 bodyProgressSection
+                WaistMeasurementsSection()
+            }
+        }
+        .sheet(isPresented: $showingProgressPinPicker) {
+            ProgressExercisePickerSheet(options: exerciseTrendOptions.filter { !pinnedProgressIDs.contains($0.id) }, selectedID: nil, title: "Pin an exercise") { id in
+                setProgressPinned(id, pinned: true)
+                showingProgressPinPicker = false
             }
         }
         .sheet(isPresented: $showingTrainingRecap) {
-            TrainingRecapView().environmentObject(appState)
+            TrainingRecapView(setupFilter: $progressSetupFilter).environmentObject(appState)
         }
         .sheet(isPresented: $showingStrengthGoalEditor) { strengthGoalEditor }
         .alert("About exercise progress", isPresented: $showingProgressExplanation) {
             Button("OK", role: .cancel) {}
         } message: {
-            Text("Charts cover the last 30 days. Change compares the first and latest eligible training days in that period. Latest and Previous show the actual sets behind the two most recent points. Weighted exercises use estimated one-rep max from working sets of 1–10 reps; this is an estimate, not a lifted weight. Bodyweight exercises use best reps. Warmups and recovery/deload workouts are excluded.")
+            Text("Progress compares working-set sequences on the first and latest training days in the selected range. Similar effort means recorded RPE is within one point for each paired set. Estimated 1RM uses working sets of 1–10 reps. Warm-ups and recovery workouts are excluded.")
         }
         .onAppear {
             if !didOpenProgress {
@@ -95,6 +103,7 @@ extension TrainingTrackerView {
                 didOpenProgress = true
             }
             if let category = appState.router.progressCategory {
+                if category == .muscle { selectedVolumeWeek = nil }
                 selectedProgressCategory = category
                 appState.router.progressCategory = nil
             }
@@ -111,6 +120,7 @@ extension TrainingTrackerView {
         }
         .onChange(of: appState.router.progressCategory) { _, requested in
             if let requested {
+                if requested == .muscle { selectedVolumeWeek = nil }
                 selectedProgressCategory = requested
                 appState.router.progressCategory = nil
             }
@@ -125,40 +135,9 @@ extension TrainingTrackerView {
         .onChange(of: selectedProgressExerciseID) { _, exerciseID in
             storedProgressExerciseID = exerciseID ?? ""
         }
-    }
-
-    private var recentTrainingSummary: some View {
-        let end = Calendar.current.dateInterval(of: .day, for: .now)!.end
-        let start = Calendar.current.date(byAdding: .day, value: -30, to: end) ?? end
-        let previousStart = Calendar.current.date(byAdding: .day, value: -30, to: start) ?? start
-        let current = appState.trainingProgressStore.trainingRecap(in: DateInterval(start: start, end: end))
-        let previous = appState.trainingProgressStore.trainingRecap(in: DateInterval(start: previousStart, end: start))
-        return LiftCard {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Last 30 days").font(LiftTypography.cardTitle)
-                    .accessibilityIdentifier("tracker.progress.trainingSummary")
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .leading), count: dynamicTypeSize.isAccessibilitySize ? 1 : 2), alignment: .leading, spacing: 10) {
-                    ForEach([("Workouts", current.workoutCount), ("Days trained", current.trainingDayCount), ("Working sets", current.workingSetCount), ("Exercises", current.exerciseCount)], id: \.0) { metric in
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text(metric.1.formatted()).font(.headline.monospacedDigit())
-                            Text(metric.0).font(.caption).foregroundStyle(Color.liftMuted)
-                        }
-                        .accessibilityElement(children: .combine)
-                    }
-                }
-                if previous.workoutCount > 0 {
-                    let workoutChange = current.workoutCount - previous.workoutCount
-                    let setChange = current.workingSetCount - previous.workingSetCount
-                    Text("Vs prior 30 days: \(workoutChange.formatted(.number.sign(strategy: .always()))) workouts, \(setChange.formatted(.number.sign(strategy: .always()))) working sets.")
-                        .font(.caption).foregroundStyle(Color.liftMuted)
-                } else {
-                    Text(current.workoutCount == 0 ? "Save a workout to start seeing your training history here." : "A comparison will appear once you have history in the previous 30 days.")
-                        .font(.caption).foregroundStyle(Color.liftMuted)
-                }
-                Button("View training recap") { showingTrainingRecap = true }
-                    .font(.subheadline.weight(.semibold)).frame(minHeight: 44)
-                    .accessibilityIdentifier("tracker.progress.recaps")
-            }
+        .onChange(of: progressSetupFilter) {
+            selectedExerciseStrengthTrendDate = nil
+            selectedExerciseWeightTrendDate = nil
         }
     }
 
@@ -234,101 +213,243 @@ extension TrainingTrackerView {
         }
     }
 
-    private func progressDestination(_ category: TrackerProgressCategory, subtitle: String, symbol: String) -> some View {
-        Button { selectedProgressCategory = category } label: {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label(category.title, systemImage: symbol).font(LiftTypography.cardTitle)
-                    Text(subtitle).font(.subheadline).foregroundStyle(Color.liftMuted)
-                }
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right").foregroundStyle(Color.liftAccentText)
-            }
-            .foregroundStyle(Color.liftText)
-            .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
-            .padding(18)
-            .liftSurface(radius: 20)
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("tracker.progress.category.\(category.rawValue.lowercased())")
+    private var comparisonPlans: [WorkoutPlan] {
+        appState.workoutPlans.filter { plan in
+            appState.workoutPlanProgressionSettings.contains { $0.planID == plan.id }
+        }.sorted { $0.name < $1.name }
     }
 
-    private var bodyweightOverviewText: String {
-        guard let entry = appState.bodyweightEntries.filter({ ($0.actual ?? 0) > 0 && $0.targetDate <= .now }).max(by: { $0.targetDate < $1.targetDate }), let value = entry.actual else {
-            return "Log a measurement to start your trend"
+    private var comparisonPlan: WorkoutPlan? {
+        comparisonPlans.first { $0.id.uuidString == progressComparisonPlanID }
+            ?? comparisonPlans.first { $0.id == appState.selectedWorkoutPlanID }
+            ?? comparisonPlans.first
+    }
+
+    private var overviewPerformances: [String: [ExerciseWorkoutPerformance]] {
+        let calendar = Calendar.current
+        switch progressComparisonScope {
+        case "Since date":
+            return appState.trainingProgressStore.exercisePerformances(since: calendar.startOfDay(for: progressComparisonStart), setupFilter: progressSetupFilter)
+        case "Program":
+            guard let plan = comparisonPlan,
+                  let start = appState.workoutPlanProgressionSettings.first(where: { $0.planID == plan.id })?.startedAt else { return [:] }
+            return appState.trainingProgressStore.exercisePerformances(since: calendar.startOfDay(for: start), planID: plan.id, sessionIDs: comparisonSessionIDs, setupFilter: progressSetupFilter)
+        default:
+            let start = calendar.date(byAdding: .day, value: 1 - progressOverviewDays, to: calendar.startOfDay(for: .now)) ?? .now
+            return appState.trainingProgressStore.exercisePerformances(since: start, setupFilter: progressSetupFilter)
         }
-        return "\(MeasurementFormatting.formatBodyweight(value, preferredUnit: appState.currentProfile.preferredUnit)) · \(entry.targetDate.formatted(date: .abbreviated, time: .omitted))"
+    }
+
+    private func comparisonRangeTitle(_ scope: String) -> String {
+        switch scope {
+        case "Since date": "Since date"
+        case "Program": "Since program start"
+        default: "Selected period"
+        }
+    }
+
+    private var comparisonSessions: [WorkoutSession] {
+        guard let plan = comparisonPlan else { return [] }
+        let store = appState.programStore
+        return store.weeks(planID: plan.id).flatMap { store.sessions(week: $0) }
+    }
+
+    private var comparisonSessionIDs: Set<UUID>? {
+        guard progressComparisonScope == "Program", let name = progressComparisonSessionName else { return nil }
+        return Set(comparisonSessions.filter { $0.name == name }.map(\.id))
     }
 
     private var recentExerciseProgress: some View {
-        let recentIDs = appState.trainingProgressStore.recentExerciseIDs(limit: 20)
-        let options = Dictionary(uniqueKeysWithValues: exerciseTrendOptions.map { ($0.id, $0) })
-        let ids = recentIDs.reduce(into: [String]()) { result, id in
-            if options[id] != nil && !result.contains(id) && result.count < 3 { result.append(id) }
+        let performances = overviewPerformances.mapValues { $0.filter { !$0.completedSets.isEmpty } }
+        let pinnedIDs = pinnedProgressIDs
+        let recentIDs = appState.trainingProgressStore.recentExerciseIDs(limit: exerciseTrendOptions.count)
+        let programExerciseIDs: Set<String>? = progressComparisonScope == "Program" ? comparisonPlan.map { _ in
+            let store = appState.programStore
+            return Set(comparisonSessions.filter { progressComparisonSessionName == nil || $0.name == progressComparisonSessionName }
+                .flatMap { store.prescriptions(session: $0) }.map(\.exerciseID))
+        } : nil
+        let options = exerciseTrendOptions.filter {
+            if let programExerciseIDs { return programExerciseIDs.contains($0.id) }
+            return pinnedIDs.contains($0.id) || performances[$0.id, default: []].periodComparison != nil
         }
+        let ordered = options.sorted {
+            let firstPinned = pinnedIDs.contains($0.id)
+            let secondPinned = pinnedIDs.contains($1.id)
+            if firstPinned != secondPinned { return firstPinned }
+            return (recentIDs.firstIndex(of: $0.id) ?? Int.max) < (recentIDs.firstIndex(of: $1.id) ?? Int.max)
+        }
+        let previewCount = max(3, ordered.filter { pinnedIDs.contains($0.id) }.count)
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Exercise progress").font(LiftTypography.cardTitle)
-                    .accessibilityIdentifier("tracker.progress.summary")
-                Button { showingProgressExplanation = true } label: {
-                    Image(systemName: "info.circle")
-                        .font(.subheadline)
-                        .foregroundStyle(Color.liftMuted)
-                        .frame(width: 44, height: 44)
-                }
-                .accessibilityLabel("About exercise progress")
+                Text("Priority exercises").font(LiftTypography.cardTitle)
                 Spacer(minLength: 0)
-                Button("View all") { selectedProgressCategory = .strength }
-                    .font(.subheadline.weight(.semibold))
-                    .frame(minHeight: 44)
-                    .accessibilityIdentifier("tracker.progress.category.strength")
+                Button { showingProgressExplanation = true } label: {
+                    Image(systemName: "info.circle").frame(width: 44, height: 44)
+                }.accessibilityLabel("About exercise progress")
+                Button { showingProgressPinPicker = true } label: {
+                    Image(systemName: "pin.fill").frame(width: 44, height: 44)
+                }.accessibilityLabel("Pin an exercise to Progress")
             }
-            if ids.isEmpty {
-                Text("Your recent exercises will appear here after you save working sets.")
-                    .font(.subheadline).foregroundStyle(Color.liftMuted)
+            let comparisonRangeOptions = ["Period", "Since date"] + (comparisonPlans.isEmpty ? [] : ["Program"])
+            ProgressFilterPicker(title: "Comparison range", value: comparisonRangeTitle(progressComparisonScope), selection: $progressComparisonScope) {
+                ForEach(comparisonRangeOptions, id: \.self) { option in
+                    Text(comparisonRangeTitle(option)).tag(option)
+                }
             }
-            Text("Last 30 days · best eligible set per training day")
-                .font(.caption).foregroundStyle(Color.liftMuted)
-            ForEach(ids, id: \.self) { id in
-                if let exercise = options[id] {
+            .accessibilityIdentifier("tracker.progress.comparisonRange")
+            ProgressMachineSetupPicker(selection: $progressSetupFilter)
+            if progressComparisonScope == "Since date" {
+                DatePicker("Starting date", selection: $progressComparisonStart, in: ...Date.now, displayedComponents: .date)
+            } else if progressComparisonScope == "Program", let plan = comparisonPlan {
+                ProgressFilterPicker(title: "Program", value: plan.name, selection: Binding(
+                    get: { comparisonPlan?.id.uuidString ?? "" },
+                    set: { progressComparisonPlanID = $0 }
+                )) {
+                    ForEach(comparisonPlans) { plan in Text(plan.name).tag(plan.id.uuidString) }
+                }
+                .onChange(of: comparisonPlan?.id) { progressComparisonSessionName = nil }
+                ProgressFilterPicker(title: "Program day", value: progressComparisonSessionName ?? "All days", selection: $progressComparisonSessionName) {
+                    Text("All days").tag(String?.none)
+                    ForEach(Array(Set(comparisonSessions.map(\.name))).sorted(), id: \.self) { name in
+                        Text(name).tag(Optional(name))
+                    }
+                }
+                .accessibilityIdentifier("tracker.progress.programDay")
+                if let start = appState.workoutPlanProgressionSettings.first(where: { $0.planID == plan.id })?.startedAt {
+                    Text("Since \(start.formatted(date: .abbreviated, time: .omitted)) · First to latest training day in this program")
+                        .font(.caption).foregroundStyle(Color.liftMuted)
+                }
+                Text("Only exercises from the selected program days are shown. Each needs working sets on two different dates to show a change.")
+                    .font(.caption).foregroundStyle(Color.liftMuted)
+            }
+            if options.isEmpty {
+                Text(programExerciseIDs != nil ? "No comparable exercises in this program." : "Pin an exercise or log working sets on two different days to see a comparison.").foregroundStyle(Color.liftMuted)
+            }
+            LazyVGrid(columns: [GridItem(.flexible())], spacing: 0) {
+                ForEach(Array(ordered.prefix(showAllProgressComparisons ? ordered.count : previewCount))) { exercise in
                     Button {
-                        selectedProgressExerciseID = id
+                        selectedProgressExerciseID = exercise.id
+                        selectedStrengthTrendPeriod = progressComparisonScope == "Period" ? (progressOverviewDays == 30 ? "1M" : progressOverviewDays == 90 ? "3M" : "1Y") : "Comparison"
                         selectedExerciseStrengthTrendDate = nil
                         selectedExerciseWeightTrendDate = nil
                         selectedProgressCategory = .strength
                     } label: {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(alignment: .firstTextBaseline, spacing: 12) {
-                                Text(exercise.name).font(.subheadline.weight(.medium))
-                                Spacer(minLength: 0)
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(Color.liftMuted)
-                            }
-                            ExerciseProgressComparison(exercise: exercise, points: appState.trainingProgressStore.recentExerciseTrend(for: exercise.id, days: 30))
-                        }
-                        .padding(.vertical, 14)
-                        .foregroundStyle(Color.liftText)
-                        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-                        .contentShape(Rectangle())
+                        ExerciseScreenerTile(
+                            exercise: exercise, performances: performances[exercise.id, default: []],
+                            unit: appState.currentProfile.preferredUnit, isPinned: pinnedIDs.contains(exercise.id)
+                        )
                     }
                     .buttonStyle(.plain)
-                    .accessibilityIdentifier("tracker.progress.recentExercise.\(id)")
-                    if id != ids.last { Divider().overlay(Color.liftOverlay) }
+                    .accessibilityIdentifier("tracker.progress.recentExercise.\(exercise.id)")
+                    .contextMenu {
+                        Button(pinnedIDs.contains(exercise.id) ? "Unpin exercise" : "Pin exercise") {
+                            setProgressPinned(exercise.id, pinned: !pinnedIDs.contains(exercise.id))
+                        }
+                    }
+                }
+            }
+            if ordered.count > previewCount {
+                Button {
+                    showAllProgressComparisons.toggle()
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label(showAllProgressComparisons ? "Show fewer exercises" : "Show all \(ordered.count) exercises",
+                              systemImage: showAllProgressComparisons ? "chevron.up" : "chevron.down")
+                        Text("Showing \(showAllProgressComparisons ? ordered.count : previewCount) of \(ordered.count)")
+                            .font(.caption).foregroundStyle(Color.liftMuted)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                }
+                .accessibilityIdentifier("tracker.progress.showAllComparisons")
+            }
+            Button("Browse exercise details") {
+                selectedStrengthTrendPeriod = progressComparisonScope == "Period" ? (progressOverviewDays == 30 ? "1M" : progressOverviewDays == 90 ? "3M" : "1Y") : "Comparison"
+                selectedProgressCategory = .strength
+            }.frame(minHeight: 44).accessibilityIdentifier("tracker.progress.category.strength")
+        }
+    }
+
+    private var pinnedProgressIDs: [String] {
+        let values = (try? JSONDecoder().decode([String: [String]].self, from: Data(storedPinnedProgressExercises.utf8))) ?? [:]
+        return values[appState.currentProfile.id.uuidString] ?? []
+    }
+
+    private func setProgressPinned(_ id: String, pinned: Bool) {
+        var values = (try? JSONDecoder().decode([String: [String]].self, from: Data(storedPinnedProgressExercises.utf8))) ?? [:]
+        var ids = pinnedProgressIDs.filter { $0 != id }
+        if pinned { ids.append(id) }
+        values[appState.currentProfile.id.uuidString] = ids
+        if let data = try? JSONEncoder().encode(values), let encoded = String(data: data, encoding: .utf8) {
+            storedPinnedProgressExercises = encoded
+        }
+    }
+
+    private var muscleWorkloadPreview: some View {
+        let weeks = appState.trainingProgressStore.weeklyWorkingSetsByMuscle()
+        let completed = Array(weeks.dropLast().suffix(2))
+        let current = weeks.last
+        let planned = current.map {
+            appState.plannedMuscleWorkload(in: DateInterval(start: $0.weekStart, end: $0.weekEnd))
+        } ?? [:]
+        return LiftCard {
+            VStack(alignment: .leading, spacing: 12) {
+                Button {
+                    selectedVolumeWeek = nil
+                    selectedProgressCategory = .muscle
+                } label: {
+                    HStack { Text("Muscle workload").font(LiftTypography.cardTitle); Spacer(); Image(systemName: "chevron.right") }
+                }
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("tracker.progress.category.muscle")
+                if !planned.isEmpty {
+                    Text("This week · \(appState.selectedWorkoutPlan?.name ?? "Scheduled plan")")
+                        .font(.caption).foregroundStyle(Color.liftMuted)
+                    PlannedMuscleWorkloadRows(workload: planned, secondary: current?.secondaryCounts ?? [:], limit: 3)
+                } else if completed.count == 2, let before = completed.first, let latest = completed.last, before.hasFullHistory, latest.hasFullHistory {
+                    Text("Primary sets · \(before.weekStart.formatted(.dateTime.month(.abbreviated).day())) → \(latest.weekStart.formatted(.dateTime.month(.abbreviated).day()))")
+                        .font(.caption).foregroundStyle(Color.liftMuted)
+                    ForEach(Set(latest.counts.keys).union(before.counts.keys).sorted { $0.displayName < $1.displayName }) { muscle in
+                        HStack {
+                            Text(muscle.displayName)
+                            Spacer()
+                            Text("\(before.counts[muscle, default: 0]) → \(latest.counts[muscle, default: 0]) sets").monospacedDigit()
+                        }.font(.subheadline)
+                    }
+                } else {
+                    Text("No sets scheduled this week. Open muscle workload to review logged sets.")
+                        .font(.caption).foregroundStyle(Color.liftMuted)
                 }
             }
         }
-        .padding(.horizontal, 2)
     }
 
-    private var activityHeatmapSection: some View {
-        WorkoutActivityHeatmap(
-            workouts: appState.completedWorkouts,
-            period: $activityHeatmapPeriod,
-            measure: $activityHeatmapMeasure,
-            unit: appState.currentProfile.preferredUnit,
-            catalog: appState.trainingExerciseLibrary
-        )
+    private var bodyweightPreview: some View {
+        let start = Calendar.current.date(byAdding: .day, value: 1 - progressOverviewDays, to: Calendar.current.startOfDay(for: .now))!
+        let entries = appState.bodyweightEntries.filter { ($0.actual ?? 0) > 0 && $0.targetDate >= start && $0.targetDate <= .now }.sorted { $0.targetDate < $1.targetDate }
+        return LiftCard {
+            VStack(alignment: .leading, spacing: 10) {
+                Button { selectedBodyProgressPeriod = progressOverviewDays == 30 ? "1M" : progressOverviewDays == 90 ? "3M" : "1Y"; selectedProgressCategory = .body } label: {
+                    HStack { Text("Body measurements").font(LiftTypography.cardTitle); Spacer(); Image(systemName: "chevron.right") }
+                }.frame(minHeight: 44)
+                .accessibilityIdentifier("tracker.progress.category.body")
+                Text("Last \(progressOverviewDays) days · \(entries.count) measurements").font(.caption).foregroundStyle(Color.liftMuted)
+                if let first = entries.first, let latest = entries.last, let firstValue = first.actual, let latestValue = latest.actual {
+                    Text("\(MeasurementFormatting.formatBodyweight(latestValue, preferredUnit: appState.currentProfile.preferredUnit)) · \(latest.targetDate.formatted(date: .abbreviated, time: .omitted))")
+                    if entries.count > 1 {
+                        let change = MeasurementFormatting.convert(latestValue - firstValue, from: .pounds, to: appState.currentProfile.preferredUnit)
+                        Text("\(change.formatted(.number.precision(.fractionLength(1)).sign(strategy: .always()))) \(appState.currentProfile.preferredUnit.shortLabel) since \(first.targetDate.formatted(date: .abbreviated, time: .omitted))")
+                            .font(.caption).foregroundStyle(Color.liftMuted)
+                        Chart(entries, id: \.id) { entry in
+                            LineMark(x: .value("Date", entry.targetDate), y: .value("Bodyweight", MeasurementFormatting.convert(entry.actual!, from: .pounds, to: appState.currentProfile.preferredUnit)))
+                        }.foregroundStyle(Color.liftAccentText).chartYScale(domain: .automatic(includesZero: false)).frame(height: 90)
+                    } else {
+                        Text("Add another measurement to see a trend.").font(.caption).foregroundStyle(Color.liftMuted)
+                    }
+                } else {
+                    Text("No bodyweight measurements in this period.").font(.caption).foregroundStyle(Color.liftMuted)
+                }
+            }
+        }
     }
 
     private var bodyProgressSection: some View {
@@ -347,7 +468,8 @@ extension TrainingTrackerView {
                     .font(LiftTypography.cardTitle)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Button {
-                    selectedBodyweightEntry = BodyweightEntry.draftForToday(
+                    selectedBodyweightEntry = BodyweightEditorPresentation(
+                        ownerID: appState.currentProfile.id,
                         entries: appState.bodyweightEntries,
                         currentBodyweightPounds: appState.currentProfile.bodyweightPounds
                     )
@@ -569,6 +691,7 @@ extension TrainingTrackerView {
     private func workoutHistorySection(presentation: WorkoutHistoryCalendarPresentation) -> some View {
         WorkoutHistoryCalendar(
             presentation: presentation,
+            unit: appState.currentProfile.preferredUnit,
             displayedMonth: $workoutHistoryMonth,
             selectedDate: $selectedWorkoutHistoryDate
         ) { workout in
@@ -584,7 +707,10 @@ extension TrainingTrackerView {
         NavigationStack {
             if let exercise = progressExerciseOptions.first(where: { $0.id == strengthGoalExerciseID }) {
                 let estimate = ExerciseProgressSeries.dailyHighestEstimatedOneRepMax(
-                    from: appState.exerciseProgressPoints(for: exercise.id)
+                    from: appState.trainingProgressStore.exerciseProgressPoints(
+                        for: exercise.id, preferredUnit: appState.currentProfile.preferredUnit,
+                        setupFilter: MachineLoadType.applies(to: exercise.equipment, trackingType: exercise.trackingType) ? progressSetupFilter : .all
+                    )
                 ).last.map(ExerciseProgressSeries.estimatedOneRepMax)
                 ScrollViewReader { goalScroll in
                     Form {
@@ -677,21 +803,45 @@ extension TrainingTrackerView {
     ) -> some View {
         let exerciseID = selectedProgressExerciseID ?? options.first?.id
         let exercise = options.first { $0.id == exerciseID }
+        let showsSetup = exercise.map { MachineLoadType.applies(to: $0.equipment, trackingType: $0.trackingType) } ?? false
+        let setupFilter: ExerciseHistorySetupFilter = showsSetup ? progressSetupFilter : .all
         let now = Date.now
         let periodDays = ["1M": 30, "3M": 90, "1Y": 365][selectedStrengthTrendPeriod]
-        let start = periodDays.flatMap { Calendar.current.date(byAdding: .day, value: -$0 + 1, to: Calendar.current.startOfDay(for: now)) } ?? .distantPast
+        let comparisonStart: Date? = {
+            guard selectedStrengthTrendPeriod == "Comparison" else { return nil }
+            if progressComparisonScope == "Since date" { return progressComparisonStart }
+            if progressComparisonScope == "Program", let plan = comparisonPlan {
+                return appState.workoutPlanProgressionSettings.first { $0.planID == plan.id }?.startedAt
+            }
+            return nil
+        }()
+        let start = comparisonStart.map { Calendar.current.startOfDay(for: $0) }
+            ?? periodDays.flatMap { Calendar.current.date(byAdding: .day, value: -$0 + 1, to: Calendar.current.startOfDay(for: now)) } ?? .distantPast
+        let comparisonPlanID = selectedStrengthTrendPeriod == "Comparison" && progressComparisonScope == "Program" ? comparisonPlan?.id : nil
+        let sessionIDs = selectedStrengthTrendPeriod == "Comparison" ? comparisonSessionIDs : nil
+        let excludedPlanWorkoutIDs = Set(appState.trainingProgressStore.completedWorkouts
+            .filter { workout in
+                if let comparisonPlanID, workout.sourcePlanID != comparisonPlanID { return true }
+                if let sessionIDs { return workout.sourceSessionID.map { !sessionIDs.contains($0) } ?? true }
+                return false
+            }
+            .map(\.id))
         let recoveryIDs = Set(appState.trainingProgressStore.completedWorkouts
             .filter { $0.completedAt >= start && $0.completedAt <= now && appState.trainingProgressStore.isRecoveryWorkout($0) }
             .map(\.id))
-        let setPoints = (exercise.map { appState.exerciseProgressPoints(for: $0.id) } ?? [])
-            .filter { $0.date >= start && $0.date <= now && !($0.workoutID.map { recoveryIDs.contains($0) } ?? false) }
+        let setPoints = (exercise.map { appState.trainingProgressStore.exerciseProgressPoints(for: $0.id, preferredUnit: appState.currentProfile.preferredUnit, setupFilter: setupFilter) } ?? [])
+            .filter { $0.date >= start && $0.date <= now && !($0.workoutID.map { recoveryIDs.contains($0) || excludedPlanWorkoutIDs.contains($0) } ?? false) }
         let usesRepetitions = exercise.map { [.bodyweightReps, .repsOnly].contains(ExerciseTrackingKind($0.trackingType)) } ?? false
         let repetitionPoints = ExerciseProgressSeries.dailyHighestRepetitions(from:
-            (exercise.map { appState.trainingProgressStore.repetitionProgressPoints(for: $0.id) } ?? [])
-                .filter { $0.date >= start && $0.date <= now && !($0.workoutID.map { recoveryIDs.contains($0) } ?? false) }
+            (exercise.map { appState.trainingProgressStore.repetitionProgressPoints(for: $0.id, setupFilter: setupFilter) } ?? [])
+                .filter { $0.date >= start && $0.date <= now && !($0.workoutID.map { recoveryIDs.contains($0) || excludedPlanWorkoutIDs.contains($0) } ?? false) }
         )
         let chartPoints = ExerciseProgressSeries.dailyHighest(from: setPoints)
         let estimatedMaxPoints = ExerciseProgressSeries.dailyHighestEstimatedOneRepMax(from: setPoints)
+        let performances = exercise.map {
+            appState.trainingProgressStore.exercisePerformances(since: .distantPast, through: now, planID: comparisonPlanID, sessionIDs: sessionIDs, exerciseID: $0.id, setupFilter: setupFilter)[$0.id, default: []]
+        } ?? []
+        let selectedPerformances = performances.filter { $0.workout.completedAt >= start }
 
         return VStack(alignment: .leading, spacing: 12) {
             AnyView(VStack(alignment: .leading, spacing: 4) {
@@ -726,8 +876,32 @@ extension TrainingTrackerView {
                 Text("3M").tag("3M")
                 Text("1Y").tag("1Y")
                 Text("All").tag("All")
+                if progressComparisonScope != "Period" {
+                    Text(progressComparisonScope == "Program" ? "Program" : "Since date").tag("Comparison")
+                }
             }
             .pickerStyle(.segmented)
+            if comparisonPlanID != nil, let plan = comparisonPlan {
+                Text("\(plan.name) · \(progressComparisonSessionName ?? "All days") · Since \(start.formatted(date: .abbreviated, time: .omitted))")
+                    .font(.caption).foregroundStyle(Color.liftMuted)
+            }
+            if showsSetup {
+                ProgressMachineSetupPicker(selection: $progressSetupFilter)
+            }
+
+            if let latest = selectedPerformances.last(where: { !$0.completedSets.isEmpty }) ?? selectedPerformances.last {
+                let previous = performances.last {
+                    $0.workout.completedAt < latest.workout.completedAt && $0.matchesPrescription(of: latest)
+                }
+                let earlier = selectedPerformances.filter { !$0.completedSets.isEmpty }.periodComparison?.earlier
+                let isPrescribed = latest.exercise.sourcePrescriptionID != nil || latest.workout.source == .planned
+                Text(isPrescribed ? "Rep-range progression" : "Working-set progression")
+                    .font(LiftTypography.cardTitle)
+                ExerciseProgressComparison(
+                    latest: latest, earlier: earlier, previous: previous,
+                    showsPreviousMatch: isPrescribed, collapsesSetDetails: true
+                )
+            }
 
             if usesRepetitions {
                 if let best = repetitionPoints.map(\.reps).max() {
@@ -796,8 +970,9 @@ extension TrainingTrackerView {
                 DisclosureGroup {
                     StrengthExerciseRecords(
                     exerciseID: exerciseID,
+                    setupFilter: setupFilter,
                     setPoints: setPoints,
-                    periodTitle: selectedStrengthTrendPeriod == "All" ? "all time" : "last \(selectedStrengthTrendPeriod)",
+                    periodTitle: selectedStrengthTrendPeriod == "All" ? "all time" : selectedStrengthTrendPeriod == "Comparison" ? "selected comparison" : "last \(selectedStrengthTrendPeriod)",
                     selectedCompletedWorkout: $selectedCompletedWorkout,
                     focusedWorkoutSetID: $focusedWorkoutSetID
                     )
@@ -997,7 +1172,9 @@ extension TrainingTrackerView {
     }
 
     private var exerciseTrendOptions: [TrainingExerciseCatalogItem] {
-        appState.trainingExerciseLibrary.filter {
+        let recorded = Set(appState.trainingHistoryWorkouts.flatMap { $0.exercises.map(\.exerciseID) })
+        return appState.trainingExerciseLibrary.filter {
+            (MockData.canSelectExercise($0.id) || recorded.contains($0.id)) &&
             [.weightReps, .bodyweightReps, .repsOnly].contains(ExerciseTrackingKind($0.trackingType))
         }.sorted { $0.name < $1.name }
     }
@@ -1043,6 +1220,113 @@ extension TrainingTrackerView {
 }
 
 // Separate bodies prevent the combined exercise builder from exhausting the device stack.
+private struct RivalStrengthTrend: View {
+    @EnvironmentObject private var appState: AppState
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var selectedLift: String?
+    @State private var inspected: Date?
+    let days: Int
+
+    var body: some View {
+        let summary = appState.strengthTierSummary
+        let series = appState.trainingProgressStore.tierHistory(days: days, submissions: appState.currentUserLifts)
+        let available = summary.liftProgress.filter { $0.estimatedOneRepMaxKilograms != nil }
+        let preferred = available.max { series[$0.id, default: []].count < series[$1.id, default: []].count }
+        if let lift = available.first(where: { $0.id == selectedLift }) ?? preferred {
+            let points = series[lift.id, default: []]
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Strength trend").font(LiftTypography.sectionTitle)
+                        .accessibilityIdentifier("progress.tier")
+                    Spacer()
+                    Menu {
+                        ForEach(available) { choice in
+                            Button(choice.exerciseName) {
+                                inspected = nil
+                                selectedLift = choice.id
+                            }
+                        }
+                    } label: {
+                        Label(lift.exerciseName, systemImage: "chevron.up.chevron.down")
+                            .font(.subheadline.bold()).frame(minHeight: 44)
+                    }
+                    .accessibilityIdentifier("progress.tier.lift")
+                }
+                if let latest = points.last, let first = points.first {
+                    let visible = inspected.flatMap { date in
+                        points.min { abs($0.date.timeIntervalSince(date)) < abs($1.date.timeIntervalSince(date)) }
+                    } ?? latest
+                    (typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(alignment: .firstTextBaseline))) {
+                        Text(weight(visible.kg)).font(.title.bold().monospacedDigit())
+                        if visible.date != first.date {
+                            let delta = visible.kg - first.kg
+                            Text((delta > 0 ? "+" : "") + weight(delta))
+                                .font(.subheadline.bold()).foregroundStyle(Color.liftAccentText)
+                        }
+                    }
+                    Text("Estimated 1RM · \(visible.date.formatted(.dateTime.month().day()))")
+                        .font(.caption).foregroundStyle(Color.liftMuted)
+                    if points.count > 1 {
+                        graph(points, highlighted: visible.date)
+                    } else {
+                        Text("One result in this period. Another training day will start the line.").font(.caption)
+                    }
+                } else {
+                    Text("No estimates in this period. Choose another lift or a longer range.").font(.subheadline)
+                }
+                Text(lift.id == "deadlift" ? "Includes workout sets and submitted lifts from both deadlift styles." : "Includes workout sets and submitted lifts.")
+                    .font(.caption).foregroundStyle(Color.liftMuted)
+                if let best = lift.estimatedOneRepMaxKilograms {
+                    Text("\(lift.currentTier.label) · Best \(weight(best))").font(.subheadline.bold())
+                    let bodyweight = RankingCalculator.poundsToKilograms(appState.trainingProgressStore.strengthBodyweightPounds())
+                    if let next = lift.nextTier, let multiple = lift.nextThresholdMultiple, bodyweight > 0 {
+                        ProgressView(value: lift.progressToNextTier).tint(Color.liftControlTint)
+                            .accessibilityLabel("Progress to \(next.label)")
+                        Text("\(next.label) at \(weight(multiple * bodyweight)) · \(multiple.formatted(.number.precision(.fractionLength(0...2))))× bodyweight")
+                            .font(.caption).foregroundStyle(Color.liftMuted)
+                    }
+                }
+            }
+            .onChange(of: days) { inspected = nil }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: lift.id)
+        }
+    }
+
+    private func weight(_ kg: Double) -> String {
+        MeasurementFormatting.formatDisplayedWeight(kg, unit: appState.currentProfile.preferredUnit)
+    }
+
+    private func graph(_ points: [TierHistoryPoint], highlighted: Date) -> some View {
+        let unit = appState.currentProfile.preferredUnit
+        let low = MeasurementFormatting.displayWeight(points.map(\.kg).min() ?? 0, unit: unit)
+        let bottom = max(0, low * 0.95)
+        return Chart(points) { point in
+            let x = PlottableValue.value("Date", point.date)
+            let y = PlottableValue.value("Estimated 1RM (\(unit.shortLabel))", MeasurementFormatting.displayWeight(point.kg, unit: unit))
+            AreaMark(x: x, yStart: .value("Base", bottom), yEnd: y)
+                .foregroundStyle(LinearGradient(colors: [Color.liftControlTint.opacity(0.26), .clear], startPoint: .top, endPoint: .bottom))
+                .accessibilityHidden(true)
+            LineMark(x: x, y: y)
+                .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+                .foregroundStyle(Color.liftAccentText)
+            if point.date == highlighted {
+                PointMark(x: x, y: y).foregroundStyle(Color.liftAccentText).symbolSize(65)
+            }
+        }
+        .frame(height: 132)
+        .chartXScale(range: .plotDimension(padding: 9))
+        .chartYScale(domain: .automatic(includesZero: false))
+        .chartXAxis { AxisMarks(values: .automatic(desiredCount: 3)) { AxisValueLabel(format: .dateTime.month(.abbreviated).day()) } }
+        .chartYAxis { AxisMarks(values: .automatic(desiredCount: 3)) }
+        .chartXSelection(value: $inspected)
+        .chartGesture { proxy in
+            SpatialTapGesture().onEnded { proxy.selectXValue(at: $0.location.x) }
+        }
+        .accessibilityIdentifier("progress.tier.chart")
+    }
+}
+
 private struct StrengthExerciseCharts: View {
     @State private var selectedMetric = "Estimated 1RM"
     let chartPoints: [ExerciseProgressPoint]
@@ -1331,6 +1615,7 @@ private struct StrengthExerciseRecords: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let exerciseID: String?
+    let setupFilter: ExerciseHistorySetupFilter
     let setPoints: [ExerciseProgressPoint]
     let periodTitle: String
     @Binding var selectedCompletedWorkout: CompletedWorkout?
@@ -1338,8 +1623,7 @@ private struct StrengthExerciseRecords: View {
 
     var body: some View {
         let prs = MeasurementFormatting.bestPRsByReps(from: setPoints)
-        let records = exerciseID.map { appState.exerciseRecords(for: $0) }
-        let repRangeProgressions = ExerciseProgressSeries.repRangeProgressions(from: setPoints)
+        let records = exerciseID.map { appState.exerciseRecords(for: $0, setupFilter: setupFilter) }
         Group {
             if !prs.isEmpty {
                 Text("Best sets by rep range · \(periodTitle)")
@@ -1393,59 +1677,6 @@ private struct StrengthExerciseRecords: View {
                     }
                 }
                 .accessibilityElement(children: .contain)
-            }
-
-            if !repRangeProgressions.isEmpty {
-                Text("Rep-range progression")
-                    .font(LiftTypography.compactEmphasis)
-                    .foregroundStyle(Color.liftMuted)
-                    .padding(.top, 2)
-                ForEach(repRangeProgressions.suffix(4).reversed()) { progression in
-                    let workout = appState.trainingHistoryWorkouts.first { $0.id == progression.workoutID }
-                    Button {
-                        if let workout {
-                            focusedWorkoutSetID = nil
-                            selectedCompletedWorkout = workout
-                        }
-                    } label: {
-                        (dynamicTypeSize.isAccessibilitySize
-                         ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
-                         : AnyLayout(HStackLayout(alignment: .center, spacing: 12))) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(LiftTimeFormatter.shortDateNoTime(progression.date))
-                                    .font(LiftTypography.compactEmphasis)
-                                    .foregroundStyle(Color.liftText)
-                                Text("Target \(progression.targetReps) reps")
-                                    .font(.caption2)
-                                    .foregroundStyle(Color.liftMuted)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            VStack(alignment: dynamicTypeSize.isAccessibilitySize ? .leading : .trailing, spacing: 3) {
-                                Text("\(progression.inRangeSetCount)/\(progression.totalSetCount) sets in range")
-                                    .font(.caption2.weight(.semibold).monospacedDigit())
-                                    .foregroundStyle(Color.liftMuted)
-                                if let bestWeight = progression.bestInRangeWeight {
-                                    Text("Best \(RankingCalculator.format(bestWeight)) \(appState.currentProfile.preferredUnit.shortLabel)")
-                                        .font(.caption.weight(.bold).monospacedDigit())
-                                        .foregroundStyle(Color.liftText)
-                                }
-                            }
-                            if !dynamicTypeSize.isAccessibilitySize {
-                                Image(systemName: "chevron.right")
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(Color.liftAccentText)
-                            }
-                        }
-                        .padding(9)
-                        .frame(minHeight: LiftDesign.minimumTouchTarget)
-                        .background(Color.liftScrim)
-                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(workout == nil)
-                    .accessibilityLabel("View workout from \(LiftTimeFormatter.shortDateNoTime(progression.date)), target \(progression.targetReps) reps, \(progression.inRangeSetCount) of \(progression.totalSetCount) sets in range")
-                    .accessibilityHint("Opens the workout and its logged sets")
-                }
             }
         }
     }
@@ -1563,79 +1794,219 @@ struct ProgressExercisePickerSheet: View {
 
 private struct ExerciseProgressComparison: View {
     @EnvironmentObject private var appState: AppState
-    let exercise: TrainingExerciseCatalogItem
-    let points: [ExerciseProgressPoint]
-    var periodLabel = "last 30 days"
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let latest: ExerciseWorkoutPerformance
+    let earlier: ExerciseWorkoutPerformance?
+    var previous: ExerciseWorkoutPerformance? = nil
+    var showsPreviousMatch = false
+    var trend: [ExerciseProgressPoint] = []
+    var showsSummary = true
+    var collapsesSetDetails = false
 
-    @ViewBuilder var body: some View {
-        let usesRepetitions = [.bodyweightReps, .repsOnly].contains(ExerciseTrackingKind(exercise.trackingType))
-        let unit = appState.currentProfile.preferredUnit
-        if let latest = points.last {
-            let value = usesRepetitions ? "\(latest.reps) reps" : MeasurementFormatting.formatDisplayedWeight(ExerciseProgressSeries.estimatedOneRepMax(latest), unit: unit)
-            Text("\(usesRepetitions ? "Best reps" : "Estimated 1RM"): \(value)")
-                .font(.subheadline.weight(.semibold).monospacedDigit())
-            if points.count > 1, let first = points.first {
-                let before = usesRepetitions ? Double(first.reps) : ExerciseProgressSeries.estimatedOneRepMax(first)
-                let after = usesRepetitions ? Double(latest.reps) : ExerciseProgressSeries.estimatedOneRepMax(latest)
-                let change = (after - before) / before * 100
-                Text("\(change == 0 ? "No change" : String(format: "%+.1f%%", change)) since \(first.date.formatted(.dateTime.month(.abbreviated).day())) · \(points.count) training days")
-                    .font(.caption).foregroundStyle(Color.liftMuted)
-                    .accessibilityIdentifier("tracker.progress.change.\(exercise.id)")
-                let values = points.map { usesRepetitions ? Double($0.reps) : MeasurementFormatting.convert(ExerciseProgressSeries.estimatedOneRepMax($0), from: .kilograms, to: unit) }
-                let low = values.min() ?? 0
-                let high = values.max() ?? 0
-                let padding = max(1, (high - low) * 0.15)
-                Chart(points) { point in
-                    let amount = usesRepetitions ? Double(point.reps) : MeasurementFormatting.convert(ExerciseProgressSeries.estimatedOneRepMax(point), from: .kilograms, to: unit)
-                    LineMark(x: .value("Date", point.date), y: .value(usesRepetitions ? "Reps" : "Estimated 1RM", amount))
-                    PointMark(x: .value("Date", point.date), y: .value(usesRepetitions ? "Reps" : "Estimated 1RM", amount))
-                        .symbolSize(18)
+    private var sessions: [(performance: ExerciseWorkoutPerformance, title: String)] {
+        var sessions = [(latest, "Latest workout")]
+        if let earlier {
+            sessions.append((earlier, previous?.workout.id == earlier.workout.id ? "Previous matching workout" : "First training day"))
+        }
+        if let previous, previous.workout.id != earlier?.workout.id {
+            sessions.append((previous, "Previous matching workout"))
+        }
+        return sessions
+    }
+
+    var body: some View {
+        let comparison = earlier ?? previous
+        VStack(alignment: .leading, spacing: 12) {
+            if showsSummary, let comparison {
+                let change = latest.change(from: comparison)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(change.title).font(.subheadline.weight(.semibold))
+                    Text("\(change.detail) · \(latest.effortComparison(with: comparison))")
+                        .font(.caption).foregroundStyle(Color.liftMuted)
+                }
+            }
+            if trend.count > 1 {
+                let usesReps = latest.trackingKind != .weightReps
+                let metric = usesReps ? "Best reps" : "Estimated 1RM"
+                Text(metric).font(.caption.weight(.semibold))
+                Chart(trend) { point in
+                    let value = usesReps ? Double(point.reps) : MeasurementFormatting.displayWeight(
+                        ExerciseProgressSeries.estimatedOneRepMax(point), unit: appState.currentProfile.preferredUnit
+                    )
+                    LineMark(x: .value("Date", point.date), y: .value(metric, value))
                 }
                 .foregroundStyle(Color.liftAccentText)
-                .chartYScale(domain: max(0, low - padding)...(high + padding))
-                .chartXAxis(.hidden)
-                .chartYAxis { AxisMarks(position: .leading, values: low == high ? [low] : [low, high]) }
-                .frame(height: 54)
-                .accessibilityLabel("\(usesRepetitions ? "Best reps" : "Estimated one-rep max in \(unit.shortLabel)") trend, \(periodLabel)")
-                HStack {
-                    Text(first.date.formatted(.dateTime.month(.abbreviated).day()))
-                    Spacer()
-                    Text(latest.date.formatted(.dateTime.month(.abbreviated).day()))
+                .chartYScale(domain: .automatic(includesZero: false))
+                .frame(height: 65)
+                .accessibilityLabel(metric + " trend")
+            }
+            if collapsesSetDetails {
+                VStack(spacing: 0) {
+                    ForEach(sessions, id: \.performance.workout.id) { session in
+                        workoutLink(session.performance, label: session.title)
+                    }
                 }
-                .font(.caption2).foregroundStyle(Color.liftMuted)
+                DisclosureGroup {
+                    ForEach(sessions, id: \.performance.workout.id) { session in
+                        resultDetails(session.performance) {
+                            Text(session.title).font(.caption.weight(.semibold))
+                        }
+                        .padding(.top, 5)
+                    }
+                } label: {
+                    Text("Set details")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(minHeight: LiftDesign.minimumTouchTarget)
+                }
+                .tint(Color.liftAccentText)
+                .accessibilityIdentifier("tracker.progress.setDetails")
             } else {
-                Text("First entry this period · log another session to compare")
+                ForEach(sessions, id: \.performance.workout.id) { session in
+                    resultDetails(session.performance) {
+                        workoutLink(session.performance, label: session.title)
+                    }
+                }
+            }
+            if showsPreviousMatch, previous == nil {
+                Text("No previous workout with the same prescription")
                     .font(.caption).foregroundStyle(Color.liftMuted)
             }
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Latest · \(latest.date.formatted(.dateTime.month(.abbreviated).day())): \(progressSetText(latest, usesRepetitions: usesRepetitions))")
-                if let previous = points.dropLast().last {
-                    Text("Previous · \(previous.date.formatted(.dateTime.month(.abbreviated).day())): \(progressSetText(previous, usesRepetitions: usesRepetitions))")
-                        .foregroundStyle(Color.liftMuted)
-                }
-            }
-            .font(.caption.monospacedDigit())
-        } else {
-            Text("No eligible sets in the \(periodLabel)")
-                .font(.subheadline.weight(.semibold))
-            Text(usesRepetitions ? "Log working sets to start your trend." : "Log a weighted set of 1–10 reps to estimate strength.")
-                .font(.caption).foregroundStyle(Color.liftMuted)
         }
     }
-    private func progressSetText(_ point: ExerciseProgressPoint, usesRepetitions: Bool) -> String {
-        if usesRepetitions { return "\(point.reps) reps" }
-        let unit = appState.currentProfile.preferredUnit
-        let weight = MeasurementFormatting.convert(point.weight, from: point.unit, to: unit)
-        return "\(MeasurementFormatting.formatRecordedWeight(weight, unit: unit, format: MeasurementFormatting.workoutLoadText)) × \(point.reps)"
+
+    private func workoutLink(_ performance: ExerciseWorkoutPerformance, label: String) -> some View {
+        NavigationLink {
+            CompletedWorkoutDetailView(workout: performance.workout, isPresentedModally: false)
+        } label: {
+            HStack(spacing: 8) {
+                (dynamicTypeSize.isAccessibilitySize
+                 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+                 : AnyLayout(HStackLayout(spacing: 8))) {
+                    Text(label)
+                    if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 8) }
+                    Text(performance.workout.completedAt, format: .dateTime.month(.abbreviated).day().year())
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "chevron.right").accessibilityHidden(true)
+            }
+            .font(.caption.weight(.semibold))
+            .frame(minHeight: LiftDesign.minimumTouchTarget)
+            .contentShape(Rectangle())
+        }
     }
 
+    private func resultDetails<Heading: View>(
+        _ performance: ExerciseWorkoutPerformance,
+        @ViewBuilder heading: () -> Heading
+    ) -> some View {
+        let exercise = performance.exercise
+        let unit = appState.currentProfile.preferredUnit
+        return VStack(alignment: .leading, spacing: 5) {
+            heading()
+            if exercise.sourcePrescriptionID != nil || performance.workout.source == .planned {
+                let target = [
+                    "\(exercise.targetSets) sets × \(exercise.targetReps) reps",
+                    exercise.targetLoadKilograms.map { MeasurementFormatting.formatDisplayedWeight($0, unit: unit) },
+                    exercise.targetRIR.map { "RPE \(10 - $0) (\($0) RIR)" }
+                ].compactMap { $0 }.joined(separator: " · ")
+                Text("Target · \(target)")
+                    .font(.caption).foregroundStyle(Color.liftMuted)
+                if let range = performance.prescribedReps {
+                    let inRange = performance.completedSets.filter { $0.reps.map(range.contains) == true }.count
+                    Text("\(performance.completedSets.count) of \(exercise.targetSets) prescribed sets logged · \(inRange) in rep range")
+                        .font(.caption).foregroundStyle(Color.liftMuted)
+                }
+            }
+            ForEach(performance.sets) { set in
+                let rpe = set.rpe.flatMap { (1...10).contains($0) ? $0 : nil }
+                VStack(alignment: .leading, spacing: 2) {
+                    if set.isComplete {
+                        let hasResult = (set.reps ?? 0) > 0 && (!performance.trackingKind.requiresWeight || set.weight != nil)
+                        let value = hasResult
+                            ? MeasurementFormatting.workoutSetText(set: set, trackingKind: performance.trackingKind, preferredUnit: unit)
+                            : "Result unrecorded"
+                        Text("Set \(set.setNumber) · \(value)")
+                            .monospacedDigit()
+                        Text(rpe.map { "RPE \($0)" } ?? "RPE unrecorded")
+                            .foregroundStyle(Color.liftMuted)
+                    } else {
+                        Text("Set \(set.setNumber) · Incomplete").foregroundStyle(Color.liftMuted)
+                    }
+                }
+                .font(.caption)
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, collapsesSetDetails ? 10 : 0)
+        .padding(.bottom, 10)
+        .background(Color.liftScrim, in: RoundedRectangle(cornerRadius: 9))
+    }
 }
 
-private struct TrainingRecapView: View {
+private struct ProgressFilterPicker<Value: Hashable, Options: View>: View {
+    let title: String
+    let value: String
+    @Binding var selection: Value
+    @ViewBuilder let options: () -> Options
+
+    var body: some View {
+        Menu {
+            Picker(title, selection: $selection, content: options)
+        } label: {
+            HStack(spacing: 8) {
+                Text(value)
+                    .font(.subheadline.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.liftAccentText)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .frame(minHeight: LiftDesign.minimumTouchTarget)
+            .liftSurface(radius: 10, raised: true)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityValue(value)
+    }
+}
+
+private struct ProgressMachineSetupPicker: View {
+    @Binding var selection: ExerciseHistorySetupFilter
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ProgressFilterPicker(title: "Machine setup", value: selection.title, selection: $selection) {
+                ForEach(MachineLoadType.allCases) { type in
+                    Text(type.rawValue).tag(ExerciseHistorySetupFilter.setup(type))
+                }
+                Text("Setup not recorded").tag(ExerciseHistorySetupFilter.setup(nil))
+            }
+            .accessibilityIdentifier("tracker.progress.machineSetup")
+            Text("Filters machine and cable comparisons only. Logged workouts stay unchanged.")
+                .font(.caption).foregroundStyle(Color.liftMuted)
+            if selection == .setup(.other) || selection == .setup(nil) {
+                Text("These entries may use different machines. Recorded changes do not establish comparable performance.")
+                    .font(.caption).foregroundStyle(Color.liftMuted)
+            }
+        }
+    }
+}
+
+struct TrainingRecapView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @State private var period = "Month"
+    @Binding var setupFilter: ExerciseHistorySetupFilter
+    @State var period = "Month"
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var reviewImage: Image?
     @State private var selectedDate = Date.now
     @State private var showingExport = false
     @State private var exportDocument = WorkoutHistoryCSVDocument(text: "")
@@ -1673,13 +2044,32 @@ private struct TrainingRecapView: View {
                         }
                         if let interval {
                             let recap = appState.trainingProgressStore.trainingRecap(in: interval)
+                            let planned = appState.plannedMuscleWorkload(in: interval)
                             if recap.workoutCount == 0 {
                                 ContentUnavailableView("No workouts recorded", systemImage: "calendar", description: Text("Choose another \(period.lowercased()) to review your training."))
                             } else {
-                                summary(recap, interval: interval)
+                                if period == "Week" {
+                                    weeklyReview(recap, interval: interval)
+                                    DisclosureGroup("Session averages and volume") { summary(recap, interval: interval) }
+                                } else {
+                                    summary(recap, interval: interval)
+                                }
                                 exerciseChanges(interval: interval)
                                 comparison(recap, interval: interval)
                                 mostTrained(recap)
+                            }
+                            if !planned.isEmpty {
+                                LiftCard {
+                                    DisclosureGroup("Planned primary sets") {
+                                        VStack(alignment: .leading, spacing: 10) {
+                                            if let plan = appState.selectedWorkoutPlan {
+                                                Text(plan.name).font(.caption).foregroundStyle(Color.liftMuted)
+                                            }
+                                            PlannedMuscleWorkloadRows(workload: planned)
+                                        }
+                                        .padding(.top, 8)
+                                    }
+                                }
                             }
                         }
                         Button {
@@ -1699,11 +2089,93 @@ private struct TrainingRecapView: View {
                 }
             }
             .navigationTitle("Training recap")
+            .onChange(of: appState.currentProfile.id) { dismiss() }
+            .sheet(isPresented: Binding(get: { reviewImage != nil }, set: { if !$0 { reviewImage = nil } })) {
+                NavigationStack {
+                    if let reviewImage {
+                        VStack(spacing: 20) {
+                            reviewImage.resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 22))
+                            ShareLink(item: reviewImage, preview: SharePreview("My Lift Rivals week", image: reviewImage)) {
+                                Label("Share weekly review", systemImage: "square.and.arrow.up").frame(minHeight: 44)
+                            }
+                        }
+                        .padding()
+                        .navigationTitle("Share preview")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar { Button("Close") { self.reviewImage = nil } }
+                    }
+                }
+            }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Close", systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly) } }
             .fileExporter(isPresented: $showingExport, document: exportDocument, contentType: .commaSeparatedText, defaultFilename: "Lift-Rivals-All-Workout-History") { result in
                 if case .failure(let error) = result { exportError = error.localizedDescription }
             }
+        }
+    }
+
+    private func weeklyReview(_ recap: TrainingRecapSummary, interval: DateInterval) -> some View {
+        let week = appState.trainingProgressStore.homeWeeklySummary(
+            referenceDate: interval.start, currentWeek: nil, preferredUnit: appState.currentProfile.preferredUnit
+        )
+        let records = WorkoutPRDetector.completedRecordCount(
+            workouts: appState.completedWorkouts, existingLifts: appState.currentUserLifts, countingIn: interval
+        )
+        let unit = appState.currentProfile.preferredUnit.shortLabel
+        let volume = week.volume.formatted(.number.precision(.fractionLength(0)))
+        let details = "\(recap.workingSetCount) working sets · \(volume) \(unit)"
+        let card = VStack(alignment: .leading, spacing: 14) {
+            Label("Lift Rivals  ·  Weekly review", systemImage: "dumbbell.fill")
+                .font(.subheadline.bold()).foregroundStyle(Color.liftAccentText)
+            Text("\(dateRange(interval)) · \(interval.start.formatted(.dateTime.weekday(.abbreviated)))–\(interval.end.addingTimeInterval(-1).formatted(.dateTime.weekday(.abbreviated)))")
+                .font(.caption.weight(.medium)).foregroundStyle(Color.liftMuted)
+            Text("\(recap.workoutCount) \(recap.workoutCount == 1 ? "workout" : "workouts") on \(recap.trainingDayCount) \(recap.trainingDayCount == 1 ? "day" : "days")")
+                .font(.title2.bold())
+            HStack {
+                ForEach(week.points) { point in
+                    VStack(spacing: 6) {
+                        Text(point.date, format: .dateTime.weekday(.narrow))
+                            .font(.caption.weight(.medium))
+                        Image(systemName: point.count > 0 ? "checkmark.circle.fill" : "circle")
+                            .font(.title3)
+                            .foregroundStyle(point.count > 0 ? Color.liftAccentText : Color.liftMuted)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(Text(point.date, format: .dateTime.weekday(.wide)))
+                    .accessibilityValue(point.count > 0 ? "Trained" : "No workout")
+                }
+            }
+            Text("\(details) · \(MeasurementFormatting.shortDurationText(recap.duration))")
+                .font(.subheadline.weight(.medium)).monospacedDigit()
+            Label("\(records) \(records == 1 ? "personal record" : "personal records")", systemImage: "trophy.fill")
+                .font(.headline).foregroundStyle(Color.liftAccentText)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .foregroundStyle(Color.liftText)
+        .padding(18)
+        .background(LinearGradient(colors: [Color.liftControlTint.opacity(0.18), .clear],
+                                   startPoint: .topTrailing, endPoint: .bottomLeading))
+        .background(Color.liftCard)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            card.clipShape(RoundedRectangle(cornerRadius: LiftDesign.cardRadius, style: .continuous))
+            Text("Records include first marks and new bests for a lift and rep count. Sharing includes only the card above.")
+                .font(.caption).foregroundStyle(Color.liftMuted)
+            Button {
+                let renderer = ImageRenderer(content: card.frame(width: 390).environment(\.colorScheme, colorScheme)
+                    .environment(\.dynamicTypeSize, .large))
+                renderer.scale = 3
+                if let image = renderer.uiImage {
+                    reviewImage = Image(uiImage: image)
+                } else {
+                    exportError = "Couldn’t prepare this week’s card. Try again."
+                }
+            } label: {
+                Label("Preview & share week", systemImage: "square.and.arrow.up")
+                    .font(.subheadline.bold()).frame(minHeight: 44)
+            }
+            .accessibilityIdentifier("recap.preview")
         }
     }
 
@@ -1740,20 +2212,38 @@ private struct TrainingRecapView: View {
     }
 
     private func exerciseChanges(interval: DateInterval) -> some View {
-        let trends = appState.trainingProgressStore.recapExerciseTrends(in: interval)
+        let store = appState.trainingProgressStore
+        let performances = store.exercisePerformances(since: interval.start, through: min(.now, interval.end), setupFilter: setupFilter)
+        let trends = appState.trainingExerciseLibrary.compactMap { exercise in
+            let comparison = performances[exercise.id, default: []].filter {
+                $0.workout.completedAt < interval.end && !$0.completedSets.isEmpty
+            }.periodComparison
+            return comparison.map { (exercise: exercise, earlier: $0.earlier, latest: $0.latest) }
+        }.sorted { $0.exercise.name < $1.exercise.name }
+        let charts = Dictionary(uniqueKeysWithValues: store.recapExerciseTrends(in: interval, setupFilter: setupFilter).map { ($0.exercise.id, $0.points) })
         return LiftCard {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Exercise changes").font(LiftTypography.cardTitle)
-                Text("First to latest training day in this \(period.lowercased()). Estimates use working sets of 1–10 reps; bodyweight exercises use best reps. Recovery and deload workouts are excluded.")
+                ProgressMachineSetupPicker(selection: $setupFilter)
+                Text("First to latest training day in this \(period.lowercased()).")
                     .font(.caption).foregroundStyle(Color.liftMuted)
                 if trends.isEmpty {
                     Text("Record eligible sets on two different days for the same exercise to see changes here.")
                         .font(.subheadline)
                 }
                 ForEach(Array(trends.prefix(3)), id: \.exercise.id) { trend in
-                    Text(trend.exercise.name).font(.subheadline.weight(.semibold))
-                    ExerciseProgressComparison(exercise: trend.exercise, points: trend.points, periodLabel: "selected \(period.lowercased())")
-                    Divider()
+                    let change = trend.latest.change(from: trend.earlier)
+                    DisclosureGroup {
+                        ExerciseProgressComparison(latest: trend.latest, earlier: trend.earlier, trend: charts[trend.exercise.id, default: []], showsSummary: false)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(trend.exercise.name).font(.subheadline.weight(.semibold))
+                            Text("\(change.title) · \(change.detail)")
+                                .font(.caption)
+                            Text(trend.latest.effortComparison(with: trend.earlier))
+                                .font(.caption).foregroundStyle(Color.liftMuted)
+                        }
+                    }
                 }
                 if trends.count > 3 {
                     NavigationLink("View all \(trends.count) exercise trends") {
@@ -1761,9 +2251,10 @@ private struct TrainingRecapView: View {
                             ScrollView {
                                 VStack(alignment: .leading, spacing: 12) {
                                     Text(periodTitle).font(LiftTypography.cardTitle)
+                                    Text("Machine setup · \(setupFilter.title)").font(.caption).foregroundStyle(Color.liftMuted)
                                     ForEach(trends, id: \.exercise.id) { trend in
                                         Text(trend.exercise.name).font(.headline)
-                                        ExerciseProgressComparison(exercise: trend.exercise, points: trend.points, periodLabel: "selected \(period.lowercased())")
+                                        ExerciseProgressComparison(latest: trend.latest, earlier: trend.earlier, trend: charts[trend.exercise.id, default: []])
                                         Divider()
                                     }
                                 }.padding(18)
@@ -1850,5 +2341,59 @@ private struct WorkoutHistoryCSVDocument: FileDocument {
 
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
         FileWrapper(regularFileWithContents: Data(text.utf8))
+    }
+}
+
+private struct ExerciseScreenerTile: View {
+    let exercise: TrainingExerciseCatalogItem
+    let performances: [ExerciseWorkoutPerformance]
+    let unit: UnitSystem
+    let isPinned: Bool
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ExerciseCatalogIcon(exercise: exercise).accessibilityHidden(true)
+            details
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color.liftMuted)
+                .accessibilityHidden(true)
+        }
+        .foregroundStyle(Color.liftText)
+        .padding(.vertical, 12)
+        .overlay(alignment: .bottom) { Color.liftSeparator.frame(height: 0.5).allowsHitTesting(false) }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .top) {
+                Text(exercise.name).font(.subheadline.weight(.semibold))
+                if isPinned {
+                    Image(systemName: "pin.fill").font(.caption).accessibilityLabel("Pinned")
+                }
+            }
+            if MachineLoadType.applies(to: exercise.equipment, trackingType: exercise.trackingType),
+               let latest = performances.last {
+                Text(latest.exercise.machineLoadType?.rawValue ?? "Setup not recorded")
+                    .font(.caption).foregroundStyle(Color.liftMuted)
+            }
+            if let comparison = performances.periodComparison {
+                let change = comparison.latest.change(from: comparison.earlier)
+                Text(change.title).font(.headline)
+                Text(change.detail).font(.caption)
+                Text(comparison.latest.effortComparison(with: comparison.earlier))
+                    .font(.caption).foregroundStyle(Color.liftMuted)
+            } else {
+                Text(performances.isEmpty ? "No working sets logged" : "Log another training day")
+                    .font(.caption).foregroundStyle(Color.liftMuted)
+            }
+            if let estimate = performances.last?.estimatedOneRepMaxKilograms {
+                Text("Est. 1RM \(MeasurementFormatting.formatDisplayedWeight(estimate, unit: unit))")
+                    .font(.caption.monospacedDigit()).foregroundStyle(Color.liftMuted)
+            }
+        }
     }
 }

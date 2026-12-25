@@ -146,26 +146,50 @@ struct ExerciseMuscleMap: View {
 }
 
 struct AnatomicalMuscleFigure: View {
-    enum Side { case front, back }
+    enum Side: Hashable {
+        case front, back
+
+        var regions: [ExerciseMuscleRegion] {
+            switch self {
+            case .front:
+                [
+                    .neck, .upperChest, .chest, .lowerChest,
+                    .frontDelts, .sideDelts, .biceps, .forearms,
+                    .abs, .obliques, .adductors, .quads, .tibialis
+                ]
+            case .back:
+                [
+                    .neck, .traps, .rearDelts, .triceps, .forearms,
+                    .upperBack, .lats, .spinalErectors, .glutes,
+                    .hamstrings, .adductors, .calves
+                ]
+            }
+        }
+    }
 
     let profile: ExerciseMuscleProfile
     let side: Side
     let displayStyle: ExerciseMuscleMapDisplayStyle
+    var onMuscleSelected: ((ExerciseMuscleRegion) -> Void)? = nil
 
     var body: some View {
         configuredFigure
             .aspectRatio(0.56, contentMode: .fit)
-            .allowsHitTesting(false)
+            .allowsHitTesting(onMuscleSelected != nil)
             .accessibilityHidden(true)
     }
 
     private var configuredFigure: BodyView {
         let wholeBody = profile.primary.contains(.fullBody)
-        let primaryRegions = wholeBody ? visibleRegions : profile.primary.filter(isVisible)
+        let primaryRegions = wholeBody ? side.regions : profile.primary.filter(isVisible)
         let secondaryRegions = profile.secondary.filter(isVisible)
         var figure = BodyView(gender: .male, side: bodySide, style: bodyStyle)
             .showSubGroups()
 
+        // MuscleMap otherwise inherits the rear adductor fill from the hamstrings.
+        if side == .back, !wholeBody, !primaryRegions.contains(.adductors), !secondaryRegions.contains(.adductors) {
+            figure = figure.highlight(.adductors, color: bodyStyle.defaultFillColor)
+        }
         for muscle in mappedMuscles(for: secondaryRegions) {
             figure = figure.highlight(
                 muscle,
@@ -180,6 +204,15 @@ struct AnatomicalMuscleFigure: View {
                 startPoint: .top,
                 endPoint: .bottom
             )
+        }
+        if let onMuscleSelected {
+            figure = figure.onMuscleSelected { muscle, _ in
+                let region = side.regions.first { mappedMuscle(for: $0) == muscle }
+                    ?? (muscle.parentGroup.flatMap { parent in
+                        side.regions.first { mappedMuscle(for: $0) == parent }
+                    })
+                if let region { onMuscleSelected(region.trainingSummaryRegion) }
+            }
         }
         return figure
     }
@@ -213,26 +246,8 @@ struct AnatomicalMuscleFigure: View {
         }
     }
 
-    private var visibleRegions: [ExerciseMuscleRegion] {
-        switch side {
-        case .front:
-            [
-                .neck, .upperChest, .chest, .lowerChest,
-                .frontDelts, .sideDelts, .biceps, .forearms,
-                .abs, .obliques, .adductors, .quads, .tibialis
-            ]
-        case .back:
-            [
-                .neck, .traps, .rearDelts, .triceps, .forearms,
-                .upperBack, .lats, .spinalErectors, .glutes,
-                .hamstrings, .calves
-            ]
-        }
-    }
-
     private func isVisible(_ region: ExerciseMuscleRegion) -> Bool {
-        if region == .fullBody { return true }
-        return side == .back ? region.isBackFacing : !region.isBackFacing
+        region == .fullBody || side.regions.contains(region)
     }
 
     private func mappedMuscles(for regions: [ExerciseMuscleRegion]) -> [Muscle] {

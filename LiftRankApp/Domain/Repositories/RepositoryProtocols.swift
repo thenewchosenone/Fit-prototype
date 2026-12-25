@@ -51,7 +51,7 @@ protocol ActiveWorkoutRepository: AnyObject {
     func rebuildWorkoutHistoryDerivedState()
     func removeExerciseFromActiveWorkout(_ exercise: WorkoutExerciseSnapshot)
     func setRestTimeForActiveWorkoutExercise(_ exerciseID: UUID, seconds: Int)
-    func setMachineLoadTypeForActiveWorkoutExercise(_ exerciseID: UUID, type: MachineLoadType)
+    func setMachineLoadTypeForActiveWorkoutExercise(_ exerciseID: UUID, type: MachineLoadType?)
     func setAutomaticRestTimerEnabledForActiveWorkout(_ enabled: Bool)
     func updateWorkoutSetLog(_ log: WorkoutSetLog)
 
@@ -203,6 +203,8 @@ protocol CompetitionRepository: AnyObject {
     var profilesRevision: Int { get }
     var currentProfile: UserProfile { get }
     var joinedGymIDs: Set<UUID> { get }
+    var completedWorkouts: [CompletedWorkout] { get }
+    var pendingWorkoutPRSubmissions: [PendingWorkoutPRSubmission] { get }
     var achievementUnlocks: [AchievementUnlock] { get set }
     var rankingHistory: [RankingHistorySnapshot] { get set }
     func refreshAchievementUnlocks(now: Date)
@@ -251,7 +253,7 @@ protocol WorkoutSyncRepository: AnyObject {
     var workoutPlanSyncRevisions: [UUID: Int] { get set }
     var workoutPlanLastSyncedPayloads: [UUID: Data] { get set }
     var pendingRemoteWorkoutPlanDeletions: Set<UUID> { get set }
-    func deleteWorkoutPlan(_ plan: WorkoutPlan)
+    func deleteCompletedWorkout(_ workout: CompletedWorkout)
     func rebuildWorkoutHistoryDerivedState()
 
     func clearAccountScopedWorkoutHistory()
@@ -271,6 +273,7 @@ protocol WorkoutPRSubmissionRepository: AnyObject {
     func removePendingPRSubmissions(ids: Set<UUID>)
     func clearPendingPRSubmissions()
     func linkSubmission(_ submissionID: UUID, to workoutID: UUID)
+    func persistWorkoutSnapshotReportingError() -> Bool
     func persistWorkoutSnapshot()
     func persistWorkoutSnapshotWithoutBlockingUI()
 }

@@ -269,16 +269,22 @@ final class TrainingProgressStore {
         let index = workoutHistoryIndex()
         let earliestBrowsableMonth = calendar.date(byAdding: .year, value: -120, to: currentMonth) ?? currentMonth
         let latestBrowsableMonth = calendar.date(byAdding: .year, value: 120, to: currentMonth) ?? currentMonth
+        let days = WorkoutHistoryCalendarData.days(
+            in: displayedMonth,
+            workoutCountsByDay: index.workoutCountsByDay,
+            calendar: calendar
+        )
         let presentation = WorkoutHistoryCalendarPresentation(
             workoutCount: index.workouts.count,
             currentMonth: currentMonth,
             firstBrowsableMonth: earliestBrowsableMonth,
             lastBrowsableMonth: latestBrowsableMonth,
-            calendarDays: WorkoutHistoryCalendarData.days(
-                in: displayedMonth,
-                workoutCountsByDay: index.workoutCountsByDay,
-                calendar: calendar
+            dailyVolume: WorkoutHistoryCalendarData.dailyVolume(
+                workouts: days.compactMap(\.date).flatMap { index.workoutsByDay[calendar.startOfDay(for: $0), default: []] },
+                startDate: displayedMonth, endDate: referenceDate,
+                catalog: repository.trainingExerciseCatalog, calendar: calendar
             ),
+            calendarDays: days,
             selectedWorkouts: selectedDay.flatMap { index.workoutsByDay[$0] } ?? [],
             mostRecentWorkoutDateByMonth: index.mostRecentWorkoutDateByMonth
         )
@@ -659,6 +665,49 @@ final class TrainingProgressStore {
         return (earlier.weekStart, later.weekStart, changes)
     }
 
+    func plannedMuscleWorkload(
+        for sessions: [WorkoutSession],
+        in interval: DateInterval
+    ) -> [ExerciseMuscleRegion: PlannedMuscleWorkload] {
+        guard !sessions.isEmpty else { return [:] }
+        let sessionIDs = Set(sessions.filter { $0.outcome != .rest }.map(\.id))
+        let prescriptions = repository.workoutPrescriptions.filter { sessionIDs.contains($0.sessionID) && $0.sets > 0 }
+        let workoutsBySession = Dictionary(grouping: completedWorkouts.filter {
+            $0.completedAt >= interval.start && $0.completedAt < interval.end && $0.completedAt <= .now
+                && $0.sourceSessionID.map(sessionIDs.contains) == true
+        }, by: \.sourceSessionID)
+        var workload: [ExerciseMuscleRegion: PlannedMuscleWorkload] = [:]
+        for prescription in prescriptions {
+            let profile = prescription.muscleProfile ?? ExerciseMuscleProfileResolver.profile(
+                name: prescription.exerciseName, bodyPart: prescription.bodyPart
+            )
+            let plannedMuscles = Set(profile.primary.map(\.trainingSummaryRegion))
+            var completedNumbers: [ExerciseMuscleRegion: Set<Int>] = [:]
+            var days: [ExerciseMuscleRegion: Set<Date>] = [:]
+            for workout in workoutsBySession[prescription.sessionID, default: []] {
+                for exercise in workout.exercises where exercise.sourcePrescriptionID == prescription.id || exercise.id == prescription.id {
+                    let actualProfile = exercise.muscleProfile ?? ExerciseMuscleProfileResolver.profile(
+                        name: exercise.exerciseName, bodyPart: exercise.bodyPart
+                    )
+                    let numbers = workout.completedWorkingSets.filter {
+                        $0.prescriptionID == exercise.id && (1...prescription.sets).contains($0.setNumber)
+                    }.map(\.setNumber)
+                    guard !numbers.isEmpty else { continue }
+                    for muscle in plannedMuscles.intersection(actualProfile.primary.map(\.trainingSummaryRegion)) {
+                        completedNumbers[muscle, default: []].formUnion(numbers)
+                        days[muscle, default: []].insert(calendar.startOfDay(for: workout.completedAt))
+                    }
+                }
+            }
+            for muscle in plannedMuscles {
+                workload[muscle, default: PlannedMuscleWorkload()].plannedSets += prescription.sets
+                workload[muscle, default: PlannedMuscleWorkload()].completedSets += completedNumbers[muscle, default: []].count
+                workload[muscle, default: PlannedMuscleWorkload()].trainingDays.formUnion(days[muscle, default: []])
+            }
+        }
+        return workload
+    }
+
     func muscleContributions(
         for muscle: ExerciseMuscleRegion,
         referenceDate: Date = .now,
@@ -926,23 +975,22 @@ final class TrainingProgressStore {
         let completedWorkouts = repository.completedWorkouts.filter {
             $0.completedAt >= interval.start && $0.completedAt < interval.end && !$0.completedWorkingSets.isEmpty
         }
+        let byDay = Dictionary(grouping: completedWorkouts) { calendar.startOfDay(for: $0.completedAt) }
         let symbols = WorkoutHistoryCalendarData.weekdaySymbols(calendar: calendar)
         let points = (0..<7).map { offset in
             let date = calendar.date(byAdding: .day, value: offset, to: interval.start) ?? interval.start
             let symbol = symbols.indices.contains(offset) ? symbols[offset] : ""
-            let count = completedWorkouts.filter { calendar.isDate($0.completedAt, inSameDayAs: date) }.count
-            return WeeklyPoint(date: date, day: symbol, count: count)
+            let sessions = byDay[calendar.startOfDay(for: date), default: []]
+            let volume = sessions.reduce(0.0) { $0 + workoutVolume($1, unit: preferredUnit) }
+            return WeeklyPoint(date: date, day: symbol, count: sessions.count, volume: volume)
         }
         let sets = completedWorkouts.flatMap(\.completedWorkingSets)
-        let volume = completedWorkouts.reduce(0.0) { total, workout in
-            total + workoutVolume(workout, unit: preferredUnit)
-        }
         let summary = HomeWeeklySummary(
             points: points,
             completedWorkoutCount: completedWorkouts.count,
             plannedWorkoutCount: currentWeek.map { week in repository.workoutSessions.filter { $0.weekID == week.id }.count } ?? 0,
             completedSetCount: sets.count,
-            volume: volume,
+            volume: points.reduce(0.0) { $0 + $1.volume },
             duration: completedWorkouts.reduce(0) { $0 + $1.duration }
         )
         cachedHomeWeeklySummary = summary
@@ -952,6 +1000,27 @@ final class TrainingProgressStore {
 
     private func workoutVolume(_ workout: CompletedWorkout, unit: UnitSystem) -> Double {
         workout.totalVolume(in: unit, catalog: repository.trainingExerciseCatalog)
+    }
+
+    func tierHistory(days: Int, submissions: [LiftSubmission], through end: Date = .now) -> [String: [TierHistoryPoint]] {
+        guard days > 0, let start = calendar.date(byAdding: .day, value: 1 - days, to: calendar.startOfDay(for: end)) else { return [:] }
+        var daily: [String: [Date: Double]] = [:]
+        func include(_ performances: [StrengthLiftPerformance], at date: Date) {
+            let day = calendar.startOfDay(for: date)
+            for entry in performances where entry.estimatedOneRepMaxKilograms.isFinite {
+                let previous = daily[entry.exerciseID]?[day] ?? 0
+                daily[entry.exerciseID, default: [:]][day] = max(previous, entry.estimatedOneRepMaxKilograms)
+            }
+        }
+        for workout in repository.completedWorkouts where workout.completedAt >= start && workout.completedAt <= end {
+            include(RankingCalculator.strengthPerformances(from: [workout]), at: workout.completedAt)
+        }
+        for lift in submissions where lift.userID == repository.currentProfile.id && lift.performedAt >= start && lift.performedAt <= end {
+            include(RankingCalculator.strengthPerformances(fromSubmissions: [lift]), at: lift.performedAt)
+        }
+        return daily.mapValues { values in
+            values.map { TierHistoryPoint(date: $0.key, kg: $0.value) }.sorted { $0.date < $1.date }
+        }
     }
 
     func trainingRecap(in interval: DateInterval) -> TrainingRecapSummary {
@@ -981,12 +1050,13 @@ final class TrainingProgressStore {
         )
     }
 
-    func recapExerciseTrends(in interval: DateInterval) -> [(exercise: TrainingExerciseCatalogItem, points: [ExerciseProgressPoint])] {
+    func recapExerciseTrends(in interval: DateInterval, setupFilter: ExerciseHistorySetupFilter = .all) -> [(exercise: TrainingExerciseCatalogItem, points: [ExerciseProgressPoint])] {
         let end = min(Date.now, interval.end.addingTimeInterval(-0.001))
         guard end >= interval.start else { return [] }
         let days = (calendar.dateComponents([.day], from: calendar.startOfDay(for: interval.start), to: calendar.startOfDay(for: end)).day ?? 0) + 1
         return repository.trainingExerciseCatalog.compactMap { exercise in
-            let points = recentExerciseTrend(for: exercise.id, referenceDate: end, days: days)
+            let filter: ExerciseHistorySetupFilter = MachineLoadType.applies(to: exercise.equipment, trackingType: exercise.trackingType) ? setupFilter : .all
+            let points = recentExerciseTrend(for: exercise.id, referenceDate: end, days: days, setupFilter: filter)
                 .filter { $0.date >= interval.start && $0.date < interval.end }
             return points.count >= 2 ? (exercise: exercise, points: points) : nil
         }.sorted { $0.exercise.name < $1.exercise.name }
@@ -1098,19 +1168,22 @@ final class TrainingProgressStore {
         return StrengthBalance(score: score, label: label, weakest: weakest, volumes: volumes)
     }
 
-    func exerciseHistory(for exerciseID: String) -> [ExerciseHistoryEntry] {
+    func exerciseHistory(for exerciseID: String, setupFilter: ExerciseHistorySetupFilter = .all) -> [ExerciseHistoryEntry] {
         let trackingKind = trackingKind(for: exerciseID)
         let signature = ExerciseHistorySignature(
             userID: repository.currentProfile.id,
             exerciseID: exerciseID,
             trackingKind: trackingKind,
-            completedWorkoutsRevision: repository.completedWorkoutsRevision
+            completedWorkoutsRevision: repository.completedWorkoutsRevision,
+            setupFilter: setupFilter
         )
         if let cachedExerciseHistory, cachedExerciseHistorySignature == signature {
             return cachedExerciseHistory
         }
         let history = repository.completedWorkouts.compactMap { workout -> ExerciseHistoryEntry? in
-            let snapshotIDs = Set(workout.exercises.filter { $0.exerciseID == exerciseID }.map(\.id))
+            let snapshotIDs = Set(workout.exercises.filter {
+                $0.exerciseID == exerciseID && setupFilter.includes($0.machineLoadType)
+            }.map(\.id))
             let sets = workout.sets.filter {
                 snapshotIDs.contains($0.prescriptionID) && $0.isComplete && !$0.isWarmup
             }
@@ -1128,7 +1201,11 @@ final class TrainingProgressStore {
                 )
             }
             guard !sets.isEmpty else { return nil }
-            let best = normalized.max { $0.estimatedMax < $1.estimatedMax }
+            let best = normalized.max {
+                if $0.estimatedMax != $1.estimatedMax { return $0.estimatedMax < $1.estimatedMax }
+                if $0.volume != $1.volume { return $0.volume < $1.volume }
+                return $0.weight < $1.weight
+            }
             let bestRepsOrDuration = sets.compactMap(\.reps).max()
             return ExerciseHistoryEntry(
                 workout: workout,
@@ -1145,12 +1222,13 @@ final class TrainingProgressStore {
         return history
     }
 
-    func exerciseProgressPoints(for exerciseID: String, preferredUnit: UnitSystem) -> [ExerciseProgressPoint] {
+    func exerciseProgressPoints(for exerciseID: String, preferredUnit: UnitSystem, setupFilter: ExerciseHistorySetupFilter = .all) -> [ExerciseProgressPoint] {
         let signature = ExerciseProgressPointsSignature(
             userID: repository.currentProfile.id,
             exerciseID: exerciseID,
             preferredUnit: preferredUnit,
-            completedWorkoutsRevision: repository.completedWorkoutsRevision
+            completedWorkoutsRevision: repository.completedWorkoutsRevision,
+            setupFilter: setupFilter
         )
         if let cachedExerciseProgressPoints,
            cachedExerciseProgressPointsSignature == signature {
@@ -1159,7 +1237,8 @@ final class TrainingProgressStore {
         let points = WorkoutProgressPresentation.progressPoints(
             from: repository.completedWorkouts,
             exerciseID: exerciseID,
-            preferredUnit: preferredUnit
+            preferredUnit: preferredUnit,
+            setupFilter: setupFilter
         )
         cachedExerciseProgressPointsSignature = signature
         cachedExerciseProgressPoints = points
@@ -1178,14 +1257,51 @@ final class TrainingProgressStore {
         return result
     }
 
-    func recentExerciseTrend(for exerciseID: String, referenceDate: Date = .now, days: Int? = nil) -> [ExerciseProgressPoint] {
+    func exercisePerformances(
+        since start: Date,
+        through end: Date = .now,
+        planID: UUID? = nil,
+        sessionIDs: Set<UUID>? = nil,
+        exerciseID: String? = nil,
+        setupFilter: ExerciseHistorySetupFilter = .all
+    ) -> [String: [ExerciseWorkoutPerformance]] {
+        let catalogKinds = Dictionary(uniqueKeysWithValues: repository.trainingExerciseCatalog.map {
+            ($0.id, ExerciseTrackingKind($0.trackingType))
+        })
+        let workouts = completedWorkouts.filter { workout in
+            guard workout.completedAt >= start && workout.completedAt <= end,
+                  planID == nil || workout.sourcePlanID == planID,
+                  !isRecoveryWorkout(workout) else { return false }
+            if let sessionIDs { return workout.sourceSessionID.map(sessionIDs.contains) == true }
+            return true
+        }.sorted { $0.completedAt < $1.completedAt }
+        var history: [String: [ExerciseWorkoutPerformance]] = [:]
+        for workout in workouts {
+            let setsByExercise = Dictionary(grouping: workout.sets.filter { !$0.isWarmup }, by: \.prescriptionID)
+            for exercise in workout.exercises where exerciseID == nil || exercise.exerciseID == exerciseID {
+                let kind = exercise.trackingType.map { ExerciseTrackingKind($0) } ?? catalogKinds[exercise.exerciseID] ?? .weightReps
+                guard !MachineLoadType.applies(to: exercise.equipment, trackingType: kind.rawValue) || setupFilter.includes(exercise.machineLoadType) else { continue }
+                guard [.weightReps, .bodyweightReps, .repsOnly].contains(kind),
+                      let sets = setsByExercise[exercise.id] else { continue }
+                let performance = ExerciseWorkoutPerformance(
+                    workout: workout, exercise: exercise,
+                    sets: sets.sorted { $0.setNumber < $1.setNumber }, trackingKind: kind
+                )
+                history[exercise.exerciseID, default: []].append(performance)
+            }
+        }
+        return history
+    }
+
+    func recentExerciseTrend(for exerciseID: String, referenceDate: Date = .now, days: Int? = nil, since startDate: Date? = nil, planID: UUID? = nil, setupFilter: ExerciseHistorySetupFilter = .all) -> [ExerciseProgressPoint] {
         let eligibleIDs = Set(completedWorkouts.filter {
             $0.completedAt <= referenceDate && !isRecoveryWorkout($0)
+                && (planID == nil || $0.sourcePlanID == planID)
         }.map(\.id))
         let usesRepetitions = [.bodyweightReps, .repsOnly].contains(trackingKind(for: exerciseID))
         let points = (usesRepetitions
-            ? repetitionProgressPoints(for: exerciseID)
-            : exerciseProgressPoints(for: exerciseID, preferredUnit: .kilograms))
+            ? repetitionProgressPoints(for: exerciseID, setupFilter: setupFilter)
+            : exerciseProgressPoints(for: exerciseID, preferredUnit: .kilograms, setupFilter: setupFilter))
             .filter { $0.workoutID.map(eligibleIDs.contains) ?? false }
         let daily = usesRepetitions
             ? ExerciseProgressSeries.dailyHighestRepetitions(from: points)
@@ -1193,12 +1309,15 @@ final class TrainingProgressStore {
         if let days, let start = calendar.date(byAdding: .day, value: 1 - days, to: calendar.startOfDay(for: referenceDate)) {
             return daily.filter { $0.date >= start }
         }
+        if let startDate {
+            return daily.filter { $0.date >= calendar.startOfDay(for: startDate) }
+        }
         return Array(daily.suffix(2))
     }
 
-    func repetitionProgressPoints(for exerciseID: String) -> [ExerciseProgressPoint] {
+    func repetitionProgressPoints(for exerciseID: String, setupFilter: ExerciseHistorySetupFilter = .all) -> [ExerciseProgressPoint] {
         guard [.bodyweightReps, .repsOnly].contains(trackingKind(for: exerciseID)) else { return [] }
-        return exerciseHistory(for: exerciseID).flatMap { entry in
+        return exerciseHistory(for: exerciseID, setupFilter: setupFilter).flatMap { entry in
             entry.sets.compactMap { set in
                 guard let reps = set.reps, reps > 0 else { return nil }
                 return ExerciseProgressPoint(id: set.id, date: entry.workout.completedAt, weight: 0, reps: reps, unit: set.recordedUnit, workoutID: entry.workout.id)
@@ -1206,18 +1325,19 @@ final class TrainingProgressStore {
         }
     }
 
-    func exerciseRecords(for exerciseID: String) -> ExerciseRecords {
+    func exerciseRecords(for exerciseID: String, setupFilter: ExerciseHistorySetupFilter = .all) -> ExerciseRecords {
         let trackingKind = trackingKind(for: exerciseID)
         let signature = ExerciseHistorySignature(
             userID: repository.currentProfile.id,
             exerciseID: exerciseID,
             trackingKind: trackingKind,
-            completedWorkoutsRevision: repository.completedWorkoutsRevision
+            completedWorkoutsRevision: repository.completedWorkoutsRevision,
+            setupFilter: setupFilter
         )
         if let cached = cachedExerciseRecords[exerciseID], cached.signature == signature {
             return cached.records
         }
-        let history = exerciseHistory(for: exerciseID)
+        let history = exerciseHistory(for: exerciseID, setupFilter: setupFilter)
         let normalizedSets = history.flatMap { entry in entry.sets.compactMap { set -> (weight: Double, reps: Int, workoutID: UUID)? in
             guard trackingKind == .weightReps else { return nil }
             guard let weight = set.weight, weight.isFinite, weight > 0, let reps = set.reps, reps > 0 else { return nil }
@@ -1389,6 +1509,7 @@ private struct ExerciseHistorySignature: Equatable {
     let exerciseID: String
     let trackingKind: ExerciseTrackingKind
     let completedWorkoutsRevision: Int
+    let setupFilter: ExerciseHistorySetupFilter
 }
 
 private struct ExerciseProgressPointsSignature: Equatable {
@@ -1396,6 +1517,7 @@ private struct ExerciseProgressPointsSignature: Equatable {
     let exerciseID: String
     let preferredUnit: UnitSystem
     let completedWorkoutsRevision: Int
+    let setupFilter: ExerciseHistorySetupFilter
 }
 
 private struct WorkoutHistorySignature: Equatable {

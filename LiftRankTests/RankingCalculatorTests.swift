@@ -1,5 +1,6 @@
 import Combine
 import Observation
+import Supabase
 import SwiftUI
 import UIKit
 import XCTest
@@ -24,8 +25,8 @@ final class AccentSelectionTests: XCTestCase {
         let original = selection.value
         defer { selection.value = original }
 
-        XCTAssertEqual(LiftAccent.allCases.count, 8)
-        XCTAssertEqual(Set(LiftAccent.allCases.map(\.rawValue)).count, 8)
+        XCTAssertEqual(LiftTheme.classic.defaultAccent, .lime)
+        XCTAssertEqual(Set(LiftAccent.allCases.map(\.rawValue)).count, 12)
         selection.value = .lime
         let lime = UIColor(Color.liftLime)
         let updated = expectation(description: "Accent token observation changes")
@@ -98,10 +99,9 @@ private final class TestWorkoutVideoStore: WorkoutVideoStoring {
 @MainActor
 private final class GatedWorkoutPRLiftSubmitter: WorkoutPRLiftSubmitting {
     private(set) var attemptCount = 0
-    private(set) var submissionIDs: [UUID] = []
     private var release: CheckedContinuation<LiftSubmission?, Never>?
 
-    func retryWorkoutPRVideo(submissionID: UUID, videoURL: URL) async throws {
+    func resumeWorkoutPRVideo(submissionID: UUID, candidate: WorkoutPRCandidate, videoURL: URL?) async throws {
         throw LiftRankServiceError.configurationMissing
     }
 
@@ -110,11 +110,9 @@ private final class GatedWorkoutPRLiftSubmitter: WorkoutPRLiftSubmitting {
         exercise: Exercise,
         workout: CompletedWorkout,
         profile: UserProfile,
-        videoURL: URL?,
-        submissionID: UUID
+        videoURL: URL?
     ) async -> LiftSubmission? {
         attemptCount += 1
-        submissionIDs.append(submissionID)
         return await withCheckedContinuation { continuation in
             release = continuation
         }
@@ -138,8 +136,19 @@ private final class FlakyWorkoutPRLiftSubmitter: WorkoutPRLiftSubmitting {
         self.remainingFailures = remainingFailures
     }
 
-    func retryWorkoutPRVideo(submissionID: UUID, videoURL: URL) async throws {
-        try await delegate.retryWorkoutPRVideo(submissionID: submissionID, videoURL: videoURL)
+    func resumeWorkoutPRVideo(submissionID: UUID, candidate: WorkoutPRCandidate, videoURL: URL?) async throws {
+        try await delegate.resumeWorkoutPRVideo(submissionID: submissionID, candidate: candidate, videoURL: videoURL)
+    }
+
+    func submitWorkoutPR(
+        candidate: WorkoutPRCandidate,
+        exercise: Exercise,
+        workout: CompletedWorkout,
+        profile: UserProfile,
+        videoURL: URL?
+    ) async -> LiftSubmission? {
+        await submitWorkoutPR(candidate: candidate, exercise: exercise, workout: workout,
+                              profile: profile, videoURL: videoURL, reservedSubmissionID: UUID())
     }
 
     func submitWorkoutPR(
@@ -148,10 +157,10 @@ private final class FlakyWorkoutPRLiftSubmitter: WorkoutPRLiftSubmitting {
         workout: CompletedWorkout,
         profile: UserProfile,
         videoURL: URL?,
-        submissionID: UUID
+        reservedSubmissionID: UUID
     ) async -> LiftSubmission? {
         attemptCount += 1
-        submissionIDs.append(submissionID)
+        submissionIDs.append(reservedSubmissionID)
         if remainingFailures > 0 {
             remainingFailures -= 1
             return nil
@@ -162,7 +171,7 @@ private final class FlakyWorkoutPRLiftSubmitter: WorkoutPRLiftSubmitting {
             workout: workout,
             profile: profile,
             videoURL: videoURL,
-            submissionID: submissionID
+            reservedSubmissionID: reservedSubmissionID
         )
     }
 
@@ -174,20 +183,17 @@ private final class FailOnceWorkoutMediaUploadService: MediaUploadService {
     private let delegate = MockMediaUploadService()
     private(set) var uploadAttempts = 0
 
-    func upload(localURL: URL?) async throws -> URL? {
-        try await delegate.upload(localURL: localURL)
-    }
-
     func uploadLiftVideo(
         localURL: URL,
         liftID: UUID,
+        ownerID: UUID,
         progress: @escaping @Sendable (Double) -> Void
     ) async throws -> LiftMediaAsset {
         uploadAttempts += 1
         guard uploadAttempts > 1 else {
             throw LiftRankServiceError.server("Temporary upload failure")
         }
-        return try await delegate.uploadLiftVideo(localURL: localURL, liftID: liftID, progress: progress)
+        return try await delegate.uploadLiftVideo(localURL: localURL, liftID: liftID, ownerID: ownerID, progress: progress)
     }
 
     func signedPlaybackURL(assetID: UUID) async throws -> URL {
@@ -204,11 +210,11 @@ private final class SequencedWorkoutPRMediaUploadService: MediaUploadService {
         self.remainingFailures = remainingFailures
     }
 
-    func upload(localURL: URL?) async throws -> URL? { localURL }
 
     func uploadLiftVideo(
         localURL: URL,
         liftID: UUID,
+        ownerID: UUID,
         progress: @escaping @Sendable (Double) -> Void
     ) async throws -> LiftMediaAsset {
         uploadLiftIDs.append(liftID)
@@ -219,7 +225,7 @@ private final class SequencedWorkoutPRMediaUploadService: MediaUploadService {
         progress(1)
         return LiftMediaAsset(
             id: UUID(),
-            ownerID: MockData.demoUserID,
+            ownerID: ownerID,
             storagePath: localURL.path,
             contentType: "video/quicktime",
             byteCount: 3,
@@ -249,13 +255,14 @@ private final class StaticLeaderboardService: LeaderboardService {
 
 @MainActor
 private final class ToggleLiftService: LiftService {
-    let submissionsToReturn: [LiftSubmission]
+    var submissionsToReturn: [LiftSubmission]
     var shouldFail = false
     private(set) var submissionsRequestCount = 0
     private(set) var requestedProfileID: UUID?
     private(set) var reportedLiftID: UUID?
     private(set) var reportedReason: LiftReportReason?
     private(set) var reportedNote: String?
+    private(set) var removedIDs: [UUID] = []
 
     init(submissions: [LiftSubmission]) {
         submissionsToReturn = submissions
@@ -274,6 +281,7 @@ private final class ToggleLiftService: LiftService {
     }
 
     func submit(_ submission: LiftSubmission) async throws -> LiftSubmission { submission }
+    func removeSubmission(id: UUID) async throws { removedIDs.append(id) }
     func vote(liftID: UUID, vote: LiftVoteValue?) async throws {}
     func report(liftID: UUID, reason: LiftReportReason, note: String) async throws {
         reportedLiftID = liftID
@@ -376,10 +384,10 @@ private final class GatedPlaybackMediaService: MediaUploadService {
     var requestStarted = false
     private var continuation: CheckedContinuation<URL, Never>?
 
-    func upload(localURL: URL?) async throws -> URL? { localURL }
     func uploadLiftVideo(
         localURL: URL,
         liftID: UUID,
+        ownerID: UUID,
         progress: @escaping @Sendable (Double) -> Void
     ) async throws -> LiftMediaAsset {
         throw LiftRankServiceError.configurationMissing
@@ -392,18 +400,18 @@ private final class GatedPlaybackMediaService: MediaUploadService {
         }
     }
 
-    func release() {
-        continuation?.resume(returning: URL(fileURLWithPath: "/tmp/gated-playback.mov"))
+    func release(url: URL = URL(fileURLWithPath: "/tmp/gated-playback.mov")) {
+        continuation?.resume(returning: url)
         continuation = nil
     }
 }
 
 private struct FailingMediaUploadService: MediaUploadService {
-    func upload(localURL: URL?) async throws -> URL? { nil }
 
     func uploadLiftVideo(
         localURL: URL,
         liftID: UUID,
+        ownerID: UUID,
         progress: @escaping @Sendable (Double) -> Void
     ) async throws -> LiftMediaAsset {
         progress(0.5)
@@ -417,39 +425,44 @@ private struct FailingMediaUploadService: MediaUploadService {
 
 @MainActor
 private final class WorkoutSyncServiceStub: WorkoutSyncService {
-    func deletedWorkoutPlanIDs() async throws -> Set<UUID> { [] }
     var shouldFailDeletion = false
     var completedWorkoutSnapshots: [CompletedWorkoutSnapshot] = []
     private(set) var deletedIDs: [UUID] = []
 
-    func plans() async throws -> [WorkoutPlanDocument] { [] }
+    func plans(ownerID: UUID) async throws -> [WorkoutPlanDocument] { [] }
+    func workoutPlanDeletionIDs(ownerID: UUID) async throws -> Set<UUID> { [] }
     func savePlan(_ document: WorkoutPlanDocument, expectedRevision: Int) async throws -> WorkoutSyncResult {
         throw LiftRankServiceError.configurationMissing
     }
-    func completedWorkouts(since: Date?) async throws -> [CompletedWorkoutSnapshot] {
+    func completedWorkouts(since: Date?, ownerID: UUID) async throws -> [CompletedWorkoutSnapshot] {
         completedWorkoutSnapshots.filter { since == nil || $0.completedAt > since! }
     }
+    func completedWorkoutDeletionIDs(ownerID: UUID) async throws -> Set<UUID> { [] }
     func uploadCompletedWorkout(_ snapshot: CompletedWorkoutSnapshot) async throws {}
-    func deleteCompletedWorkout(id: UUID) async throws {
+    func deleteCompletedWorkout(id: UUID, ownerID: UUID) async throws {
         deletedIDs.append(id)
         if shouldFailDeletion { throw LiftRankServiceError.server("Deletion failed") }
     }
-    func deletePlan(id: UUID) async throws {}
+    func deletePlan(id: UUID, ownerID: UUID) async throws -> Bool { true }
 }
 
 @MainActor
 private final class RecordingNotificationService: NotificationService {
     private(set) var markedIDs: [UUID] = []
-    var shouldFailRefresh = false
     var response: [NotificationItem] = []
+    var shouldFailRefresh = false
+    var failedMarkID: UUID?
 
-    func notifications() async throws -> [NotificationItem] {
+    func notifications(ownerID: UUID) async throws -> [NotificationItem] {
         if shouldFailRefresh { throw LiftRankServiceError.server("Notifications unavailable") }
         return response
     }
-    func markRead(notificationID: UUID) async throws { markedIDs.append(notificationID) }
+    func markRead(notificationID: UUID, ownerID: UUID) async throws {
+        markedIDs.append(notificationID)
+        if notificationID == failedMarkID { throw LiftRankServiceError.networkUnavailable }
+    }
     func registerDevice(_ registration: PushDeviceRegistration) async throws {}
-    func revokeDevice(deviceID: String) async throws {}
+    func revokeDevice(deviceID: String, ownerID: UUID) async throws {}
 }
 
 @MainActor
@@ -470,7 +483,114 @@ private final class GatedLeaderboardService: LeaderboardService {
     }
 }
 
+private actor ComparisonReadFixture {
+    let rpc: Data
+    let rows: [UUID: Data]
+    let validationStatus: Int
+    private(set) var batches: [Set<UUID>] = []
+
+    init(rpc: Data, rows: [UUID: Data], validationStatus: Int = 200) {
+        self.rpc = rpc
+        self.rows = rows
+        self.validationStatus = validationStatus
+    }
+
+    func fetch(_ request: URLRequest) throws -> (Data, URLResponse) {
+        let url = try XCTUnwrap(request.url)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer captured-viewer")
+        if url.lastPathComponent == "get_lift_comparison_records" {
+            return (rpc, try response(url, status: 200))
+        }
+        XCTAssertEqual(url.lastPathComponent, "lift_submissions")
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let filter = try XCTUnwrap(components?.queryItems?.first { $0.name == "id" }?.value)
+        let ids = Set(filter.dropFirst(4).dropLast().split(separator: ",").compactMap { UUID(uuidString: String($0)) })
+        batches.append(ids)
+        if validationStatus != 200 {
+            return (Data(#"{"code":"42501","message":"Access changed"}"#.utf8), try response(url, status: validationStatus))
+        }
+        let payload = "[" + ids.compactMap { rows[$0].map { String(decoding: $0, as: UTF8.self) } }.joined(separator: ",") + "]"
+        return (Data(payload.utf8), try response(url, status: 200))
+    }
+
+    private func response(_ url: URL, status: Int) throws -> HTTPURLResponse {
+        try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/json"]))
+    }
+}
+
+@MainActor
+private final class GatedPresentationAuthentication: AuthenticationService {
+    let isConfigured = true
+    let isDemoMode = false
+    let session: AccountSession
+    private var responses: [CheckedContinuation<UUID?, Error>?] = []
+
+    init(userID: UUID) { session = AccountSession(userID: userID, email: nil, expiresAt: nil) }
+
+    var requestCount: Int { responses.count }
+
+    func verifiedViewerID() async throws -> UUID? {
+        try await withCheckedThrowingContinuation { responses.append($0) }
+    }
+
+    func release(_ index: Int, with result: Result<UUID?, Error>) {
+        responses[index]?.resume(with: result)
+        responses[index] = nil
+    }
+
+    func restoreSession() async throws -> AccountSession? { session }
+    func signUp(email: String, password: String) async throws -> AccountSession { session }
+    func signIn(email: String, password: String) async throws -> AccountSession { session }
+    func requestPasswordReset(email: String) async throws {}
+    func signOut() async throws {}
+#if DEBUG
+    func signInDemo() async throws -> UserProfile { MockData.demoProfile }
+#endif
+}
+
 final class RankingCalculatorTests: XCTestCase {
+    @MainActor
+    func testForegroundVerificationFailureAndLateSuccessPreserveTheWorkoutDraft() async {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        let userID = repository.currentProfile.id
+        let auth = GatedPresentationAuthentication(userID: userID)
+        let unavailable = UnavailableAccountDataService()
+        let app = AppState(repository: repository, serviceContainer: AppServiceContainer(
+            authentication: auth, profile: unavailable, gyms: unavailable,
+            gymMemberships: unavailable, exercises: unavailable
+        ))
+        app.sessionStore.updateSession(auth.session)
+        app.sessionStore.transition(to: .authenticated)
+        let draft = repository.startFreestyleWorkout(
+            name: "Evening workout", gymID: nil, bodyweight: 185, unit: .pounds, historyDate: nil, at: .now
+        )
+        XCTAssertNotNil(draft)
+
+        app.setRemotePresentationActive(true)
+        while auth.requestCount < 1 { await Task.yield() }
+        auth.release(0, with: .failure(LiftRankServiceError.networkUnavailable))
+        while app.remotePresentationError == nil { await Task.yield() }
+        XCTAssertFalse(app.canPresentRemoteData)
+        XCTAssertEqual(app.accountStatus, .authenticated)
+        XCTAssertEqual(app.activeWorkout?.id, draft?.id)
+
+        let retry = Task { await app.verifyRemotePresentation() }
+        while auth.requestCount < 2 { await Task.yield() }
+        app.setRemotePresentationActive(false)
+        app.setRemotePresentationActive(true)
+        while auth.requestCount < 3 { await Task.yield() }
+
+        auth.release(1, with: .success(userID))
+        await retry.value
+        XCTAssertFalse(app.canPresentRemoteData)
+        XCTAssertEqual(app.activeWorkout?.id, draft?.id)
+
+        auth.release(2, with: .success(userID))
+        while !app.canPresentRemoteData { await Task.yield() }
+        XCTAssertNil(app.remotePresentationError)
+        XCTAssertEqual(app.activeWorkout?.id, draft?.id)
+    }
+
     @MainActor
     private func makePlannedRepository(
         workoutPersistenceStore: InMemoryWorkoutPersistenceStore? = nil
@@ -1146,34 +1266,80 @@ final class RankingCalculatorTests: XCTestCase {
         XCTAssertEqual(result[1].workoutID, nextWorkoutID)
     }
 
-    func testRepRangeProgressionSummarizesOnlyComparableNumericRanges() throws {
-        let firstWorkoutID = UUID()
-        let secondWorkoutID = UUID()
-        let timedWorkoutID = UUID()
-        let baseDate = Date(timeIntervalSince1970: 1_790_000_000)
-        let firstDate = baseDate
-        let secondDate = baseDate.addingTimeInterval(86_400)
-        let points = [
-            ExerciseProgressPoint(id: UUID(), date: firstDate, weight: 200, reps: 8, unit: .pounds, workoutID: firstWorkoutID, targetReps: "8-12"),
-            ExerciseProgressPoint(id: UUID(), date: firstDate, weight: 210, reps: 10, unit: .pounds, workoutID: firstWorkoutID, targetReps: "8-12"),
-            ExerciseProgressPoint(id: UUID(), date: secondDate, weight: 220, reps: 12, unit: .pounds, workoutID: secondWorkoutID, targetReps: "8–12"),
-            ExerciseProgressPoint(id: UUID(), date: secondDate, weight: 230, reps: 14, unit: .pounds, workoutID: secondWorkoutID, targetReps: "8–12"),
-            ExerciseProgressPoint(id: UUID(), date: secondDate, weight: 235, reps: 7, unit: .pounds, workoutID: secondWorkoutID, targetReps: "8–12"),
-            ExerciseProgressPoint(id: UUID(), date: secondDate, weight: 100, reps: 8, unit: .pounds, workoutID: timedWorkoutID, targetReps: "30-60 sec/side"),
-            ExerciseProgressPoint(id: UUID(), date: secondDate, weight: 100, reps: 8, unit: .pounds, targetReps: "8-12")
-        ]
+    @MainActor
+    func testProgressComparesCompleteHighRepSequencesAndKeepsMissingRPEUnknown() throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        let now = Date.now
+        var earlier = makeCompletedWorkout(completedAt: now.addingTimeInterval(-172_800))
+        var latest = makeCompletedWorkout(completedAt: now)
+        for (workout, reps) in [(earlier, [15, 13, 12]), (latest, [15, 15, 14])] {
+            var attempt = workout
+            attempt.exercises[0].exerciseID = "dumbbell_seated_lateral_raise"
+            attempt.exercises[0].targetSets = 3
+            attempt.exercises[0].targetReps = workout.id == earlier.id ? "12–15" : "12-15"
+            let original = attempt.sets[0]
+            attempt.sets = reps.enumerated().reversed().map { index, reps in
+                var set = original
+                set.id = UUID()
+                set.setNumber = index + 1
+                set.reps = reps
+                set.weight = workout.id == earlier.id ? 10 : RankingCalculator.kilogramsToPounds(10)
+                set.recordedUnit = workout.id == earlier.id ? .kilograms : .pounds
+                if workout.id == latest.id && index == 1 { set.rpe = nil }
+                return set
+            }
+            if workout.id == earlier.id { earlier = attempt } else { latest = attempt }
+        }
+        var warmup = latest.sets[0]
+        warmup.id = UUID()
+        warmup.isWarmup = true
+        latest.sets.append(warmup)
+        repository.completedWorkouts = [latest, earlier]
+        let store = TrainingProgressStore(repository: repository)
+        let history = store.exercisePerformances(since: earlier.completedAt)["dumbbell_seated_lateral_raise"]
+        let comparison = try XCTUnwrap(history?.periodComparison)
 
-        let summaries = ExerciseProgressSeries.repRangeProgressions(from: points)
+        XCTAssertEqual(comparison.latest.sets.compactMap(\.reps), [15, 15, 14])
+        XCTAssertEqual(comparison.latest.prescribedReps, 12...15)
+        XCTAssertTrue(comparison.earlier.matchesPrescription(of: comparison.latest))
+        XCTAssertEqual(comparison.latest.change(from: comparison.earlier), .reps(4, atSameLoad: true))
+        XCTAssertEqual(comparison.latest.effortComparison(with: comparison.earlier), "RPE incomplete or unrecorded")
+        XCTAssertNil(comparison.latest.estimatedOneRepMaxKilograms)
+        XCTAssertNil(ExerciseProgressSeries.repRangeBounds("30-60 sec/side"))
+        XCTAssertEqual(ExerciseProgressSeries.repRangeBounds("3"), 3...3)
 
-        XCTAssertEqual(summaries.map(\.workoutID), [firstWorkoutID, secondWorkoutID])
-        let first = try XCTUnwrap(summaries.first)
-        let second = try XCTUnwrap(summaries.dropFirst().first)
-        XCTAssertEqual(first.inRangeSetCount, 2)
-        XCTAssertEqual(first.totalSetCount, 2)
-        XCTAssertEqual(first.bestInRangeWeight, 210)
-        XCTAssertEqual(second.inRangeSetCount, 1)
-        XCTAssertEqual(second.totalSetCount, 3)
-        XCTAssertEqual(second.bestInRangeWeight, 220)
+        latest.sets[0].isComplete = false
+        repository.completedWorkouts = [earlier, latest]
+        let partial = try XCTUnwrap(store.exercisePerformances(since: earlier.completedAt)["dumbbell_seated_lateral_raise"]?.last)
+        XCTAssertEqual(partial.sets.count, 3)
+        XCTAssertEqual(partial.change(from: comparison.earlier), .differentSets)
+    }
+
+    @MainActor
+    func testProgressComparesHigherLoadAtTheSameRepsAndPreservesTheStrengthEstimate() throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        let now = Date.now
+        var earlier = makeCompletedWorkout(completedAt: now.addingTimeInterval(-172_800))
+        earlier.sets[0].weight = 140
+        earlier.sets[0].recordedUnit = .kilograms
+        var latest = makeCompletedWorkout(completedAt: now)
+        latest.sets[0].weight = 145
+        latest.sets[0].recordedUnit = .kilograms
+        latest.sets[0].rpe = 9
+        repository.completedWorkouts = [earlier, latest]
+        let store = TrainingProgressStore(repository: repository)
+        let history = store.exercisePerformances(since: earlier.completedAt)["barbell_bench_press"]
+        let comparison = try XCTUnwrap(history?.periodComparison)
+
+        XCTAssertEqual(comparison.latest.change(from: comparison.earlier), .higherLoad(sameReps: true))
+        XCTAssertEqual(comparison.latest.effortComparison(with: comparison.earlier), "Similar recorded RPE")
+        XCTAssertEqual(comparison.latest.estimatedOneRepMaxKilograms, RankingCalculator.epleyOneRepMax(weight: 145, repetitions: 5))
+
+        latest.exercises[0].machineLoadType = .plateLoaded
+        repository.completedWorkouts = [earlier, latest]
+        let differentSetup = try XCTUnwrap(store.exercisePerformances(since: earlier.completedAt)["barbell_bench_press"]?.last)
+        XCTAssertEqual(differentSetup.change(from: comparison.earlier), .differentSets)
+        XCTAssertFalse(differentSetup.matchesPrescription(of: comparison.earlier))
     }
 
     func testExerciseProgressPointsExcludeTimedExercises() {
@@ -1392,7 +1558,8 @@ final class RankingCalculatorTests: XCTestCase {
             makeCompletedWorkout(completedAt: Date(timeIntervalSince1970: 1_900_000_000 + Double(index)))
         }
         let store = TrainingProgressStore(repository: repository)
-        let catalog = Array(repeating: MockData.trainingExerciseLibrary.first!, count: 5_000)
+        let bench = MockData.trainingExerciseLibrary.first { $0.id == "barbell_bench_press" }!
+        let catalog = Array(repeating: bench, count: 5_000)
         XCTAssertEqual(
             store.progressExerciseOptions(catalog: catalog, customTrainingExercisesRevision: 0).count,
             5_000
@@ -1561,6 +1728,68 @@ final class RankingCalculatorTests: XCTestCase {
         XCTAssertEqual(summary.completedTrainingDayCount, 2)
     }
 
+    func testSeasonUsesServerUTCBoundariesAndSkipsTiedRivals() throws {
+        let viewer = UUID()
+        let other = UUID()
+        let start = Date(timeIntervalSince1970: 1_735_689_600)
+        let end = start.addingTimeInterval(31 * 86400)
+        let rows: [RivalSeasonDTO.Row] = [
+            .init(track: .improvement, athlete_id: viewer, name: "You", rank: 3, score: 11, movement: "back_squat"),
+            .init(track: .improvement, athlete_id: UUID(), name: "First", rank: 1, score: 17, movement: "back_squat"),
+            .init(track: .improvement, athlete_id: other, name: "Next", rank: 2, score: 12, movement: "back_squat"),
+            .init(track: .improvement, athlete_id: UUID(), name: "Tied", rank: 3, score: 11, movement: "back_squat")
+        ]
+        let dto = RivalSeasonDTO(viewer_id: viewer, starts_at: start, ends_at: end, as_of: end.addingTimeInterval(-1), standings: rows)
+        let season = try dto.season(for: viewer)
+        XCTAssertEqual(season.daysRemaining, 1)
+        XCTAssertEqual(season.nextRival(for: viewer, track: .improvement)?.id, other)
+        XCTAssertNil(season.nextRival(for: viewer, track: .consistency))
+        XCTAssertThrowsError(try dto.season(for: UUID()))
+        XCTAssertThrowsError(try RivalSeasonDTO(viewer_id: viewer, starts_at: start, ends_at: end, as_of: end, standings: rows).season(for: viewer))
+        XCTAssertThrowsError(try RivalSeasonDTO(viewer_id: viewer, starts_at: start, ends_at: end, as_of: start, standings: rows + rows).season(for: viewer))
+    }
+
+    @MainActor
+    func testTrainingWindowUsesCalendarWeeksAndDistinctDays() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let monday = Date(timeIntervalSince1970: 1_736_121_600)
+        let sunday = monday.addingTimeInterval(-86_400)
+        let prior = makeExerciseHistoryWorkout(completedAt: sunday.addingTimeInterval(-1), unit: .kilograms, sets: [(50, 2, false, true)])
+        let first = makeExerciseHistoryWorkout(completedAt: sunday, unit: .kilograms, sets: [(40, 10, false, true), (10, 4, true, true)])
+        let second = makeExerciseHistoryWorkout(completedAt: monday, unit: .pounds, sets: [(100, 5, false, true)])
+        let third = makeExerciseHistoryWorkout(completedAt: monday.addingTimeInterval(1), unit: .kilograms, sets: [(60, 2, false, true), (99, 3, false, false)])
+        let future = makeExerciseHistoryWorkout(completedAt: monday.addingTimeInterval(5), unit: .kilograms, sets: [(200, 5, false, true)])
+        let window = TrainingWindow(from: sunday, through: future.completedAt, workouts: [future, second, first, third, prior],
+                                    catalog: [], calendar: calendar, now: third.completedAt)
+        XCTAssertEqual(window.days, 2)
+        XCTAssertEqual(window.weeks.map(\.sessions), [1, 2])
+        XCTAssertEqual(window.weeks.map(\.partial), [true, true])
+        XCTAssertEqual(window.trainingDays, 2)
+        XCTAssertEqual(window.previousSessions, 1)
+        XCTAssertEqual(window.sets, 3)
+        XCTAssertEqual(window.volume, 520 + RankingCalculator.poundsToKilograms(500), accuracy: 0.01)
+        XCTAssertEqual(window.direct["Chest"], 3)
+        XCTAssertEqual(window.previousDirect["Chest"], 1)
+    }
+
+    @MainActor
+    func testReviewRetainsEarlierBenchmarksAndTierTrendUsesDailyBest() throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        let start = Calendar.current.startOfDay(for: .now)
+        let before = makeExerciseHistoryWorkout(completedAt: start.addingTimeInterval(-60), unit: .kilograms, sets: [(110, 1, false, true)])
+        let first = makeExerciseHistoryWorkout(completedAt: start, unit: .kilograms, sets: [(90, 1, false, true), (300, 1, true, true)])
+        let second = makeExerciseHistoryWorkout(completedAt: start.addingTimeInterval(60), unit: .pounds, sets: [(220, 1, false, true)])
+        let end = makeExerciseHistoryWorkout(completedAt: start.addingTimeInterval(120), unit: .kilograms, sets: [(120, 1, false, true)])
+        repository.completedWorkouts = [end, first, second, before]
+        let period = DateInterval(start: start, end: end.completedAt)
+        XCTAssertEqual(WorkoutPRDetector.completedRecordCount(workouts: repository.completedWorkouts, existingLifts: [], countingIn: period), 0)
+        let points = TrainingProgressStore(repository: repository).tierHistory(days: 1, submissions: [], through: second.completedAt)
+        let bench = try XCTUnwrap(points["bench"])
+        XCTAssertEqual(bench.count, 1)
+        XCTAssertEqual(bench[0].kg, RankingCalculator.poundsToKilograms(220), accuracy: 0.01)
+    }
+
     @MainActor
     func testTrainingRecapUsesHalfOpenWeeksAndCompletedWorkingSetsInKilograms() throws {
         let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
@@ -1600,11 +1829,14 @@ final class RankingCalculatorTests: XCTestCase {
         XCTAssertEqual(recap.exerciseCount, 1)
         XCTAssertEqual(recap.exerciseSetCounts[atStart.exercises[0].exerciseName], 3)
         XCTAssertEqual(recap.volumeKilograms, 760, accuracy: 0.02)
-        XCTAssertEqual(
-            store.homeWeeklySummary(referenceDate: week.start, currentWeek: nil, preferredUnit: .kilograms).volume,
-            recap.volumeKilograms,
-            accuracy: 0.02
-        )
+        for unit in [UnitSystem.kilograms, .pounds] {
+            let weekly = store.homeWeeklySummary(referenceDate: week.start, currentWeek: nil, preferredUnit: unit)
+            XCTAssertEqual(weekly.points.count, 7)
+            for (day, kg) in zip(weekly.points, [700.0, 60, 0, 0, 0, 0, 0]) {
+                XCTAssertEqual(day.volume, MeasurementFormatting.displayWeight(kg, unit: unit), accuracy: 0.05)
+            }
+            XCTAssertEqual(weekly.volume, MeasurementFormatting.displayWeight(recap.volumeKilograms, unit: unit), accuracy: 0.05)
+        }
 
         repository.completedWorkouts = []
         let emptyRecap = store.trainingRecap(in: interval)
@@ -2209,17 +2441,15 @@ final class RankingCalculatorTests: XCTestCase {
     }
 
     @MainActor
-    func testRemoteLeaderboardUsesDenseRanksAfterClientFiltering() async {
+    func testRemoteLeaderboardPreservesServerTiesWhenUnavailableRowIsHidden() async {
         let repository = DemoRepository()
         let excludedProfile = makeProfile(username: "excluded_top_rank")
-        var tiedProfileA = makeProfile(username: "filtered_tie_a")
-        tiedProfileA.experienceLevel = .advanced
-        var tiedProfileB = makeProfile(username: "filtered_tie_b")
-        tiedProfileB.experienceLevel = .advanced
-        var nextProfile = makeProfile(username: "filtered_next_rank")
-        nextProfile.experienceLevel = .advanced
+        let excludedLift = makeLift(userID: excludedProfile.id, weight: 400)
+        let tiedProfileA = makeProfile(username: "filtered_tie_a")
+        let tiedProfileB = makeProfile(username: "filtered_tie_b")
+        let nextProfile = makeProfile(username: "filtered_next_rank")
         let entries = [
-            LeaderboardEntry(rank: 1, profile: excludedProfile, lift: makeLift(userID: excludedProfile.id, weight: 400), rankMovement: 0, score: 400, powerliftingBreakdown: nil),
+            LeaderboardEntry(rank: 1, profile: excludedProfile, lift: excludedLift, rankMovement: 0, score: 400, powerliftingBreakdown: nil),
             LeaderboardEntry(rank: 2, profile: tiedProfileA, lift: makeLift(userID: tiedProfileA.id, weight: 315), rankMovement: 0, score: 315, powerliftingBreakdown: nil),
             LeaderboardEntry(rank: 2, profile: tiedProfileB, lift: makeLift(userID: tiedProfileB.id, weight: 300), rankMovement: 0, score: 315, powerliftingBreakdown: nil),
             LeaderboardEntry(rank: 3, profile: nextProfile, lift: makeLift(userID: nextProfile.id, weight: 275), rankMovement: 0, score: 275, powerliftingBreakdown: nil)
@@ -2229,11 +2459,16 @@ final class RankingCalculatorTests: XCTestCase {
             leaderboardService: StaticLeaderboardService(entries: entries)
         )
         store.verifiedOnly = false
-        store.filters.experienceLevel = .advanced
 
         await store.refreshLeaderboard()
+        XCTAssertEqual(store.leaderboardEntries(referenceDate: .now).map(\.rank), [1, 2, 2, 3])
 
-        XCTAssertEqual(store.leaderboardEntries(referenceDate: .now).map(\.rank), [1, 1, 2])
+        var unavailableLift = excludedLift
+        unavailableLift.moderationStatus = .unavailable
+        repository.lifts.append(unavailableLift)
+        let filtered = store.leaderboardEntries(referenceDate: .now)
+        XCTAssertEqual(filtered.map(\.profile.id), [tiedProfileA.id, tiedProfileB.id, nextProfile.id])
+        XCTAssertEqual(filtered.map(\.rank), [2, 2, 3])
     }
 
     @MainActor
@@ -2331,8 +2566,52 @@ final class RankingCalculatorTests: XCTestCase {
     }
 
     @MainActor
-    func testRankingNotificationOpensFocusedLeaderboardWithoutGymScope() {
+    func testLeaderboardForegroundRejectsTwoSuspendedRequestsAfterViewerSwitchBack() async {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        let service = GatedLeaderboardService()
+        let store = CompetitionStore(repository: repository, leaderboardService: service)
+        let viewer = repository.currentProfile
+        let filters = LeaderboardFilters(exerciseID: "bench", rankingType: .absolute)
+        store.filters = filters
+        func entry(score: Double) -> LeaderboardEntry {
+            LeaderboardEntry(rank: 1, profile: viewer, lift: makeLift(userID: viewer.id, weight: score),
+                             rankMovement: 0, score: score, powerliftingBreakdown: nil)
+        }
+
+        let first = Task { await store.refreshLeaderboard() }
+        while service.requests.count < 1 { await Task.yield() }
+        store.suspendRemotePresentation()
+        XCTAssertEqual(store.leaderboardEntries(referenceDate: .now), [])
+
+        repository.currentProfile.id = UUID()
+        store.resumeRemotePresentation()
+        let second = Task { await store.refreshLeaderboard() }
+        while service.requests.count < 2 { await Task.yield() }
+        store.suspendRemotePresentation()
+        repository.currentProfile = viewer
+        store.resumeRemotePresentation()
+        let fresh = Task { await store.refreshLeaderboard() }
+        while service.requests.count < 3 { await Task.yield() }
+
+        let current = entry(score: 225)
+        service.release(request: 2, entries: [current])
+        await fresh.value
+        service.release(request: 1, entries: [entry(score: 325)])
+        service.release(request: 0, entries: [entry(score: 405)])
+        await second.value
+        await first.value
+
+        XCTAssertEqual(store.filters, filters)
+        XCTAssertEqual(store.remoteLeaderboardEntries, [current])
+        XCTAssertFalse(store.isLeaderboardRequestPending)
+    }
+
+    @MainActor
+    func testRankingNotificationOpensFocusedLeaderboardWithoutGymScope() async {
         let appState = AppState()
+        await appState.enterDemoMode()
+        appState.setRemotePresentationActive(true)
+        await appState.verifyRemotePresentation()
         let notification = NotificationItem(
             id: UUID(), title: "Ranking update", message: "Your ranking changed.", kind: "Ranking",
             createdAt: .now, isRead: false,
@@ -2340,9 +2619,10 @@ final class RankingCalculatorTests: XCTestCase {
                 kind: .leaderboard, exerciseID: "deadlift", rankingType: .absolute
             )
         )
-        appState.repository.notifications = [notification]
+        appState.notificationStore.replaceNotifications([notification])
+        XCTAssertNotNil(appState.notificationStore.readyGeneration)
 
-        appState.openNotification(notification)
+        appState.openNotification(id: notification.id, generation: appState.notificationStore.readyGeneration)
 
         XCTAssertEqual(appState.selectedTab, 1)
         XCTAssertEqual(appState.leaderboardFilters.exerciseID, "deadlift")
@@ -2350,7 +2630,7 @@ final class RankingCalculatorTests: XCTestCase {
         XCTAssertEqual(appState.leaderboardFilters.rankingType, .absolute)
         XCTAssertTrue(appState.verifiedOnly)
         XCTAssertNotNil(appState.leaderboardFocusRequestID)
-        XCTAssertTrue(appState.notifications.first(where: { $0.id == notification.id })?.isRead == true)
+        XCTAssertTrue(appState.notifications.first(where: { $0.id == notification.id })?.isRead == false)
     }
 
     @MainActor
@@ -2451,7 +2731,8 @@ final class RankingCalculatorTests: XCTestCase {
             evidenceStatus: "self_reported", moderationStatus: "clear", weightPerHand: false,
             leaderboardEligibleAt: performedAt, updatedAt: performedAt, videoAssetID: nil,
             approvedEvidenceStoragePath: nil, evidenceStoragePath: nil,
-            reviewStatus: "approved", evidencePublic: false
+            reviewStatus: "approved", evidencePublic: false,
+            equipmentType: "Equipped", variation: "Paused bench"
         )
 
         let submission = try XCTUnwrap(dto.submission)
@@ -2465,6 +2746,8 @@ final class RankingCalculatorTests: XCTestCase {
             accuracy: 0.001
         )
         XCTAssertTrue(submission.requiresCoordinatedRemoval)
+        XCTAssertEqual(submission.equipmentType, .equipped)
+        XCTAssertEqual(submission.variation, "Paused bench")
     }
 
     func testRemoteLiftDecodesWithoutRestrictedBodyweightFields() throws {
@@ -2496,6 +2779,190 @@ final class RankingCalculatorTests: XCTestCase {
         XCTAssertEqual(submission.repetitions, 5)
         XCTAssertEqual(submission.bodyweightMultiple, 0)
         XCTAssertTrue(submission.requiresCoordinatedRemoval)
+    }
+
+    func testRemoteLiftWithUnknownStatusRemainsInOwnerHistoryButIsWithheldFromVisitors() throws {
+        let payload: [String: Any] = [
+            "id": UUID().uuidString, "user_id": UUID().uuidString,
+            "exercise_id": "bench", "weight": 100, "unit": "kg", "reps": 5,
+            "visibility": "Public", "verification": "Video Verified",
+            "caption": "", "repetitions": 5, "is_actual_one_rep_max": false, "weight_per_hand": false,
+            "performed_at": "2026-11-01T12:00:00Z", "created_at": "2026-11-01T12:00:00Z",
+            "updated_at": "2026-11-01T12:00:00Z",
+            "evidence_status": "video_backed", "moderation_status": "clear", "video_asset_id": UUID().uuidString,
+        ]
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let valid = try decoder.decode(CompetitiveLiftDTO.self, from: JSONSerialization.data(withJSONObject: payload))
+        XCTAssertNotNil(valid.submission(visibleTo: nil))
+        let visitorID = UUID()
+        for key in ["evidence_status", "moderation_status", "review_status"] {
+            var unknown = payload
+            unknown["id"] = UUID().uuidString
+            unknown[key] = "future_state"
+            let rows = try decoder.decode([CompetitiveLiftDTO].self, from: JSONSerialization.data(withJSONObject: [unknown, payload]))
+            let ownerRows = rows.compactMap { $0.submission(visibleTo: valid.userID) }
+            XCTAssertEqual(ownerRows.count, 2)
+            let record = try XCTUnwrap(ownerRows.first)
+            XCTAssertTrue(record.hasUnavailableStatus)
+            XCTAssertEqual(record.resolvedEvidenceStatus.displayName, "Status unavailable")
+            XCTAssertEqual(record.normalizedWeightKilograms, 100)
+            XCTAssertEqual(record.repetitions, 5)
+            XCTAssertEqual(record.performedAt, valid.performedAt)
+            XCTAssertNil(record.videoAssetID)
+            XCTAssertTrue(record.requiresCoordinatedRemoval)
+            XCTAssertEqual(record.verificationStatus, .selfReported)
+            XCTAssertEqual(rows.compactMap { $0.submission(visibleTo: visitorID) }.map(\.id), [valid.id])
+            XCTAssertEqual(rows.compactMap { $0.submission(visibleTo: nil) }.map(\.id), [valid.id])
+        }
+
+        var unknownAudience = payload
+        unknownAudience["visibility"] = "future_audience"
+        let dto = try decoder.decode(CompetitiveLiftDTO.self, from: JSONSerialization.data(withJSONObject: unknownAudience))
+        XCTAssertNil(dto.submission(visibleTo: dto.userID))
+    }
+
+    func testUnavailableLiftsStayInOwnerHistoryWithoutEnteringComparisonsOrRankings() {
+        let owner = makeProfile()
+        let visitor = makeProfile()
+        let supported = makeLift(userID: owner.id, weight: 225, exerciseID: "bench")
+        var unknown = makeLift(userID: owner.id, weight: 405, exerciseID: "bench", hasVideo: true)
+        unknown.moderationStatus = .unavailable
+        let rival = makeLift(userID: visitor.id, weight: 315, exerciseID: "bench")
+        let submissions = [supported, unknown, rival]
+        XCTAssertEqual(Set(ProfileLiftVideoLibrary.visibleLifts(
+            for: owner.id, viewerID: owner.id, allLifts: submissions, includeLiftsWithoutVideo: true
+        ).map(\.id)), Set([supported.id, unknown.id]))
+        XCTAssertEqual(ProfileLiftVideoLibrary.visibleLifts(
+            for: owner.id, viewerID: visitor.id, allLifts: submissions, includeLiftsWithoutVideo: true
+        ).map(\.id), [supported.id])
+        XCTAssertTrue(ProfileLiftVideoLibrary.visibleLifts(for: owner.id, viewerID: owner.id, allLifts: submissions).isEmpty)
+        XCTAssertEqual(RankingCalculator.bestSubmittedLift(exerciseID: "bench", submissions: submissions)?.id, rival.id)
+        let rankings = RankingCalculator.leaderboardEntries(
+            profiles: [owner, visitor], lifts: submissions, rankingType: .absolute, verifiedOnly: false,
+            currentUserID: owner.id, exerciseID: "bench"
+        )
+        XCTAssertEqual(rankings.first(where: { $0.profile.id == owner.id })?.lift.id, supported.id)
+        XCTAssertEqual(RankingCalculator.rivalLiftComparisons(
+            ownID: owner.id, rivalID: visitor.id, lifts: submissions
+        ).first?.ownLift.id, supported.id)
+    }
+
+    @MainActor
+    func testServerRankAndScoreArePreservedWhenUnsupportedRepresentativeIsHidden() async {
+        let owner = makeProfile()
+        let visitor = makeProfile()
+        var unknown = makeLift(userID: owner.id, weight: 405)
+        unknown.evidenceStatus = .unavailable
+        let unsupported = LeaderboardEntry(rank: 3, profile: owner, lift: unknown, rankMovement: 4, score: 900, powerliftingBreakdown: nil)
+        let supported = LeaderboardEntry(rank: 8, profile: visitor, lift: makeLift(userID: visitor.id, weight: 225),
+                                         rankMovement: -2, score: 742, powerliftingBreakdown: nil)
+        let store = CompetitionStore(repository: DemoRepository(), leaderboardService: StaticLeaderboardService(entries: [unsupported, supported]))
+        await store.refreshLeaderboard()
+        XCTAssertEqual(store.leaderboardEntries(referenceDate: .now), [supported])
+    }
+
+    @MainActor
+    func testComparisonRechecksPublicLiftStatusWithoutHydratingSharedSetIDs() async throws {
+        let viewer = UUID(), target = UUID()
+        let supported = UUID(), unknownReview = UUID(), missing = UUID(), privateLift = UUID(), changed = UUID()
+        let ownSet = UUID(), targetSet = UUID(), unknownSource = UUID()
+        let rpcRows = [supported, unknownReview, missing, privateLift, changed].map {
+            comparisonRPCRow(id: $0, ownerID: target)
+        } + [
+            comparisonRPCRow(id: ownSet, ownerID: viewer, source: "Shared workout set"),
+            comparisonRPCRow(id: targetSet, ownerID: target, source: "Shared workout set"),
+            comparisonRPCRow(id: unknownReview, ownerID: target, source: "Shared workout set"),
+            comparisonRPCRow(id: unknownSource, ownerID: target, source: "future source"),
+        ]
+        let response = try JSONSerialization.data(withJSONObject: ["records": rpcRows, "workout_sets_shared": true])
+        let fixture = ComparisonReadFixture(rpc: response, rows: [
+            supported: try comparisonValidationRow(id: supported, ownerID: target),
+            unknownReview: try comparisonValidationRow(id: unknownReview, ownerID: target, review: "future review"),
+            privateLift: try comparisonValidationRow(id: privateLift, ownerID: target, visibility: "Private"),
+            changed: try comparisonValidationRow(id: changed, ownerID: target, weight: 120),
+        ])
+        let compared = try await comparisonRecords(fixture: fixture, viewer: viewer, target: target)
+        XCTAssertEqual(Set(compared.lifts.map(\.id)), Set([supported, ownSet, targetSet, unknownReview]))
+        XCTAssertEqual(compared.lifts.first { $0.id == supported }?.resolvedEvidenceStatus, .videoBacked)
+        XCTAssertEqual(compared.lifts.filter { $0.comparisonSource == "Shared workout set" }.count, 3)
+        XCTAssertTrue(compared.lifts.allSatisfy { $0.videoAssetID == nil && $0.remoteVideoURL == nil })
+        let batches = await fixture.batches
+        XCTAssertEqual(batches, [Set([supported, unknownReview, missing, privateLift, changed])])
+
+        let onlySets = try JSONSerialization.data(withJSONObject: [
+            "records": rpcRows.filter { $0["source"] as? String == "Shared workout set" },
+            "workout_sets_shared": false,
+        ])
+        let setsFixture = ComparisonReadFixture(rpc: onlySets, rows: [:])
+        let sets = try await comparisonRecords(fixture: setsFixture, viewer: viewer, target: target)
+        XCTAssertEqual(sets.lifts.map(\.id), [ownSet])
+        let noBatches = await setsFixture.batches
+        XCTAssertTrue(noBatches.isEmpty)
+    }
+
+    @MainActor
+    func testComparisonValidationBatchesAndFailsClosedOnDeniedOrMismatchedOwner() async throws {
+        let viewer = UUID(), target = UUID()
+        let ids = (0..<101).map { _ in UUID() }
+        let rpcRows = ids.map { comparisonRPCRow(id: $0, ownerID: target) }
+        let response = try JSONSerialization.data(withJSONObject: ["records": rpcRows, "workout_sets_shared": true])
+        let valid = try Dictionary(uniqueKeysWithValues: ids.map { ($0, try comparisonValidationRow(id: $0, ownerID: target)) })
+        let fixture = ComparisonReadFixture(rpc: response, rows: valid)
+        let compared = try await comparisonRecords(fixture: fixture, viewer: viewer, target: target)
+        XCTAssertEqual(compared.lifts.count, 101)
+        let batches = await fixture.batches
+        XCTAssertEqual(batches.map(\.count).sorted(), [1, 100])
+
+        let denied = ComparisonReadFixture(rpc: response, rows: [:], validationStatus: 403)
+        let mismatch = ComparisonReadFixture(rpc: response, rows: [
+            ids[0]: try comparisonValidationRow(id: ids[0], ownerID: viewer),
+        ])
+        for invalid in [denied, mismatch] {
+            do {
+                _ = try await comparisonRecords(fixture: invalid, viewer: viewer, target: target)
+                XCTFail("A denied or contradictory comparison lookup must fail.")
+            } catch let error as LiftRankServiceError {
+                XCTAssertEqual(error, .permissionDenied)
+            }
+        }
+    }
+
+    private func comparisonRPCRow(id: UUID, ownerID: UUID, source: String = "Public lift submission") -> [String: Any] {
+        [
+            "id": id.uuidString, "user_id": ownerID.uuidString, "source": source,
+            "exercise_id": "bench", "exercise_name": "Bench press",
+            "kilograms": 100, "reps": 1, "equipment": "Raw", "variation": "Paused",
+            "per_hand": false, "performed_at": "2026-11-01T12:00:00Z",
+        ]
+    }
+
+    private func comparisonValidationRow(
+        id: UUID, ownerID: UUID, review: String = "approved", visibility: String = "Public", weight: Double = 100
+    ) throws -> Data {
+        try JSONSerialization.data(withJSONObject: [
+            "id": id.uuidString, "user_id": ownerID.uuidString, "exercise_id": "bench",
+            "weight": weight, "unit": "kg", "repetitions": 1, "is_actual_one_rep_max": false,
+            "equipment_type": "Raw", "variation": "Paused", "weight_per_hand": false,
+            "performed_at": "2026-11-01T12:00:00Z", "visibility": visibility,
+            "evidence_status": "video_backed", "moderation_status": "clear", "review_status": review,
+        ])
+    }
+
+    @MainActor
+    private func comparisonRecords(
+        fixture: ComparisonReadFixture, viewer: UUID, target: UUID
+    ) async throws -> (lifts: [LiftSubmission], workoutSetsShared: Bool) {
+        let base = URL(string: "https://example.test")!
+        let client = SupabaseClient(supabaseURL: base, supabaseKey: "test")
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let database = PostgrestClient(configuration: .init(
+            url: base.appendingPathComponent("rest/v1"),
+            headers: ["Authorization": "Bearer captured-viewer"],
+            fetch: { try await fixture.fetch($0) }, decoder: decoder, retryEnabled: false
+        ))
+        return try await SupabaseLiftService(client: client).comparisonRecords(with: target, viewerID: viewer, database: database)
     }
 
     @MainActor
@@ -2547,6 +3014,28 @@ final class RankingCalculatorTests: XCTestCase {
     }
 
     @MainActor
+    func testCompetitionPlaybackRefreshesSignedMediaInsteadOfReusingStaleURL() async throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        var lift = makeLift(userID: repository.currentProfile.id, weight: 405)
+        lift.localVideoURL = nil
+        lift.remoteVideoURL = URL(string: "https://example.test/expired-signed-video")
+        lift.videoAssetID = UUID()
+        repository.lifts = [lift]
+        let media = GatedPlaybackMediaService()
+        let store = CompetitionStore(repository: repository, mediaUploadService: media)
+        let requestLift = lift
+        for forceRefresh in [false, true] {
+            media.requestStarted = false
+            let playback = Task { await store.playbackURL(for: requestLift, forceRefresh: forceRefresh) }
+            for _ in 0..<200 where !media.requestStarted { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(media.requestStarted)
+            media.release()
+            let result = await playback.value
+            XCTAssertEqual(result, URL(fileURLWithPath: "/tmp/gated-playback.mov"))
+        }
+    }
+
+    @MainActor
     func testCompetitionPlaybackDoesNotUpdatePreviousUsersLift() async throws {
         let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
         let lift = makeLift(userID: repository.currentProfile.id, weight: 405)
@@ -2575,24 +3064,161 @@ final class RankingCalculatorTests: XCTestCase {
     }
 
     @MainActor
-    func testCompetitionPlaybackRefreshesSignedMediaInsteadOfReusingStaleURL() async throws {
+    func testSuspendedPlaybackCannotRestoreAnUrlForTheSameViewer() async {
         let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
         var lift = makeLift(userID: repository.currentProfile.id, weight: 405)
         lift.localVideoURL = nil
-        lift.remoteVideoURL = URL(string: "https://example.test/expired-signed-video")
+        lift.remoteVideoURL = nil
         lift.videoAssetID = UUID()
+        repository.lifts = [lift]
         let media = GatedPlaybackMediaService()
         let store = CompetitionStore(repository: repository, mediaUploadService: media)
-        let requestLift = lift
-        for forceRefresh in [false, true] {
-            media.requestStarted = false
-            let playback = Task { await store.playbackURL(for: requestLift, forceRefresh: forceRefresh) }
-            for _ in 0..<200 where !media.requestStarted { try await Task.sleep(for: .milliseconds(10)) }
-            XCTAssertTrue(media.requestStarted)
-            media.release()
-            let result = await playback.value
-            XCTAssertEqual(result, URL(fileURLWithPath: "/tmp/gated-playback.mov"))
-        }
+
+        let original = Task { await store.playbackURL(for: lift) }
+        while !media.requestStarted { await Task.yield() }
+        store.suspendRemotePresentation()
+        let suspended = await store.playbackURL(for: lift)
+        XCTAssertNil(suspended)
+        store.resumeRemotePresentation()
+        media.release()
+        let stale = await original.value
+        XCTAssertNil(stale)
+    }
+
+    @MainActor
+    func testUnavailableStatusRevokesPendingAndWarmPlaybackWithTheSameAsset() async {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        var lift = makeLift(userID: repository.currentProfile.id, weight: 405)
+        lift.videoAssetID = UUID()
+        let service = ToggleLiftService(submissions: [lift])
+        let media = GatedPlaybackMediaService()
+        let store = CompetitionStore(repository: repository, liftService: service, mediaUploadService: media)
+        await store.refreshProductionData()
+        let originalGeneration = store.playbackAccessGeneration
+        let signing = Task { await store.playbackURL(for: lift) }
+        while !media.requestStarted { await Task.yield() }
+
+        var unknown = lift
+        unknown.moderationStatus = .unavailable
+        service.submissionsToReturn = [unknown]
+        do {
+            try await store.removeSubmission(lift)
+            XCTFail("The fresh owner record must block removal even before the history refresh.")
+        } catch {}
+        XCTAssertTrue(service.removedIDs.isEmpty)
+        await store.refreshProductionData(force: true)
+        media.release()
+        let stale = await signing.value
+        XCTAssertNil(stale)
+        XCTAssertFalse(store.isPlaybackProofCurrent(lift, viewerID: lift.userID, generation: originalGeneration))
+        let unknownURL = await store.playbackURL(for: unknown)
+        XCTAssertNil(unknownURL)
+        XCTAssertEqual(store.currentUserLifts, [unknown])
+    }
+
+    @MainActor
+    func testReplacingProofEvictsTheWarmUrlAndRejectsItsRenderIdentity() async {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        var lift = makeLift(userID: repository.currentProfile.id, weight: 405)
+        lift.videoAssetID = UUID()
+        let service = ToggleLiftService(submissions: [lift])
+        let media = GatedPlaybackMediaService()
+        let store = CompetitionStore(repository: repository, liftService: service, mediaUploadService: media)
+        await store.refreshProductionData()
+        let oldGeneration = store.playbackAccessGeneration
+        let initial = Task { await store.playbackURL(for: lift) }
+        while !media.requestStarted { await Task.yield() }
+        media.release()
+        let initialURL = await initial.value
+        XCTAssertNotNil(initialURL)
+
+        var replacement = lift
+        replacement.videoAssetID = UUID()
+        service.submissionsToReturn = [replacement]
+        // Exact detail reads can update a previously loaded instance of the same lift.
+        let refreshed = try? await store.authorizedLiftForPresentation(lift)
+        XCTAssertEqual(refreshed?.videoAssetID, replacement.videoAssetID)
+        XCTAssertFalse(store.isPlaybackProofCurrent(lift, viewerID: lift.userID, generation: oldGeneration))
+        let oldURL = await store.playbackURL(for: lift)
+        XCTAssertNil(oldURL)
+        XCTAssertTrue(store.isPlaybackProofCurrent(replacement, viewerID: lift.userID, generation: store.playbackAccessGeneration))
+    }
+
+    @MainActor
+    func testFreshAuthorizedDetailPlaysEvenWhenItFallsOutsideCachedHistory() async throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        var lift = makeLift(userID: UUID(), weight: 405)
+        lift.videoAssetID = UUID()
+        repository.lifts = []
+        let media = GatedPlaybackMediaService()
+        let store = CompetitionStore(repository: repository, liftService: ToggleLiftService(submissions: [lift]), mediaUploadService: media)
+
+        let resolved = try await store.authorizedLiftForPresentation(lift)
+        let authorized = try XCTUnwrap(resolved)
+        XCTAssertTrue(repository.lifts.isEmpty)
+        let playback = Task { await store.playbackURL(for: authorized) }
+        while !media.requestStarted { await Task.yield() }
+        let authorizedURL = URL(string: "https://example.test/current-proof.mp4")!
+        media.release(url: authorizedURL)
+        let playbackURL = await playback.value
+        XCTAssertEqual(playbackURL, authorizedURL)
+    }
+
+    @MainActor
+    func testPointReadProofChangesRevokeWarmAndPendingPlaybackOutsideCachedHistory() async throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        let viewerID = repository.currentProfile.id
+        var lift = makeLift(userID: viewerID, weight: 405)
+        lift.videoAssetID = UUID()
+        repository.lifts = []
+        let service = ToggleLiftService(submissions: [lift])
+        let media = GatedPlaybackMediaService()
+        var now = Date.now
+        let store = CompetitionStore(repository: repository, liftService: service, mediaUploadService: media, now: { now })
+
+        let unconfirmed = await store.playbackURL(for: lift)
+        XCTAssertNil(unconfirmed)
+        XCTAssertFalse(media.requestStarted)
+        let resolved = try await store.authorizedLiftForPresentation(lift)
+        let authorized = try XCTUnwrap(resolved)
+        let initial = Task { await store.playbackURL(for: authorized) }
+        while !media.requestStarted { await Task.yield() }
+        media.release()
+        let initiallySigned = await initial.value
+        let warm = await store.playbackURL(for: authorized)
+        XCTAssertNotNil(initiallySigned)
+        XCTAssertEqual(warm, initiallySigned)
+        let firstGeneration = store.playbackAccessGeneration
+
+        now = now.addingTimeInterval(301)
+        media.requestStarted = false
+        let renewal = Task { await store.playbackURL(for: authorized) }
+        while !media.requestStarted { await Task.yield() }
+        var replacement = lift
+        replacement.videoAssetID = UUID()
+        service.submissionsToReturn = [replacement]
+        let replacementRead = try await store.authorizedLiftForPresentation(lift)
+        XCTAssertEqual(replacementRead?.videoAssetID, replacement.videoAssetID)
+        XCTAssertNotEqual(store.playbackAccessGeneration, firstGeneration)
+        XCTAssertFalse(store.isPlaybackProofCurrent(authorized, viewerID: viewerID, generation: firstGeneration))
+        media.release()
+        let oldRenewal = await renewal.value
+        XCTAssertNil(oldRenewal)
+        XCTAssertTrue(repository.lifts.isEmpty)
+
+        let replacementGeneration = store.playbackAccessGeneration
+        var unavailable = replacement
+        unavailable.moderationStatus = .unavailable
+        service.submissionsToReturn = [unavailable]
+        let unavailableRead = try await store.authorizedLiftForPresentation(replacement)
+        XCTAssertEqual(unavailableRead?.hasUnavailableStatus, true)
+        XCTAssertEqual(unavailableRead?.weight, lift.weight)
+        XCTAssertNotEqual(store.playbackAccessGeneration, replacementGeneration)
+        XCTAssertFalse(store.isPlaybackProofCurrent(replacement, viewerID: viewerID, generation: replacementGeneration))
+        let revoked = await store.playbackURL(for: replacement)
+        XCTAssertNil(revoked)
+        XCTAssertFalse(store.isSupportedLeaderboardLift(replacement))
+        XCTAssertTrue(repository.lifts.isEmpty)
     }
 
     @MainActor
@@ -2741,21 +3367,6 @@ final class RankingCalculatorTests: XCTestCase {
             DateComponents(year: 2025, month: 10, day: 4)
         )
         XCTAssertNil(ProfileHistoryDateRange.allTime.startDate(from: reference, calendar: calendar))
-    }
-
-    func testWorkoutCompletionHighlightsLeadWithProgramMilestone() {
-        let highlights = WorkoutSummaryView.orderedCompletionHighlights(
-            prHighlights: ["New Squat PR: 225 lb × 5"],
-            hasVolumePR: true,
-            plannedSessionComplete: true,
-            programMilestone: "Program halfway complete",
-            achievements: ["Achievement: First Workout"]
-        )
-
-        XCTAssertEqual(
-            highlights,
-            ["Program halfway complete", "New Squat PR: 225 lb × 5", "New workout volume PR"]
-        )
     }
 
     @MainActor
@@ -3022,14 +3633,14 @@ final class RankingCalculatorTests: XCTestCase {
         )
         let appState = AppState(repository: repository)
 
-        try await appState.updateBodyweight(older)
-        try await appState.updateBodyweight(newer)
+        try await appState.saveBodyweight(older, original: nil, ownerID: repository.currentProfile.id)
+        try await appState.saveBodyweight(newer, original: nil, ownerID: repository.currentProfile.id)
         XCTAssertEqual(repository.bodyweightEntries.count, 2)
         XCTAssertEqual(repository.currentProfile.bodyweightPounds, 198)
 
         var editedOlder = older
         editedOlder.actual = 203
-        try await appState.updateBodyweight(editedOlder)
+        try await appState.saveBodyweight(editedOlder, original: older, ownerID: repository.currentProfile.id)
 
         XCTAssertEqual(repository.currentProfile.bodyweightPounds, 198)
         XCTAssertEqual(ProfileDataAuthority.latestLoggedBodyweight(
@@ -3043,13 +3654,13 @@ final class RankingCalculatorTests: XCTestCase {
         XCTAssertEqual(restored.bodyweightEntries.first { $0.id == older.id }?.actual, 203)
         XCTAssertEqual(restored.bodyweightEntries.first { $0.id == newer.id }?.actual, 198)
 
-        AppState(repository: restored).deleteBodyweight(newer)
+        try await AppState(repository: restored).deleteBodyweight(newer, ownerID: restored.currentProfile.id)
         restored.persistWorkoutSnapshot()
         restored = DemoRepository(workoutPersistenceStore: persistence)
         XCTAssertEqual(restored.currentProfile.bodyweightPounds, 203)
         XCTAssertEqual(restored.bodyweightEntries.map(\.id), [older.id])
 
-        AppState(repository: restored).deleteBodyweight(editedOlder)
+        try await AppState(repository: restored).deleteBodyweight(editedOlder, ownerID: restored.currentProfile.id)
         restored.persistWorkoutSnapshot()
         restored = DemoRepository(workoutPersistenceStore: persistence)
         XCTAssertEqual(restored.currentProfile.bodyweightPounds, 0)
@@ -3271,7 +3882,23 @@ final class RankingCalculatorTests: XCTestCase {
         let library = MockData.trainingExerciseLibrary
         let bodyParts = Set(library.map(\.bodyPart))
 
-        XCTAssertEqual(library.count, 550)
+        let active = MockData.selectableTrainingExercises
+        let original = MockData.originalTrainingExercises
+        XCTAssertEqual(original.count, 566)
+        XCTAssertEqual(library.count, 1_019)
+        XCTAssertEqual(active.count, 708)
+        let originalIDs = Set(original.map(\.id))
+        XCTAssertTrue(originalIDs.isSubset(of: Set(library.map(\.id))))
+        XCTAssertEqual(originalIDs.intersection(active.map(\.id)).count, 255)
+        XCTAssertEqual(Set(library.filter { MockData.canWriteExercise($0.id, updatedWrites: false) }.map(\.id)), originalIDs)
+        XCTAssertTrue(MockData.canWriteExercise("custom_local", updatedWrites: false))
+        XCTAssertEqual(library.filter { MockData.canSelectExercise($0.id) }.count, 708)
+        XCTAssertEqual(Set(active.map(\.trackingType)), Set(ExerciseTrackingKind.allCases.map(\.rawValue)))
+        XCTAssertEqual(active.first { $0.id == "db_farmer_carry" }?.trackingType, "Weight + Time")
+        let frames = active.map { RepDBExerciseMedia.imageURLs(for: $0.id) }
+        XCTAssertEqual(frames.filter { $0.count == 2 }.count, 523)
+        XCTAssertEqual(frames.filter { $0.count == 1 }.count, 185)
+        XCTAssertTrue(frames.joined().allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
         XCTAssertTrue(bodyParts.contains("Chest"))
         XCTAssertTrue(bodyParts.contains("Back"))
         XCTAssertTrue(bodyParts.contains("Quads"))
@@ -3296,8 +3923,8 @@ final class RankingCalculatorTests: XCTestCase {
         let expansion = PopularExerciseCatalog.exercises
         let counts = Dictionary(grouping: expansion, by: \.equipment).mapValues(\.count)
 
-        XCTAssertEqual(expansion.count, 514)
-        XCTAssertEqual(counts["Machine"], 92)
+        XCTAssertEqual(expansion.count, 530)
+        XCTAssertEqual(counts["Machine"], 108)
         XCTAssertEqual(counts["Smith Machine"], 24)
         XCTAssertEqual(counts["Cable"], 91)
         XCTAssertEqual(counts["Dumbbell"], 87)
@@ -3321,10 +3948,11 @@ final class RankingCalculatorTests: XCTestCase {
     func testCombinedTrainingLibraryHasUniqueIdentifiers() {
         let library = MockData.trainingExerciseLibrary
         XCTAssertEqual(Set(library.map(\.id)).count, library.count)
-        XCTAssertEqual(Set(library.map { $0.name.lowercased() }).count, library.count)
+        let active = MockData.selectableTrainingExercises
+        XCTAssertEqual(Set(active.map { $0.name.lowercased() }).count, active.count)
     }
 
-    func testBrandAliasesResolveToSingleGenericExercise() {
+    func testBrandAliasesResolveToGenericExercises() {
         let library = MockData.trainingExerciseLibrary
         let dyRowMatches = library.filter { $0.matchesSearch("Hammer Strength D.Y. Row") }
         let superInclineMatches = library.filter { $0.matchesSearch("Hammer Super Incline") }
@@ -3334,7 +3962,7 @@ final class RankingCalculatorTests: XCTestCase {
         XCTAssertEqual(dyRowMatches.map(\.id), ["machine_iso_lateral_underhand_row"])
         XCTAssertEqual(superInclineMatches.map(\.id), ["machine_high_incline_chest_press"])
         XCTAssertEqual(wideChestMatches.map(\.id), ["machine_wide_grip_chest_press"])
-        XCTAssertEqual(isoLateralInclineMatches.map(\.id), ["machine_iso_lateral_incline_press"])
+        XCTAssertEqual(Set(isoLateralInclineMatches.map(\.id)), ["machine_iso_lateral_incline_press", "machine_mts_iso_lateral_incline_press", "machine_high_incline_chest_press"])
         XCTAssertFalse(library.contains { $0.name.localizedCaseInsensitiveContains("Hammer Strength") })
     }
 
@@ -3452,6 +4080,44 @@ final class RankingCalculatorTests: XCTestCase {
         XCTAssertTrue(ExerciseTrackingKind.assistedBodyweight.requiresWeight)
         XCTAssertTrue(ExerciseTrackingKind.weightTime.requiresWeight)
         XCTAssertEqual(ExerciseTrackingKind.time.repsHeader, "TIME")
+    }
+
+    @MainActor
+    func testAllTrackingKindsAndConflictingStartsPreserveDraftAcrossRelaunch() throws {
+        for unit in UnitSystem.allCases {
+            let disk = InMemoryWorkoutPersistenceStore()
+            let repository = DemoRepository(workoutPersistenceStore: disk)
+            let store = ActiveWorkoutStore(repository: repository)
+            let original = try XCTUnwrap(store.startFreestyle(gymID: nil, bodyweight: nil, unit: unit))
+            let exercises = try ExerciseTrackingKind.allCases.map { kind in
+                try XCTUnwrap(MockData.selectableTrainingExercises.first { $0.trackingType == kind.rawValue })
+            }
+            store.addExercises(exercises)
+            let draft = try XCTUnwrap(store.workout)
+            XCTAssertEqual(draft.exercises.count, 6)
+            for snapshot in draft.exercises {
+                let kind = ExerciseTrackingKind(try XCTUnwrap(snapshot.trackingType))
+                var set = try XCTUnwrap(store.setLogs(for: snapshot).first)
+                set.reps = kind.usesDuration ? 45 : 8
+                set.weight = kind.requiresWeight ? MeasurementFormatting.convert(20, from: .kilograms, to: unit) : nil
+                set.recordedUnit = unit
+                set.isComplete = true
+                store.updateSet(set)
+            }
+            let logs = repository.workoutSetLogs
+            XCTAssertNil(store.startFreestyle(name: "Different workout", gymID: nil, bodyweight: nil, unit: unit))
+            XCTAssertEqual(store.workout?.id, original.id)
+            repository.persistWorkoutSnapshot()
+            let restored = DemoRepository(workoutPersistenceStore: disk)
+            XCTAssertEqual(restored.activeWorkout, draft)
+            XCTAssertEqual(restored.workoutSetLogs, logs)
+            for log in logs where log.workoutID == original.id && log.isComplete {
+                XCTAssertEqual(log.recordedUnit, unit)
+                if let weight = log.weight {
+                    XCTAssertEqual(MeasurementFormatting.normalizeToKilograms(weight, unit: unit), 20, accuracy: 0.0001)
+                }
+            }
+        }
     }
 
     @MainActor
@@ -3813,7 +4479,7 @@ final class RankingCalculatorTests: XCTestCase {
         }
         let session = appState.addSession(to: week, day: "Sunday", name: "Summary Tracking Test")
         guard let bench = appState.trainingExerciseLibrary.first(where: { $0.id == "barbell_bench_press" }),
-              let timed = appState.trainingExerciseLibrary.first(where: { $0.id == "farmers_carry" }) else {
+              let timed = appState.trainingExerciseLibrary.first(where: { $0.id == "db_farmer_carry" }) else {
             XCTFail("Expected bench and timed exercises")
             return
         }
@@ -4038,6 +4704,29 @@ final class RankingCalculatorTests: XCTestCase {
     }
 
     @MainActor
+    func testExerciseTrendCanCompareOnlyWorkoutsFromAProgramSinceItsStart() {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        let now = Calendar.current.startOfDay(for: .now).addingTimeInterval(3_600)
+        let planID = UUID()
+        var before = makeCompletedWorkout(completedAt: now.addingTimeInterval(-3 * 86_400))
+        before.sourcePlanID = planID
+        var first = makeCompletedWorkout(completedAt: now.addingTimeInterval(-2 * 86_400))
+        first.sourcePlanID = planID
+        var latest = makeCompletedWorkout(completedAt: now.addingTimeInterval(-86_400))
+        latest.sourcePlanID = planID
+        var otherPlan = makeCompletedWorkout(completedAt: latest.completedAt.addingTimeInterval(60))
+        otherPlan.sourcePlanID = UUID()
+        otherPlan.sets[0].weight = 1_000
+        repository.completedWorkouts = [before, first, latest, otherPlan]
+
+        let store = TrainingProgressStore(repository: repository)
+        let points = store.recentExerciseTrend(for: "barbell_bench_press", referenceDate: now, since: first.completedAt, planID: planID)
+        XCTAssertEqual(points.map(\.workoutID), [first.id, latest.id])
+        let allWorkouts = store.recentExerciseTrend(for: "barbell_bench_press", referenceDate: now, since: first.completedAt)
+        XCTAssertEqual(allWorkouts.map(\.workoutID), [first.id, otherPlan.id])
+    }
+
+    @MainActor
     func testRecentExerciseTrendUsesRepetitionsForBodyweight() {
         let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
         let now = Date.now
@@ -4055,7 +4744,7 @@ final class RankingCalculatorTests: XCTestCase {
         XCTAssertEqual(points.map(\.weight), [0, 0])
     }
 
-    func testActivityPatternUsesCanonicalVolumeAndSelectedDates() throws {
+    func testWorkoutCalendarUsesCanonicalVolumeAndSelectedDates() throws {
         let now = Date(timeIntervalSince1970: 1_790_000_000)
         var weighted = makeCompletedWorkout(completedAt: now)
         weighted.sets[0].recordedUnit = .kilograms
@@ -4070,12 +4759,10 @@ final class RankingCalculatorTests: XCTestCase {
         let older = makeCompletedWorkout(completedAt: now.addingTimeInterval(-86_400 * 40))
         let future = makeCompletedWorkout(completedAt: now.addingTimeInterval(86_400))
         let workouts = [weighted, timed, assisted, warmup, older, future]
-        let volume = WorkoutHistoryCalendarData.activityValues(workouts: workouts, startDate: now.addingTimeInterval(-86_400 * 30), endDate: now, measure: "Volume", catalog: MockData.trainingExerciseLibrary)
+        let volume = WorkoutHistoryCalendarData.dailyVolume(workouts: workouts, startDate: now.addingTimeInterval(-86_400 * 30), endDate: now, catalog: MockData.trainingExerciseLibrary)
         XCTAssertEqual(volume.count, 1)
         XCTAssertEqual(try XCTUnwrap(volume.values.first), 500, accuracy: 0.001)
-        let time = WorkoutHistoryCalendarData.activityValues(workouts: workouts, startDate: now, endDate: now, measure: "Time", catalog: [])
-        XCTAssertEqual(try XCTUnwrap(time.values.first), 180)
-        XCTAssertTrue(WorkoutHistoryCalendarData.activityValues(workouts: [], startDate: now, endDate: now, measure: "Volume", catalog: []).isEmpty)
+        XCTAssertTrue(WorkoutHistoryCalendarData.dailyVolume(workouts: [], startDate: now, endDate: now, catalog: []).isEmpty)
     }
 
     func testCompletedWorkoutVolumeNormalizesMixedRecordedUnits() {
@@ -4085,6 +4772,79 @@ final class RankingCalculatorTests: XCTestCase {
         workout.sets[0].weight = 220.46226218
 
         XCTAssertEqual(workout.totalVolume(in: .kilograms, catalog: MockData.trainingExerciseLibrary), 500, accuracy: 0.001)
+    }
+
+    func testWorkoutVolumeRecordIgnoresEquivalentMixedUnitsAndSmallNoise() {
+        let completion = Date.now
+        var prior = makeCompletedWorkout(completedAt: completion.addingTimeInterval(-60))
+        prior.sets[0].weight = 225
+        prior.sets[0].reps = 3
+        var metricSet = prior.sets[0]
+        metricSet.weight = 100
+        metricSet.reps = 1
+        metricSet.recordedUnit = .kilograms
+        prior.sets.append(metricSet)
+        var equivalent = prior.sets[0]
+        equivalent.weight = RankingCalculator.poundsToKilograms(225)
+        equivalent.recordedUnit = .kilograms
+
+        func record(for weight: Double) -> WorkoutPRDetector.VolumeRecord? {
+            metricSet.weight = weight
+            return WorkoutPRDetector.volumeRecord(
+                workingSets: [metricSet, equivalent], history: [prior], excluding: UUID(),
+                before: completion, catalog: MockData.trainingExerciseLibrary
+            )
+        }
+        XCTAssertNil(record(for: 100))
+        XCTAssertNil(record(for: 100.01))
+        let fractionalRecord = record(for: 100.02)
+        XCTAssertNotNil(fractionalRecord)
+        XCTAssertEqual((fractionalRecord?.currentKilograms ?? 0) - (fractionalRecord?.previousKilograms ?? 0),
+                       0.02, accuracy: 0.000_001)
+    }
+
+    @MainActor
+    func testWorkoutVolumeRecordUsesEarlierWeightedWorkingSetsOnly() throws {
+        let completion = Date.now
+        var prior = makeCompletedWorkout(completedAt: completion.addingTimeInterval(-60))
+        prior.sets[0].weight = 100
+        prior.sets[0].reps = 5
+        let active = try XCTUnwrap(DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+            .startFreestyleWorkout(name: "Volume test", gymID: nil, bodyweight: nil, unit: .pounds))
+        var workout = active
+        var timedExercise = prior.exercises[0]
+        timedExercise.id = UUID()
+        timedExercise.trackingType = ExerciseTrackingKind.weightTime.rawValue
+        workout.exercises = [prior.exercises[0], timedExercise]
+        var workingSet = prior.sets[0]
+        workingSet.workoutID = workout.id
+        workingSet.weight = 110
+        var warmUp = workingSet
+        warmUp.isWarmup = true
+        var timedSet = workingSet
+        timedSet.prescriptionID = timedExercise.id
+        let workingSets = WorkoutSummaryView.achievementWorkingSets(
+            workout: workout, logs: [warmUp, workingSet, timedSet], catalog: MockData.trainingExerciseLibrary
+        )
+        var sameTime = makeCompletedWorkout(completedAt: completion)
+        sameTime.sets[0].weight = 1_000
+        var later = sameTime
+        later.id = UUID()
+        later.completedAt = completion.addingTimeInterval(60)
+        var excluded = sameTime
+        excluded.id = workout.id
+        excluded.completedAt = prior.completedAt
+
+        XCTAssertNil(WorkoutPRDetector.volumeRecord(
+            workingSets: workingSets, history: [sameTime, later, excluded],
+            excluding: workout.id, before: completion, catalog: MockData.trainingExerciseLibrary
+        ))
+        let record = try XCTUnwrap(WorkoutPRDetector.volumeRecord(
+            workingSets: workingSets, history: [sameTime, prior, later, excluded],
+            excluding: workout.id, before: completion, catalog: MockData.trainingExerciseLibrary
+        ))
+        XCTAssertEqual(record.previousKilograms, RankingCalculator.poundsToKilograms(100) * 5, accuracy: 0.000_001)
+        XCTAssertEqual(record.currentKilograms, RankingCalculator.poundsToKilograms(110) * 5, accuracy: 0.000_001)
     }
 
     @MainActor
@@ -4545,6 +5305,7 @@ final class RankingCalculatorTests: XCTestCase {
     @MainActor
     func testCompetitionPRCountUsesTheBestSetSeenSoFar() {
         let repository = DemoRepository()
+        repository.lifts = []
         let weights = [200.0, 225.0, 250.0]
         repository.completedWorkouts = weights.enumerated().map { index, weight in
             var workout = makeCompletedWorkout(
@@ -4556,6 +5317,163 @@ final class RankingCalculatorTests: XCTestCase {
         }
 
         XCTAssertEqual(repository.computedStatistics().prCount, weights.count)
+    }
+
+    @MainActor
+    func testWorkoutPRLifetimeCountMatchesFinishRecordsAndPreservesEarnedAwards() {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        repository.lifts = []
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let prior = makeExerciseHistoryWorkout(completedAt: start, unit: .pounds, sets: [(210, 8, false, true)])
+        let weaker = makeExerciseHistoryWorkout(completedAt: start.addingTimeInterval(60), unit: .pounds, sets: [(205, 5, false, true)])
+        var current = makeExerciseHistoryWorkout(
+            completedAt: start.addingTimeInterval(120), unit: .pounds,
+            sets: [(215, 5, false, true), (225, 5, false, true), (225, 5, false, true), (220, 3, false, true),
+                   (999, 5, true, true), (999, 5, false, false), (.infinity, 5, false, true),
+                   (999, 0, false, true), (0, 5, false, true)]
+        )
+        var timedExercise = current.exercises[0]
+        timedExercise.id = UUID()
+        timedExercise.trackingType = "Time"
+        current.exercises.append(timedExercise)
+        var timedSet = current.sets[0]
+        timedSet.id = UUID()
+        timedSet.prescriptionID = timedExercise.id
+        timedSet.weight = 999
+        current.sets.append(timedSet)
+        let equal = makeExerciseHistoryWorkout(
+            completedAt: start.addingTimeInterval(180), unit: .kilograms,
+            sets: [(RankingCalculator.poundsToKilograms(225), 5, false, true)]
+        )
+        let workouts = [prior, weaker, current, equal]
+        for (index, expectedCount) in [1, 0, 2, 0].enumerated() {
+            let workout = workouts[index]
+            let before = repository.computedStatistics().prCount
+            let candidates = WorkoutPRDetector.candidates(
+                workoutID: workout.id, exercises: workout.exercises, sets: workout.sets,
+                existingLifts: [], completedWorkouts: repository.completedWorkouts,
+                excludingCompletedWorkoutID: workout.id, before: workout.completedAt
+            )
+            XCTAssertEqual(candidates.count, expectedCount)
+            if workout.id == current.id {
+                XCTAssertEqual(candidates.first { $0.repetitions == 5 }?.setID, current.sets[1].id)
+            }
+            repository.completedWorkouts.insert(workout, at: 0)
+            XCTAssertEqual(repository.computedStatistics().prCount - before, candidates.count)
+        }
+
+        let earned = AchievementUnlock(id: "5-prs", title: "5 PRs", unlockedAt: start)
+        repository.achievementUnlocks = [earned]
+        repository.refreshAchievementUnlocks(now: start.addingTimeInterval(240))
+        XCTAssertEqual(repository.computedStatistics().prCount, 3)
+        XCTAssertEqual(repository.achievementUnlocks.first { $0.title == earned.title }, earned)
+    }
+
+    func testWorkoutPRHistoryUsesSubmissionAvailabilityAndLinkedWorkoutDates() {
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let userID = UUID()
+        var first = makeCompletedWorkout(completedAt: start)
+        let second = makeExerciseHistoryWorkout(
+            completedAt: start.addingTimeInterval(100), unit: .pounds, sets: [(240, 5, false, true)]
+        )
+        let third = makeExerciseHistoryWorkout(
+            completedAt: start.addingTimeInterval(200), unit: .pounds, sets: [(255, 5, false, true)]
+        )
+        var linked = makeLift(userID: userID, weight: 225, exerciseID: "bench", repetitions: 5)
+        linked.createdAt = start.addingTimeInterval(-60)
+        linked.performedAt = linked.createdAt
+        first.linkedSubmissionIDs = [linked.id]
+        var submittedLater = makeLift(userID: userID, weight: 250, exerciseID: "bench", repetitions: 8)
+        submittedLater.performedAt = start.addingTimeInterval(-30)
+        submittedLater.createdAt = start.addingTimeInterval(50)
+        var performedLater = makeLift(userID: userID, weight: 260, exerciseID: "bench", repetitions: 8)
+        performedLater.createdAt = start.addingTimeInterval(-30)
+        performedLater.performedAt = start.addingTimeInterval(150)
+        let lifts = [performedLater, linked, submittedLater]
+        let workouts = [third, first, second]
+
+        for (workout, baseline) in [(first, nil), (second, 250.0), (third, 260.0)] as [(CompletedWorkout, Double?)] {
+            let candidates = WorkoutPRDetector.candidates(
+                workoutID: workout.id, exercises: workout.exercises, sets: workout.sets,
+                existingLifts: lifts, completedWorkouts: workouts,
+                excludingCompletedWorkoutID: workout.id, before: workout.completedAt
+            )
+            XCTAssertEqual(candidates.count, baseline == nil ? 1 : 0)
+            if baseline == nil { XCTAssertNil(candidates.first?.previousBestKilograms) }
+        }
+        XCTAssertEqual(WorkoutPRDetector.completedRecordCount(workouts: workouts, existingLifts: lifts), 1)
+    }
+
+    func testWorkoutPRsAtTheSameCompletionTimeSharePriorBenchmarks() {
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let first = makeExerciseHistoryWorkout(completedAt: date, unit: .pounds, sets: [(210, 5, false, true)])
+        let second = makeExerciseHistoryWorkout(completedAt: date, unit: .pounds, sets: [(200, 5, false, true)])
+        let later = makeExerciseHistoryWorkout(
+            completedAt: date.addingTimeInterval(60), unit: .pounds, sets: [(205, 5, false, true)]
+        )
+        XCTAssertEqual(WorkoutPRDetector.completedRecordCount(workouts: [first, later, second], existingLifts: []), 2)
+        XCTAssertEqual(WorkoutPRDetector.completedRecordCount(workouts: [second, first, later], existingLifts: []), 2)
+        XCTAssertEqual(WorkoutPRDetector.candidates(
+            workoutID: second.id, exercises: second.exercises, sets: second.sets,
+            existingLifts: [], completedWorkouts: [later, first, second],
+            excludingCompletedWorkoutID: second.id, before: second.completedAt
+        ).count, 1)
+    }
+
+    @MainActor
+    func testBackdatedWorkoutPRPreviewUsesTheSavedDateAndRefreshesAtBenchmark() throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        let referenceDate = Date(timeIntervalSince1970: 1_700_000_000)
+        var clock = referenceDate.addingTimeInterval(-60)
+        let store = ActiveWorkoutStore(repository: repository, now: { clock })
+        let workout = try XCTUnwrap(store.startFreestyle(
+            gymID: nil, bodyweight: nil, unit: .pounds, historyDate: referenceDate.addingTimeInterval(-172_800)
+        ))
+        clock = referenceDate
+        let completionDate = try XCTUnwrap(workout.historyCompletionDate(at: clock))
+        let historical = makeExerciseHistoryWorkout(
+            completedAt: completionDate.addingTimeInterval(-60), unit: .pounds, sets: [(200, 5, false, true)]
+        )
+        let later = makeExerciseHistoryWorkout(
+            completedAt: completionDate.addingTimeInterval(1), unit: .pounds, sets: [(250, 5, false, true)]
+        )
+        repository.completedWorkouts = [later, historical]
+        var lift = makeLift(userID: repository.currentProfile.id, weight: 300, exerciseID: "bench", repetitions: 5)
+        lift.performedAt = completionDate.addingTimeInterval(-60)
+        lift.createdAt = referenceDate.addingTimeInterval(-3600)
+        repository.lifts = [lift]
+        let bench = try XCTUnwrap(MockData.trainingExerciseLibrary.first { $0.id == "barbell_bench_press" })
+        store.addExercises([bench])
+        let exercise = try XCTUnwrap(store.workout?.exercises.first)
+        var log = try XCTUnwrap(store.setLogs(for: exercise).first)
+        log.weight = 225
+        log.reps = 5
+        store.updateSet(log)
+        XCTAssertTrue(store.applySetCompletion(log, isComplete: true, source: .manual))
+
+        func preview() -> [WorkoutPRCandidate] {
+            store.prCandidates(existingLifts: [lift], liftsRevision: repository.liftsRevision)
+        }
+        XCTAssertEqual(preview().count, 1)
+        clock = referenceDate.addingTimeInterval(1)
+        XCTAssertEqual(preview().count, 1, "A same-time workout is not a prior benchmark")
+        clock = referenceDate.addingTimeInterval(2)
+        XCTAssertTrue(preview().isEmpty)
+        let reviewedRecords = store.prCandidates(
+            existingLifts: [lift], liftsRevision: repository.liftsRevision, at: referenceDate
+        )
+        let before = repository.computedStatistics().prCount
+        let saved = try XCTUnwrap(store.finish(effort: 0, notes: "", at: referenceDate))
+        XCTAssertEqual(saved.completedAt, completionDate)
+        XCTAssertEqual(saved.duration, 60, accuracy: 0.001)
+        XCTAssertEqual(reviewedRecords.map(\.setID), [log.id])
+        let savedRecords = WorkoutPRDetector.candidates(
+            workoutID: saved.id, exercises: saved.exercises, sets: saved.sets,
+            existingLifts: [lift], completedWorkouts: repository.completedWorkouts,
+            excludingCompletedWorkoutID: saved.id, before: saved.completedAt
+        )
+        XCTAssertEqual(savedRecords, reviewedRecords)
+        XCTAssertEqual(repository.computedStatistics().prCount - before, reviewedRecords.count)
     }
 
     private func makeLift(
@@ -4713,7 +5631,7 @@ final class RankingCalculatorTests: XCTestCase {
         }
     }
 
-    func testLeaderboardTotalUsesOneRepPRsAndRequiresAllThreeLifts() {
+    func testLeaderboardTotalUsesOneRepPRsAndAllowsPartialTotals() {
         let profile = makeProfile()
         let userID = profile.id
         var lifts = [
@@ -4753,7 +5671,9 @@ final class RankingCalculatorTests: XCTestCase {
             verifiedOnly: false,
             currentUserID: nil
         )
-        XCTAssertTrue(partialEntries.isEmpty)
+        XCTAssertEqual(partialEntries.count, 1)
+        XCTAssertNil(partialEntries.first?.powerliftingBreakdown?.benchKilograms)
+        XCTAssertEqual(partialEntries.first?.score ?? 0, RankingCalculator.poundsToKilograms(500), accuracy: 0.001)
     }
 
     func testMostImprovedUsesCurrentAllTimeBestAgainstItsPriorBest() {
@@ -4798,7 +5718,8 @@ final class RankingCalculatorTests: XCTestCase {
         repository.seedDemoLeaderboardDataIfNeeded()
 
         XCTAssertEqual(Set(repository.lifts.map(\.id)), firstSeedIDs)
-        let demoProfiles = repository.profiles.filter { $0.username.hasPrefix("demo_lifter_") }
+        let demoProfiles = repository.profiles.filter { $0.id.uuidString.hasPrefix("D0000000-0000-0000-0000-") }
+        XCTAssertEqual(demoProfiles.count, 25)
         let demoProfileIDs = Set(demoProfiles.map(\.id))
         let demoLifts = repository.lifts.filter { demoProfileIDs.contains($0.userID) }
         let entries = RankingCalculator.leaderboardEntries(
@@ -4917,18 +5838,22 @@ final class RankingCalculatorTests: XCTestCase {
     func testExactRepetitionLeaderboardIncludesMatchingNonOneRepLifts() {
         let profile = makeProfile()
         let fiveRepLift = makeLift(userID: profile.id, weight: 225, exerciseID: "bench", repetitions: 5)
+        let unrelatedLift = makeLift(userID: profile.id, weight: 315, exerciseID: "deadlift", repetitions: 5)
+        let privateLift = makeLift(userID: profile.id, weight: 250, exerciseID: "bench", repetitions: 5, visibility: .privateLift)
+        let lifts = [fiveRepLift, unrelatedLift, privateLift]
 
         let defaultEntries = RankingCalculator.leaderboardEntries(
-            profiles: [profile], lifts: [fiveRepLift], rankingType: .absolute,
+            profiles: [profile], lifts: lifts, rankingType: .absolute,
             verifiedOnly: false, currentUserID: nil, exerciseID: "bench"
         )
         let exactRepEntries = RankingCalculator.leaderboardEntries(
-            profiles: [profile], lifts: [fiveRepLift], rankingType: .absolute,
+            profiles: [profile], lifts: lifts, rankingType: .absolute,
             verifiedOnly: false, currentUserID: nil, exerciseID: "bench", repetitionCount: 5
         )
 
         XCTAssertTrue(defaultEntries.isEmpty)
         XCTAssertEqual(exactRepEntries.map(\.lift.repetitions), [5])
+        XCTAssertEqual(exactRepEntries.map(\.lift.id), [fiveRepLift.id])
         XCTAssertEqual(exactRepEntries.first?.score, fiveRepLift.normalizedWeightKilograms)
     }
 
@@ -5192,6 +6117,14 @@ final class RankingCalculatorTests: XCTestCase {
             repository.workoutSetLogs.filter { $0.workoutID == started.id && !$0.isWarmup }.count,
             started.exercises.reduce(0) { $0 + $1.targetSets }
         )
+
+        var draft = completedSet
+        draft.id = UUID()
+        draft.setNumber = 2
+        draft.isComplete = false
+        repository.workoutSetLogs.append(draft)
+        XCTAssertNil(repository.substituteActiveWorkoutExercise(currentExerciseID: original.id, substitute: substitute))
+        XCTAssertEqual(repository.workoutSetLogs.first { $0.id == draft.id }, draft)
     }
 
     @MainActor
@@ -5724,6 +6657,64 @@ final class RankingCalculatorTests: XCTestCase {
     }
 
     @MainActor
+    func testUpdatingPlanLinksAddedExercisesThroughRepeatedSaveAndReload() throws {
+        let persistence = InMemoryWorkoutPersistenceStore()
+        let repository = makePlannedRepository(workoutPersistenceStore: persistence)
+        let plan = try XCTUnwrap(repository.workoutPlans.first)
+        let session = try XCTUnwrap(repository.workoutSessions.first { session in
+            repository.workoutPrescriptions.contains { $0.sessionID == session.id }
+        })
+        let workout = try XCTUnwrap(repository.startWorkout(session: session, planID: plan.id, gymID: nil, bodyweight: nil, unit: .pounds))
+        let added = try XCTUnwrap(MockData.trainingExerciseLibrary.first { exercise in
+            ExerciseTrackingKind(exercise.trackingType) == .weightReps &&
+                !workout.exercises.contains { $0.exerciseID == exercise.id }
+        })
+        repository.addExercisesToActiveWorkout([added])
+        var draft = try XCTUnwrap(repository.activeWorkout)
+        let exerciseIndex = try XCTUnwrap(draft.exercises.firstIndex { $0.exerciseID == added.id })
+        draft.exercises[exerciseIndex].targetRIR = 2
+        repository.activeWorkout = draft
+        let exercise = draft.exercises[exerciseIndex]
+        let draftSets = repository.workoutSetLogs.filter { $0.workoutID == workout.id && $0.prescriptionID == exercise.id }
+        XCTAssertFalse(draftSets.isEmpty)
+
+        XCTAssertTrue(repository.updateSourcePlanFromActiveWorkout())
+        let linked = try XCTUnwrap(repository.activeWorkout?.exercises.first { $0.id == exercise.id }?.sourcePrescriptionID)
+        XCTAssertEqual(repository.workoutPrescriptions.first { $0.id == linked }?.exerciseID, added.id)
+        XCTAssertTrue(repository.updateSourcePlanFromActiveWorkout())
+        XCTAssertEqual(repository.activeWorkout?.exercises.first { $0.id == exercise.id }?.sourcePrescriptionID, linked)
+        XCTAssertEqual(repository.workoutPrescriptions.filter { $0.sessionID == session.id && $0.exerciseID == added.id }.map(\.id), [linked])
+        repository.persistWorkoutSnapshot()
+
+        let resumed = DemoRepository(workoutPersistenceStore: persistence)
+        XCTAssertEqual(resumed.activeWorkout?.exercises.first { $0.id == exercise.id }?.sourcePrescriptionID, linked)
+        XCTAssertEqual(resumed.workoutSetLogs.filter { $0.workoutID == workout.id && $0.prescriptionID == exercise.id }.map(\.id), draftSets.map(\.id))
+        for var set in draftSets {
+            set.weight = 100
+            set.reps = 8
+            set.rpe = 8
+            set.isComplete = true
+            resumed.updateWorkoutSetLog(set)
+        }
+        let completed = try XCTUnwrap(resumed.finishActiveWorkout(effort: 3, notes: ""))
+        XCTAssertEqual(completed.exercises.first { $0.id == exercise.id }?.sourcePrescriptionID, linked)
+        resumed.persistWorkoutSnapshot()
+
+        let reloaded = DemoRepository(workoutPersistenceStore: persistence)
+        let presentation = ProgramWeekPresentation(
+            sessions: [session],
+            prescriptions: reloaded.workoutPrescriptions.filter { $0.sessionID == session.id },
+            workoutSetLogs: reloaded.workoutSetLogs,
+            completedWorkouts: reloaded.completedWorkouts.filter { $0.id == completed.id },
+            catalog: MockData.trainingExerciseLibrary
+        )
+        XCTAssertTrue(presentation.completedPrescriptionIDs.contains(linked))
+        XCTAssertEqual(presentation.rirSummary?.target, 2)
+        XCTAssertEqual(presentation.rirSummary?.estimated, 2)
+        XCTAssertEqual(presentation.rirSummary?.setCount, draftSets.count)
+    }
+
+    @MainActor
     func testProgramCurrentWeekCacheInvalidatesWithProgramChanges() throws {
         let repository = makePlannedRepository()
         let store = ProgramStore(repository: repository)
@@ -5741,6 +6732,90 @@ final class RankingCalculatorTests: XCTestCase {
         repository.workoutWeeks.append(earlierWeek)
 
         XCTAssertEqual(store.currentWeek(planID: plan.id)?.id, earlierWeek.id)
+    }
+
+    @MainActor
+    func testDuplicatingFlexiblePlanRemapsQueueAndPreservesSubstitutions() throws {
+        let persistence = InMemoryWorkoutPersistenceStore()
+        let repository = makePlannedRepository(workoutPersistenceStore: persistence)
+        let store = ProgramStore(repository: repository)
+        let source = try XCTUnwrap(store.plans.first)
+        let weeks = store.weeks(planID: source.id)
+        let sessions = Array(weeks.flatMap { store.sessions(week: $0) }.prefix(3).reversed())
+        XCTAssertEqual(sessions.count, 3)
+        let selectedSession = try XCTUnwrap(sessions.first)
+        var prescription = try XCTUnwrap(store.prescriptions(session: selectedSession).first)
+        prescription.substitutionExerciseIDs = ["barbell_bench_press"]
+        repository.updateWorkoutPrescription(prescription)
+        XCTAssertTrue(store.setQueue(planID: source.id, enabled: true, sessionIDs: sessions.map(\.id), allowsAnyOrder: true))
+
+        let copy = try XCTUnwrap(store.duplicatePlan(id: source.id))
+        repository.persistWorkoutSnapshot()
+        let restoredStore = ProgramStore(repository: DemoRepository(workoutPersistenceStore: persistence))
+        let restoredCopy = try XCTUnwrap(restoredStore.plan(id: copy.id))
+        let copiedQueue = restoredStore.queuedSessions(planID: copy.id)
+        XCTAssertEqual(restoredCopy.scheduleMode, .flexible)
+        XCTAssertFalse(restoredCopy.isActive)
+        XCTAssertEqual(restoredStore.queuedSessions(planID: source.id).map(\.id), sessions.map(\.id))
+        XCTAssertEqual(copiedQueue.map(\.name), sessions.map(\.name))
+        XCTAssertEqual(copiedQueue.map(\.order), sessions.map(\.order))
+        XCTAssertTrue(Set(copiedQueue.map(\.id)).isDisjoint(with: sessions.map(\.id)))
+        let copiedSlot = try XCTUnwrap(restoredStore.prescriptions(session: XCTUnwrap(copiedQueue.first)).first { $0.order == prescription.order })
+        XCTAssertEqual(copiedSlot.substitutionExerciseIDs, prescription.substitutionExerciseIDs)
+
+        let sourceWeek = try XCTUnwrap(weeks.first { $0.id == selectedSession.weekID })
+        let clonedWeek = store.cloneWeek(sourceWeek)
+        let clonedSession = try XCTUnwrap(store.sessions(week: clonedWeek).first { $0.order == selectedSession.order })
+        XCTAssertEqual(store.prescriptions(session: clonedSession).first { $0.order == prescription.order }?.substitutionExerciseIDs,
+                       prescription.substitutionExerciseIDs)
+    }
+
+    @MainActor
+    func testCloningWeekAndDuplicatingWorkoutPreserveFlexibleSchedule() throws {
+        let state = makePlannedAppState()
+        XCTAssertTrue(state.setSelectedPlanScheduleMode(.flexible))
+        let originalQueue = state.selectedPlanQueuedSessions.map(\.id)
+        let week = try XCTUnwrap(state.selectedPlanWeeks.first)
+        let clonedWeek = state.cloneWeek(week)
+        let clonedSessions = state.sessions(for: clonedWeek)
+        XCTAssertFalse(clonedSessions.isEmpty)
+        XCTAssertEqual(state.selectedPlanScheduleMode, .flexible)
+        XCTAssertEqual(state.selectedPlanQueuedSessions.map(\.id), originalQueue + clonedSessions.map(\.id))
+
+        let source = try XCTUnwrap(clonedSessions.first)
+        let days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+        let freeDay = try XCTUnwrap(days.first { day in
+            !clonedSessions.contains { $0.day.caseInsensitiveCompare(day) == .orderedSame }
+        })
+        XCTAssertTrue(state.duplicateWorkoutSession(source, day: freeDay))
+        let duplicated = try XCTUnwrap(state.sessions(for: clonedWeek).first { $0.day == freeDay })
+        XCTAssertEqual(state.selectedPlanScheduleMode, .flexible)
+        XCTAssertEqual(state.selectedPlanQueuedSessions.map(\.id), originalQueue + clonedSessions.map(\.id) + [duplicated.id])
+    }
+
+    @MainActor
+    func testAppendingPlanExercisesAfterRemovalKeepsDistinctOrderOnReload() throws {
+        let persistence = InMemoryWorkoutPersistenceStore()
+        let repository = makePlannedRepository(workoutPersistenceStore: persistence)
+        let store = ProgramStore(repository: repository)
+        let plan = try XCTUnwrap(store.plans.first)
+        let week = store.addWeek(planID: plan.id)
+        let session = store.addSession(to: week, day: "Monday", name: "Order")
+        let exercises = Array(MockData.trainingExerciseLibrary.prefix(6))
+        XCTAssertEqual(exercises.count, 6)
+        store.addExercises(Array(exercises.prefix(3)), to: session)
+        let middle = try XCTUnwrap(store.prescriptions(session: session).first { $0.order == 1 })
+        store.deletePrescription(middle)
+
+        let single = store.addExercise(exercises[3], to: session, sets: 2, reps: "8", restSeconds: 60)
+        XCTAssertEqual(single.order, 3)
+        store.addExercises(Array(exercises.suffix(2)), to: session)
+        repository.persistWorkoutSnapshot()
+
+        let restoredStore = ProgramStore(repository: DemoRepository(workoutPersistenceStore: persistence))
+        let ordered = restoredStore.prescriptions(session: session)
+        XCTAssertEqual(ordered.map(\.order), [0, 2, 3, 4, 5])
+        XCTAssertEqual(ordered.map(\.exerciseID), [0, 2, 3, 4, 5].map { exercises[$0].id })
     }
 
     @MainActor
@@ -6174,6 +7249,33 @@ final class RankingCalculatorTests: XCTestCase {
     }
 
     @MainActor
+    func testDemoLeaderboardRefreshPreservesUnmarkedLiftsWithoutDuplicates() {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        repository.seedDemoLeaderboardDataIfNeeded()
+        let currentMarker = "[demo:leaderboard-100-v3]"
+        var unmarkedLift = repository.lifts[0]
+        unmarkedLift.id = UUID()
+        unmarkedLift.caption = "Logged independently of the demo seed"
+        repository.lifts.append(unmarkedLift)
+        let originalIDs = Set(repository.lifts.map(\.id))
+        let unmarkedIDs = Set(repository.lifts.filter { !$0.caption.contains("[demo:leaderboard-") }.map(\.id))
+        for index in repository.lifts.indices where repository.lifts[index].caption == currentMarker {
+            let isBaseline = repository.lifts[index].id.uuidString.hasPrefix("D1100000")
+            repository.lifts[index].caption = isBaseline ? "[demo:leaderboard-history-v2]" : "[demo:leaderboard-100-v2]"
+        }
+        repository.seedDemoLeaderboardDataIfNeeded()
+        XCTAssertEqual(Set(repository.lifts.map(\.id)), originalIDs)
+        XCTAssertTrue(unmarkedIDs.isSubset(of: Set(repository.lifts.map(\.id))))
+        let reseededLifts = repository.lifts.filter { $0.caption == currentMarker }
+        XCTAssertEqual(reseededLifts.filter { $0.id.uuidString.hasPrefix("D1000000") }.count, 100)
+        XCTAssertEqual(reseededLifts.filter { $0.id.uuidString.hasPrefix("D1100000") }.count, 100)
+        XCTAssertEqual(repository.lifts.count, originalIDs.count)
+        XCTAssertFalse(repository.profiles.contains { $0.displayName.hasPrefix("Demo Lifter") })
+        repository.seedDemoLeaderboardDataIfNeeded()
+        XCTAssertEqual(repository.lifts.count, originalIDs.count)
+    }
+
+    @MainActor
     func testDemoStrengthHistoryPopulatesAllTrendStatesWithoutDuplicates() throws {
         let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
         let reference = Date(timeIntervalSince1970: 1_900_400_000)
@@ -6188,19 +7290,26 @@ final class RankingCalculatorTests: XCTestCase {
         XCTAssertEqual(trends["dumbbell_hammer_curl"], .improving)
         XCTAssertEqual(trends["dumbbell_front_squat"], .insufficient)
         XCTAssertTrue(originalIDs.isSubset(of: Set(repository.completedWorkouts.map(\.id))))
-        XCTAssertEqual(repository.completedWorkouts.count, originalIDs.count + 12)
-        for (id, direction) in [("barbell_bench_press", 1.0), ("dumbbell_bent_over_row", 1.0), ("dumbbell_romanian_deadlift", -1.0)] {
-            let points = store.recentExerciseTrend(for: id, referenceDate: reference)
-            XCTAssertEqual(points.count, 2)
+        XCTAssertEqual(repository.completedWorkouts.count, originalIDs.count + 24)
+        for (id, direction) in [("barbell_bench_press", 1.0), ("dumbbell_romanian_deadlift", -1.0)] {
+            let points = store.recentExerciseTrend(for: id, referenceDate: reference, days: 90)
+            XCTAssertGreaterThanOrEqual(points.count, 12)
             let previous = ExerciseProgressSeries.estimatedOneRepMax(try XCTUnwrap(points.first))
             let latest = ExerciseProgressSeries.estimatedOneRepMax(try XCTUnwrap(points.last))
             XCTAssertGreaterThan((latest - previous) * direction, 0)
+        }
+        let benchHistory = store.recentExerciseTrend(for: "barbell_bench_press", referenceDate: reference, days: 90)
+        XCTAssertGreaterThan(benchHistory.count, 20)
+        for (previous, next) in zip(benchHistory, benchHistory.dropFirst()) {
+            let earlier = ExerciseProgressSeries.estimatedOneRepMax(previous)
+            let later = ExerciseProgressSeries.estimatedOneRepMax(next)
+            XCTAssertLessThan(abs(later / earlier - 1), 0.05, "Seeded histories must agree on bench loads and units")
         }
         let seededIDs = Set(repository.completedWorkouts.map(\.id))
         repository.seedDemoStrengthTrendsIfNeeded(referenceDate: reference)
         XCTAssertEqual(Set(repository.completedWorkouts.map(\.id)), seededIDs)
         repository.seedDemoStrengthTrendsIfNeeded(referenceDate: reference.addingTimeInterval(86_400))
-        XCTAssertEqual(repository.completedWorkouts.count, originalIDs.count + 12)
+        XCTAssertEqual(repository.completedWorkouts.count, originalIDs.count + 24)
         XCTAssertTrue(originalIDs.isSubset(of: Set(repository.completedWorkouts.map(\.id))))
     }
 
@@ -6467,6 +7576,60 @@ final class RankingCalculatorTests: XCTestCase {
             store.recoverySummaries(referenceDate: referenceDate).first { $0.muscle == .chest }?.setCount,
             3
         )
+    }
+
+    @MainActor
+    func testPlannedMuscleWorkloadCreditsMatchingPrimarySetsOnly() throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        let calendar = Calendar(identifier: .gregorian)
+        let date = Date(timeIntervalSince1970: 1_760_000_000)
+        let interval = try XCTUnwrap(calendar.dateInterval(of: .weekOfYear, for: date))
+        let weekID = UUID()
+        let session = WorkoutSession(id: UUID(), weekID: weekID, day: "Monday", name: "Upper", order: 0, notes: "")
+        var rest = session
+        rest.id = UUID()
+        rest.outcome = .rest
+        let profile = ExerciseMuscleProfile(primary: [.chest, .chest], secondary: [.triceps], orientation: .front)
+        let press = WorkoutExercisePrescription(
+            id: UUID(), sessionID: session.id, exerciseID: "barbell_bench_press", exerciseName: "Bench Press",
+            bodyPart: "Chest", equipment: "Barbell", sets: 3, reps: "5", restSeconds: 120, order: 0, notes: "",
+            muscleProfile: profile
+        )
+        var restPress = press
+        restPress.id = UUID()
+        restPress.sessionID = rest.id
+        repository.workoutPrescriptions = [press, restPress]
+        var workout = makeCompletedWorkout(completedAt: date)
+        workout.sourceSessionID = session.id
+        workout.exercises[0].sourcePrescriptionID = press.id
+        workout.exercises[0].muscleProfile = profile
+        var warmup = workout.sets[0]
+        warmup.id = UUID()
+        warmup.setNumber = 2
+        warmup.isWarmup = true
+        var incomplete = workout.sets[0]
+        incomplete.id = UUID()
+        incomplete.setNumber = 3
+        incomplete.isComplete = false
+        workout.sets += [warmup, incomplete]
+        var repeated = workout
+        repeated.id = UUID()
+        var freestyle = workout
+        freestyle.id = UUID()
+        freestyle.sourceSessionID = nil
+        freestyle.sets[2].isComplete = true
+        repository.completedWorkouts = [workout, repeated, freestyle]
+
+        let store = TrainingProgressStore(repository: repository, calendar: calendar)
+        let workload = store.plannedMuscleWorkload(for: [session, rest], in: interval)
+        XCTAssertEqual(workload[.chest]?.plannedSets, 3)
+        XCTAssertEqual(workload[.chest]?.completedSets, 1)
+        XCTAssertEqual(workload[.chest]?.trainingDays.count, 1)
+        XCTAssertNil(workload[.triceps])
+
+        workout.exercises[0].muscleProfile = ExerciseMuscleProfile(primary: [.frontDelts], secondary: [.chest], orientation: .front)
+        repository.completedWorkouts = [workout, freestyle]
+        XCTAssertEqual(store.plannedMuscleWorkload(for: [session], in: interval)[.chest]?.completedSets, 0)
     }
 
     @MainActor
@@ -6768,7 +7931,7 @@ final class RankingCalculatorTests: XCTestCase {
         ))
 
         let summary = try XCTUnwrap(store.summary())
-        XCTAssertEqual(summary.completedExercises, 0)
+        XCTAssertEqual(summary.completedExercises, 1)
         XCTAssertEqual(summary.totalSets, 1)
         XCTAssertEqual(summary.totalVolume, 1_125, accuracy: 0.001)
         XCTAssertEqual(summary.bestSet?.id, logs[0].id)
@@ -6883,6 +8046,37 @@ final class RankingCalculatorTests: XCTestCase {
         XCTAssertEqual(saved.weight, 225)
         XCTAssertEqual(saved.reps, 5)
         XCTAssertTrue(saved.isComplete)
+    }
+
+    @MainActor
+    func testSetCompletionAndUndoSurviveImmediateRepositoryRelaunch() throws {
+        let persistence = InMemoryWorkoutPersistenceStore()
+        let repository = DemoRepository(workoutPersistenceStore: persistence)
+        let store = ActiveWorkoutStore(repository: repository)
+        _ = try XCTUnwrap(store.startFreestyle(name: "Completion durability", gymID: nil, bodyweight: 200, unit: .pounds))
+        let bench = try XCTUnwrap(MockData.trainingExerciseLibrary.first { $0.id == "barbell_bench_press" })
+        store.addExercises([bench])
+        var log = try XCTUnwrap(repository.workoutSetLogs.first { $0.workoutID == store.workout?.id })
+        log.weight = 41.25
+        log.reps = 7
+        store.updateSet(log)
+        repository.persistWorkoutSnapshot()
+
+        _ = store.applySetCompletion(log, isComplete: true, source: .manual)
+        let restored = DemoRepository(workoutPersistenceStore: persistence)
+        let completed = try XCTUnwrap(restored.workoutSetLogs.first { $0.id == log.id })
+        XCTAssertTrue(completed.isComplete)
+        XCTAssertEqual(completed.completionSource, .manual)
+        XCTAssertEqual(completed.weight, 41.25)
+        XCTAssertEqual(completed.reps, 7)
+
+        _ = ActiveWorkoutStore(repository: restored).applySetCompletion(completed, isComplete: false, source: .manual)
+        let reopened = DemoRepository(workoutPersistenceStore: persistence)
+        let undone = try XCTUnwrap(reopened.workoutSetLogs.first { $0.id == log.id })
+        XCTAssertFalse(undone.isComplete)
+        XCTAssertNil(undone.completionSource)
+        XCTAssertEqual(undone.weight, 41.25)
+        XCTAssertEqual(undone.reps, 7)
     }
 
     @MainActor
@@ -7102,8 +8296,9 @@ final class RankingCalculatorTests: XCTestCase {
     @MainActor
     func testPastCalendarWorkoutIsSavedOnSelectedDateWithRealElapsedDuration() throws {
         let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
-        let startedAt = Date.now
-        let targetDate = Calendar.current.startOfDay(for: Calendar.current.date(byAdding: .day, value: -7, to: startedAt)!)
+        let calendar = Calendar.current
+        let startedAt = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 23, minute: 45)))
+        let targetDate = calendar.startOfDay(for: try XCTUnwrap(calendar.date(byAdding: .day, value: -7, to: startedAt)))
         let workout = try XCTUnwrap(repository.startFreestyleWorkout(
             gymID: nil,
             bodyweight: nil,
@@ -7117,14 +8312,18 @@ final class RankingCalculatorTests: XCTestCase {
         set.weight = 185
         set.reps = 5
         set.isComplete = true
+        set.performedAt = startedAt
         repository.updateWorkoutSetLog(set)
 
         let completedAt = startedAt.addingTimeInterval(1_800)
         let completed = try XCTUnwrap(repository.finishActiveWorkout(effort: 3, notes: "", at: completedAt))
 
-        XCTAssertTrue(Calendar.current.isDate(completed.completedAt, inSameDayAs: targetDate))
+        XCTAssertTrue(calendar.isDate(completed.startedAt, inSameDayAs: targetDate))
+        XCTAssertTrue(calendar.isDate(completed.completedAt, inSameDayAs: targetDate))
         XCTAssertEqual(completed.duration, 1_800, accuracy: 1)
-        XCTAssertTrue(Calendar.current.isDate(completed.sets[0].performedAt, inSameDayAs: targetDate))
+        let recordedSet = try XCTUnwrap(completed.sets.first { $0.id == set.id })
+        XCTAssertTrue(calendar.isDate(recordedSet.performedAt, inSameDayAs: targetDate))
+        XCTAssertEqual(recordedSet.performedAt, completed.startedAt)
         XCTAssertEqual(completed.dayLabel, targetDate.formatted(.dateTime.weekday(.wide)))
     }
 
@@ -7314,15 +8513,35 @@ final class RankingCalculatorTests: XCTestCase {
             NotificationItem(id: secondID, title: "Second", message: "", kind: "Test", createdAt: .now, isRead: false)
         ]
 
-        store.markRead(firstID)
-        for _ in 0..<3 { await Task.yield() }
+        await store.markRead(firstID, generation: store.readyGeneration)
         let revisionBeforeMarkAll = repository.notificationsRevision
-        store.markAllRead()
-        for _ in 0..<3 { await Task.yield() }
+        await store.markAllRead(generation: store.readyGeneration)
 
         XCTAssertEqual(repository.notificationsRevision, revisionBeforeMarkAll + 1)
         XCTAssertEqual(service.markedIDs, [firstID, secondID])
         XCTAssertTrue(repository.notifications.allSatisfy(\.isRead))
+    }
+
+    @MainActor
+    func testNotificationReadFailureKeepsUnacknowledgedRowsUnreadForRetry() async {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        let service = RecordingNotificationService()
+        let store = NotificationStore(repository: repository, notificationService: service)
+        let items = (1...3).map { index in
+            NotificationItem(id: UUID(), title: "Message \(index)", message: "", kind: "Test", createdAt: .now, isRead: false)
+        }
+        store.replaceNotifications(items)
+        service.failedMarkID = items[1].id
+        await store.markAllRead(generation: store.readyGeneration)
+        XCTAssertEqual(store.notifications.map(\.isRead), [true, false, false])
+        XCTAssertEqual(service.markedIDs, Array(items.prefix(2)).map(\.id))
+        XCTAssertNotNil(store.markReadError)
+
+        service.failedMarkID = nil
+        await store.markAllRead(generation: store.readyGeneration)
+        XCTAssertTrue(store.notifications.allSatisfy(\.isRead))
+        XCTAssertEqual(Array(service.markedIDs.suffix(2)), Array(items.suffix(2)).map(\.id))
+        XCTAssertNil(store.markReadError)
     }
 
     @MainActor
@@ -7457,6 +8676,40 @@ final class RankingCalculatorTests: XCTestCase {
         XCTAssertTrue(candidates.contains { $0.rankingExerciseID == "deadlift" && $0.repetitions == 3 })
         XCTAssertFalse(candidates.contains { $0.exerciseName == machine.name })
         XCTAssertEqual(candidates.first(where: { $0.rankingExerciseID == "bench" })?.normalizedKilograms ?? 0, 500, accuracy: 0.001)
+    }
+
+    func testWebSetPrivacySurvivesNotesEditAndPrivateSetsCannotBecomeSharedPRs() throws {
+        var workout = makeCompletedWorkout(completedAt: .now)
+        var privateSet = workout.sets[0]
+        privateSet.id = UUID()
+        privateSet.weight = 315
+        privateSet.isPrivate = true
+        workout.sets[0].isPrivate = false
+        var legacy = workout.sets[0]
+        legacy.id = UUID()
+        legacy.isPrivate = nil
+        legacy.weight = 100
+        workout.sets += [privateSet, legacy]
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        var edited = try decoder.decode(CompletedWorkout.self, from: encoder.encode(workout))
+        edited.notes = "Unrelated edit"
+        let data = try encoder.encode(edited)
+        let saved = try decoder.decode(CompletedWorkout.self, from: data)
+        XCTAssertEqual(saved.sets, workout.sets)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let sets = try XCTUnwrap(json["sets"] as? [[String: Any]])
+        XCTAssertEqual(sets[0]["isPrivate"] as? Bool, false)
+        XCTAssertEqual(sets[1]["isPrivate"] as? Bool, true)
+        XCTAssertNil(sets[2]["isPrivate"])
+        var invalid = sets[1]
+        invalid["isPrivate"] = "false"
+        XCTAssertThrowsError(try decoder.decode(WorkoutSetLog.self, from: JSONSerialization.data(withJSONObject: invalid)))
+        let candidates = WorkoutPRDetector.candidates(
+            workoutID: saved.id, exercises: saved.exercises, sets: saved.sets,
+            existingLifts: [], completedWorkouts: [], excludingCompletedWorkoutID: saved.id
+        )
+        XCTAssertEqual(candidates.map(\.setID), [workout.sets[0].id])
     }
 
     func testWorkoutPRDetectorChoosesBestSetAndExcludesCurrentWorkoutFromHistory() throws {
@@ -8012,7 +9265,7 @@ final class RankingCalculatorTests: XCTestCase {
         let template = try XCTUnwrap(WorkoutProgramCatalog.template(id: "adaptive_strength_3d_12"))
         let prescription = try XCTUnwrap(repository.programPrescription(
             template.sessions[0].exercises[0], sessionID: UUID(), order: 0,
-            templateID: template.id, sessionIndex: 0, exerciseIndex: 0, week: 1,
+            templateID: template.id, templateVersion: template.version, sessionIndex: 0, exerciseIndex: 0, week: 1,
             method: .adaptive, trainingMaxKilograms: [:]
         ))
         var exercise = repository.exerciseSnapshot(prescription)
@@ -8093,9 +9346,6 @@ final class RankingCalculatorTests: XCTestCase {
             repository.updateWorkoutSetLog(log)
         }
         let completed = try XCTUnwrap(repository.finishActiveWorkout(effort: 3, notes: "", at: start.addingTimeInterval(3600)))
-        XCTAssertEqual(ProgramStore(repository: repository).nextPrescription(after: completed, exercise: exercise,
-            completedWorkouts: repository.completedWorkouts)?.targetLoadKilograms, 101,
-            "The saved recap must use the plan's next matching prescription")
         XCTAssertEqual(repository.resolvedWorkoutPrescriptions(sessionID: nextSession.id).first?.targetLoadKilograms, 101)
         let nextWeek = try XCTUnwrap(repository.workoutWeeks.first { $0.id == nextSession.weekID })
         let presentation = ProgramStore(repository: repository).weekPresentation(
@@ -8156,7 +9406,7 @@ final class RankingCalculatorTests: XCTestCase {
         let template = try XCTUnwrap(WorkoutProgramCatalog.template(id: "beginner_linear_strength_12"))
         let prescription = try XCTUnwrap(repository.programPrescription(
             template.sessions[0].exercises[0], sessionID: UUID(), order: 0,
-            templateID: template.id, sessionIndex: 0, exerciseIndex: 0, week: 1,
+            templateID: template.id, templateVersion: template.version, sessionIndex: 0, exerciseIndex: 0, week: 1,
             method: .linear, trainingMaxKilograms: [:]
         ))
         let exercise = repository.exerciseSnapshot(prescription)
@@ -8224,7 +9474,7 @@ final class RankingCalculatorTests: XCTestCase {
             let template = try XCTUnwrap(WorkoutProgramCatalog.template(id: id))
             for prescription in template.sessions.flatMap(\.exercises) {
                 let exercise = try XCTUnwrap(MockData.trainingExerciseLibrary.first { $0.id == prescription.exerciseID })
-                XCTAssertEqual(exercise.equipment, equipment, exercise.name)
+                XCTAssertEqual(exercise.equipmentGroup, equipment, exercise.name)
             }
         }
         let express = try XCTUnwrap(WorkoutProgramCatalog.template(id: "thirty_minute_full_body_12"))
@@ -8255,9 +9505,29 @@ final class RankingCalculatorTests: XCTestCase {
             )
         } + [Gym(id: UUID(), name: "Alpha Miami", city: "Miami", state: "FL", memberCount: 0, verifiedLiftCount: 0)]
 
-        let matches = OnboardingView.gymsMatchingLocation(gyms, city: "miami", region: "FLORIDA")
-        XCTAssertEqual(matches.map(\.name), ["Alpha Miami", "Gym 997"])
-        XCTAssertEqual(OnboardingView.gymsMatchingLocation(gyms, city: "Miami", region: "FL").map(\.name), matches.map(\.name))
+        let imported = gyms + [
+            Gym(id: UUID(), name: "Imported Miami", city: "Miami", state: "FL", memberCount: 0, verifiedLiftCount: 0),
+            Gym(id: UUID(), name: "Wrong state", city: "Miami", state: "NY", memberCount: 0, verifiedLiftCount: 0)
+        ]
+        let matches = OnboardingView.gymsMatchingLocation(imported, countryCode: "US", city: "miami", region: "FLORIDA")
+        XCTAssertEqual(matches.map(\.name), ["Alpha Miami", "Gym 997", "Imported Miami"])
+    }
+
+    func testOnboardingMatchesGymWhenCanonicalCityUsesDiacritics() {
+        let gym = Gym(id: UUID(), name: "Anytime Fitness", city: "Ghaziabad", state: "Uttar Pradesh", memberCount: 0, verifiedLiftCount: 0, countryCode: "IN")
+        XCTAssertEqual(OnboardingView.gymsMatchingLocation([gym], countryCode: "IN", city: "Ghāziābād", region: "Uttar Pradesh"), [gym])
+    }
+
+    func testOnboardingIncludesDirectoryCitiesOnlyWithinSelectedCountryAndRegion() {
+        let region = LaunchRegion(name: "São Paulo", cities: ["São Paulo"])
+        let gym = Gym(id: UUID(), name: "Smart Fit", city: "Campinas", state: region.name, memberCount: 0, verifiedLiftCount: 0, countryCode: "BR")
+        var other = gym
+        other.countryCode = "MX"
+        let gyms = [other, gym, gym]
+        XCTAssertEqual(LaunchLocationCatalog.cityNames(in: region, countryCode: "BR", gyms: gyms), ["São Paulo", "Campinas"])
+        XCTAssertEqual(LaunchLocationCatalog.cityNames(in: region, countryCode: "BR", gyms: [other]), ["São Paulo"])
+        XCTAssertEqual(OnboardingView.gymsMatchingLocation([other, gym], countryCode: "BR", city: "Campinas", region: region.name), [gym])
+        XCTAssertEqual(LaunchLocationCatalog.regionName("IN", countryCode: "BR"), "IN")
     }
 
     func testBundledExercisesHaveDetailedMuscleProfiles() {
@@ -8714,6 +9984,123 @@ final class RankingCalculatorTests: XCTestCase {
     }
 
     @MainActor
+    func testQueuedProgramsAdvanceBySessionOutcomeAndHistory() throws {
+        let persistence = InMemoryWorkoutPersistenceStore()
+        let repository = makePlannedRepository(workoutPersistenceStore: persistence)
+        let start = try XCTUnwrap(Calendar.current.date(byAdding: .day, value: -14, to: .now))
+        let template = try XCTUnwrap(WorkoutProgramCatalog.templates.first)
+        let plan = repository.startWorkoutProgram(
+            template: template, startDate: start, scheduledWeekdays: template.sessions.map(\.dayIndex),
+            method: .fixed, preferredUnit: .pounds, trainingMaxKilograms: [:]
+        )
+        let programStore = ProgramStore(repository: repository)
+        let weeks = programStore.weeks(planID: plan.id)
+        let firstWeek = try XCTUnwrap(weeks.first)
+        let weekTwo = try XCTUnwrap(weeks.dropFirst().first)
+        let firstWeekSessions = programStore.sessions(week: firstWeek)
+        let first = try XCTUnwrap(firstWeekSessions.first)
+        let secondWeekSession = try XCTUnwrap(programStore.sessions(week: weekTwo).first)
+
+        XCTAssertEqual(programStore.currentWeek(planID: plan.id)?.weekNumber, 3)
+        let order = [secondWeekSession.id, first.id]
+        XCTAssertTrue(programStore.setQueue(planID: plan.id, enabled: true, sessionIDs: order))
+        XCTAssertEqual(programStore.currentWeek(planID: plan.id)?.id, weekTwo.id)
+
+        let original = try XCTUnwrap(programStore.prescriptions(session: first).first)
+        XCTAssertTrue(repository.changeWorkoutProgramProgression(planID: plan.id, method: .rirRepRange, trainingMaxKilograms: [:]))
+        XCTAssertNil(original.targetRIR)
+        XCTAssertNotNil(programStore.prescriptions(session: first).first { $0.id == original.id }?.targetRIR)
+
+        var completed = makeCompletedWorkout(completedAt: .now)
+        completed.sourcePlanID = plan.id
+        completed.sourceSessionID = secondWeekSession.id
+        repository.completedWorkouts.append(completed)
+        XCTAssertEqual(programStore.currentWeek(planID: plan.id)?.id, firstWeek.id)
+
+        XCTAssertTrue(programStore.setQueue(planID: plan.id, enabled: true, sessionIDs: order, allowsAnyOrder: true))
+        for session in firstWeekSessions.dropFirst() {
+            repository.setWorkoutSessionOutcome(session, outcome: .rest)
+        }
+        XCTAssertEqual(programStore.currentWeek(planID: plan.id)?.id, firstWeek.id)
+        repository.setWorkoutSessionOutcome(first, outcome: .skipped)
+        let expectedWeek = programStore.sessions(week: weekTwo).count > 1 ? weekTwo : weeks[2]
+        XCTAssertEqual(programStore.currentWeek(planID: plan.id)?.id, expectedWeek.id)
+        repository.persistWorkoutSnapshot()
+        let reloadedStore = ProgramStore(repository: DemoRepository(workoutPersistenceStore: persistence))
+        XCTAssertEqual(reloadedStore.currentWeek(planID: plan.id)?.id, expectedWeek.id)
+    }
+
+    @MainActor
+    func testProgressionChangeUpdatesRotatedSlotsAndPreservesEditedAndRecordedWork() throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        let template = try XCTUnwrap(WorkoutProgramCatalog.template(id: "bodybuilding_transformation_intermediate_advanced_12"))
+        let plan = repository.startWorkoutProgram(
+            template: template, startDate: .now, scheduledWeekdays: template.sessions.map(\.dayIndex),
+            method: .fixed, preferredUnit: .pounds, trainingMaxKilograms: [:]
+        )
+        let store = ProgramStore(repository: repository)
+        let weekSix = try XCTUnwrap(store.weeks(planID: plan.id).first { $0.weekNumber == 6 })
+        let weekSeven = try XCTUnwrap(store.weeks(planID: plan.id).first { $0.weekNumber == 7 })
+        let session = try XCTUnwrap(store.sessions(week: weekSix).first)
+        let slots = store.prescriptions(session: session)
+        let baseSlots = template.sessions[session.order].exercises
+        var rotated = try XCTUnwrap(slots.first { baseSlots[$0.order].exerciseID != $0.exerciseID })
+        var edited = try XCTUnwrap(slots.first { $0.id != rotated.id })
+        swap(&rotated.order, &edited.order)
+        repository.updateWorkoutPrescription(rotated)
+        edited.exerciseID = "barbell_bench_press"
+        edited.targetRIR = 1
+        repository.updateWorkoutPrescription(edited)
+        let active = try XCTUnwrap(store.sessions(week: weekSix).dropFirst().first)
+        var movedSession = session
+        movedSession.order = 99
+        repository.updateWorkoutSession(movedSession)
+        let activeBefore = store.prescriptions(session: active)
+        XCTAssertNotNil(repository.startWorkout(session: active, planID: plan.id, gymID: nil, bodyweight: nil, unit: .pounds))
+        let completedSession = try XCTUnwrap(store.sessions(week: weekSeven).first)
+        let completedBefore = store.prescriptions(session: completedSession)
+        var recorded = makeCompletedWorkout(completedAt: .now)
+        recorded.sourcePlanID = plan.id
+        recorded.sourceSessionID = completedSession.id
+        repository.completedWorkouts.append(recorded)
+
+        XCTAssertTrue(repository.changeWorkoutProgramProgression(planID: plan.id, method: .percentage,
+                                                                 trainingMaxKilograms: [rotated.exerciseID: 100]))
+        let updated = try XCTUnwrap(store.prescriptions(session: session).first { $0.id == rotated.id })
+        let percentage = WorkoutProgramCatalog.percentage(for: 6, exerciseID: rotated.exerciseID,
+                                                          templateID: template.id, sessionIndex: session.order)
+        XCTAssertEqual(updated.trainingMaxPercentage, percentage)
+        XCTAssertEqual(updated.targetLoadKilograms, 100 * percentage)
+        XCTAssertEqual(updated.order, rotated.order)
+        XCTAssertEqual(store.prescriptions(session: session).first { $0.id == edited.id }, edited)
+        XCTAssertEqual(store.prescriptions(session: active), activeBefore)
+        XCTAssertEqual(store.prescriptions(session: completedSession), completedBefore)
+    }
+
+    @MainActor
+    func testProgressionChangeResolvesBundledSessionsThatShareAName() throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        let template = try XCTUnwrap(WorkoutProgramCatalog.template(id: "three_month_foundation_shape_12", version: 1))
+        let plan = repository.startWorkoutProgram(
+            template: template, startDate: .now, scheduledWeekdays: template.sessions.map(\.dayIndex),
+            method: .fixed, preferredUnit: .pounds, trainingMaxKilograms: [:]
+        )
+        let store = ProgramStore(repository: repository)
+        let week = try XCTUnwrap(store.weeks(planID: plan.id).first { $0.weekNumber == 6 })
+        let sessions = store.sessions(week: week)
+        let first = try XCTUnwrap(sessions.first { $0.order == 0 })
+        let third = try XCTUnwrap(sessions.first { $0.order == 2 })
+        XCTAssertEqual(first.name, third.name)
+        let kickback = try XCTUnwrap(store.prescriptions(session: third).first { $0.exerciseID == "cable_kickback" })
+
+        XCTAssertTrue(repository.changeWorkoutProgramProgression(planID: plan.id, method: .rirRepRange, trainingMaxKilograms: [:]))
+        let updated = try XCTUnwrap(store.prescriptions(session: third).first { $0.id == kickback.id })
+        XCTAssertEqual(updated.reps, kickback.reps)
+        XCTAssertEqual(updated.sets, kickback.sets)
+        XCTAssertEqual(updated.targetRIR, WorkoutProgramCatalog.rirTarget(for: week.weekNumber))
+    }
+
+    @MainActor
     func testProgressionChangePreservesActiveWeekAndUpdatesFutureWeeks() throws {
         let repository = DemoRepository()
         let template = try XCTUnwrap(WorkoutProgramCatalog.templates.first { $0.id == "beginner_powerlifting_12" })
@@ -8923,6 +10310,19 @@ final class RankingCalculatorTests: XCTestCase {
         )
 
         XCTAssertFalse(workout.automaticRestTimerEnabled)
+        let store = ActiveWorkoutStore(repository: repository)
+        store.setDefaultRestTimerEnabled(true)
+        store.setAdaptiveRestTimerEnabled(true)
+        repository.currentProfile.preferredUnit = .kilograms
+        XCTAssertFalse(try XCTUnwrap(repository.activeWorkout).automaticRestTimerEnabled,
+                       "Defaults must not turn on the active workout's timer")
+        XCTAssertEqual(repository.activeWorkout?.unit, .pounds,
+                       "Changing display preferences must not reinterpret an active workout's weights")
+        XCTAssertTrue(repository.workoutPreferences.defaultRestTimerEnabled)
+        XCTAssertTrue(repository.workoutPreferences.adaptiveRestTimerEnabled == true)
+        XCTAssertFalse(repository.workoutPreferences.automaticallySubmitVideoBackedPRs)
+        XCTAssertNil(repository.workoutPreferences.workoutDayRemindersEnabled)
+        XCTAssertNil(repository.workoutPreferences.missedWorkoutRemindersEnabled)
     }
 
     @MainActor
@@ -9024,8 +10424,8 @@ final class RankingCalculatorTests: XCTestCase {
         XCTAssertEqual(closeGripPress.movementPattern, .horizontalPress)
         let legExtension = try XCTUnwrap(MockData.trainingExerciseLibrary.first { $0.id == "leg_extension" })
         XCTAssertTrue(try XCTUnwrap(legExtension.guidance?.steps).contains { $0.contains("knees") })
-        XCTAssertNil(RepDBExerciseMedia.imageURL(for: "machine_45_back_extension"))
-        XCTAssertNil(RepDBExerciseMedia.imageURL(for: "machine_back_extension"))
+        XCTAssertTrue(RepDBExerciseMedia.imageURLs(for: "machine_45_back_extension").isEmpty)
+        XCTAssertFalse(RepDBExerciseMedia.imageURLs(for: "machine_back_extension").isEmpty)
     }
 
     func testExerciseLibraryHasExplicitTrackingAndRankingEligibility() throws {
@@ -9071,6 +10471,487 @@ final class RankingCalculatorTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(records.bestSessionVolumeKilograms), 500, accuracy: 0.01)
         XCTAssertEqual(try XCTUnwrap(records.bestEstimatedOneRepMaxKilograms), 121, accuracy: 0.01)
         XCTAssertEqual(records.mostRepetitions, 5)
+    }
+
+    @MainActor
+    func testHighRepHistorySelectsHighestVolumeWithoutInventingAnEstimate() throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        var workout = makeExerciseHistoryWorkout(
+            completedAt: .now, unit: .pounds,
+            sets: [(38.8, 12, false, true), (60.5, 12, false, true), (77, 15, false, true),
+                   (500, 5, true, true), (500, 5, false, false)]
+        )
+        // Equivalent units must not change which set wins.
+        workout.sets[2].weight = RankingCalculator.poundsToKilograms(77)
+        workout.sets[2].recordedUnit = .kilograms
+        repository.completedWorkouts = [workout]
+        let store = TrainingProgressStore(repository: repository)
+        let entry = try XCTUnwrap(store.exerciseHistory(for: "barbell_bench_press").first)
+        XCTAssertEqual(try XCTUnwrap(entry.bestWeightKilograms), RankingCalculator.poundsToKilograms(77), accuracy: 0.001)
+        XCTAssertEqual(entry.bestRepetitions, 15)
+        XCTAssertNil(entry.estimatedOneRepMaxKilograms)
+        XCTAssertEqual(try XCTUnwrap(store.exerciseRecords(for: "barbell_bench_press").bestSetVolumeKilograms), RankingCalculator.poundsToKilograms(77) * 15, accuracy: 0.001)
+
+        workout.sets.reverse()
+        repository.completedWorkouts = [workout]
+        XCTAssertEqual(store.exerciseHistory(for: "barbell_bench_press").first?.bestWeightKilograms, entry.bestWeightKilograms)
+        XCTAssertEqual(store.exerciseHistory(for: "barbell_bench_press").first?.bestRepetitions, 15)
+
+        workout.sets.append(contentsOf: makeExerciseHistoryWorkout(
+            completedAt: .now, unit: .kilograms, sets: [(40, 5, false, true)]
+        ).sets.map { original in
+            var set = original
+            set.prescriptionID = workout.exercises[0].id
+            set.workoutID = workout.id
+            return set
+        })
+        repository.completedWorkouts = [workout]
+        let eligible = try XCTUnwrap(store.exerciseHistory(for: "barbell_bench_press").first)
+        XCTAssertEqual(eligible.bestRepetitions, 5)
+        XCTAssertEqual(try XCTUnwrap(eligible.estimatedOneRepMaxKilograms), RankingCalculator.epleyOneRepMax(weight: 40, repetitions: 5), accuracy: 0.001)
+    }
+
+    func testMachineSetupAppliesToWeightedMachinesAndCablesOnly() throws {
+        for id in ["leg_press", "seated_cable_row", "machine_pullover", "cable_pullover"] {
+            let exercise = try XCTUnwrap(MockData.trainingExerciseLibrary.first { $0.id == id })
+            XCTAssertTrue(MachineLoadType.applies(to: exercise.equipment, trackingType: exercise.trackingType), id)
+        }
+        let dumbbell = try XCTUnwrap(MockData.trainingExerciseLibrary.first { $0.id == "dumbbell_pullover" })
+        XCTAssertFalse(MachineLoadType.applies(to: dumbbell.equipment, trackingType: dumbbell.trackingType))
+        XCTAssertFalse(MachineLoadType.applies(to: "Barbell", trackingType: "Weight + Reps"))
+        XCTAssertFalse(MachineLoadType.applies(to: "Machine", trackingType: "Time"))
+        XCTAssertTrue(MachineLoadType.applies(to: "Smith Machine", trackingType: "Weight + Reps"))
+        XCTAssertTrue(MachineLoadType.applies(to: "Machine", trackingType: "Assisted Bodyweight"))
+    }
+
+    @MainActor
+    func testProgressSetupFilterSeparatesDailyPointsComparisonsRecapsAndCache() throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        let now = Date.now
+        let setups: [MachineLoadType?] = [.plateLoaded, .stackLoaded, .other, nil]
+        var workouts: [CompletedWorkout] = []
+        for daysAgo in [2, 1] {
+            var workout = makeExerciseHistoryWorkout(
+                completedAt: now.addingTimeInterval(-Double(daysAgo) * 86_400), unit: .kilograms,
+                sets: [(10, 5, false, true)]
+            )
+            let template = workout.exercises[0]
+            let templateSet = workout.sets[0]
+            workout.exercises = []
+            workout.sets = []
+            for (index, setup) in setups.enumerated() {
+                var exercise = template
+                exercise.id = UUID()
+                exercise.exerciseID = "leg_press"
+                exercise.exerciseName = "Leg Press"
+                exercise.equipment = "Machine"
+                exercise.machineLoadType = setup
+                var set = templateSet
+                set.id = UUID()
+                set.prescriptionID = exercise.id
+                set.weight = Double((index + 1) * 50 + (3 - daysAgo))
+                workout.exercises.append(exercise)
+                workout.sets.append(set)
+            }
+            workouts.append(workout)
+        }
+        let freeWeight = makeExerciseHistoryWorkout(completedAt: now.addingTimeInterval(-86_400), unit: .kilograms, sets: [(80, 5, false, true)])
+        repository.completedWorkouts = workouts + [freeWeight]
+        let store = TrainingProgressStore(repository: repository)
+        let interval = DateInterval(start: now.addingTimeInterval(-3 * 86_400), end: now)
+        // Revisit plate-loaded after the other filters to exercise cache invalidation.
+        for setup in setups + [.plateLoaded] {
+            let filter = ExerciseHistorySetupFilter.setup(setup)
+            let index = try XCTUnwrap(setups.firstIndex { $0 == setup })
+            let expected = [Double((index + 1) * 50 + 1), Double((index + 1) * 50 + 2)]
+            let points = store.exerciseProgressPoints(for: "leg_press", preferredUnit: .kilograms, setupFilter: filter)
+            XCTAssertEqual(points.map(\.weight), expected)
+            XCTAssertEqual(store.recentExerciseTrend(for: "leg_press", referenceDate: now, days: 30, setupFilter: filter).map(\.weight), expected)
+            let performances = store.exercisePerformances(since: interval.start, setupFilter: filter)
+            XCTAssertEqual(performances["leg_press"]?.count, 2)
+            XCTAssertTrue(performances["leg_press", default: []].allSatisfy { $0.exercise.machineLoadType == setup })
+            XCTAssertEqual(performances["barbell_bench_press"]?.count, 1, "Machine filters must not hide free-weight work")
+            let comparison = try XCTUnwrap(performances["leg_press"]?.periodComparison)
+            XCTAssertEqual(comparison.earlier.exercise.machineLoadType, setup)
+            XCTAssertEqual(comparison.latest.exercise.machineLoadType, setup)
+            let recap = try XCTUnwrap(store.recapExerciseTrends(in: interval, setupFilter: filter).first { $0.exercise.id == "leg_press" })
+            XCTAssertEqual(recap.points.map(\.weight), expected)
+            XCTAssertEqual(store.exerciseRecords(for: "leg_press", setupFilter: filter).heaviestWeightKilograms, expected.last)
+        }
+        XCTAssertEqual(repository.completedWorkouts, workouts + [freeWeight])
+    }
+
+    @MainActor
+    func testWorkoutSetupChangesRefreshPreviousSetsWithoutChangingLoggedValues() throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        var history: [CompletedWorkout] = []
+        for (index, setup) in MachineLoadType.allCases.enumerated() {
+            var workout = makeExerciseHistoryWorkout(completedAt: .now.addingTimeInterval(-Double(index + 1) * 86_400), unit: .kilograms, sets: [(Double(50 + index * 10), 8, false, true)])
+            workout.exercises[0].exerciseID = "leg_press"
+            workout.exercises[0].equipment = "Machine"
+            workout.exercises[0].machineLoadType = setup
+            history.append(workout)
+        }
+        repository.completedWorkouts = history
+        let store = ActiveWorkoutStore(repository: repository)
+        _ = try XCTUnwrap(store.startFreestyle(gymID: nil, bodyweight: nil, unit: .kilograms))
+        store.addExercises([try XCTUnwrap(MockData.trainingExerciseLibrary.first { $0.id == "leg_press" })])
+        let exercise = try XCTUnwrap(store.workout?.exercises.first)
+        var log = try XCTUnwrap(store.setLogs(for: exercise).first)
+        log.weight = 75
+        log.reps = 10
+        log.rpe = 8
+        log.isComplete = true
+        store.updateSet(log)
+        let originalSets = store.setLogs(for: exercise)
+        XCTAssertEqual(store.displayState.exercises.first?.machineLoadType, .plateLoaded)
+        XCTAssertEqual(store.previousSetLogsBySetNumber(for: exercise, setNumbers: [1])[1]?.weight, 50)
+        store.setMachineLoadType(for: exercise.id, type: nil)
+        let cleared = try XCTUnwrap(store.workout?.exercises.first)
+        XCTAssertNil(cleared.machineLoadType)
+        XCTAssertTrue(store.previousSetLogsBySetNumber(for: cleared, setNumbers: [1]).isEmpty)
+        XCTAssertEqual(store.setLogs(for: cleared), originalSets)
+        for (index, setup) in MachineLoadType.allCases.enumerated() {
+            store.setMachineLoadType(for: exercise.id, type: setup)
+            let updated = try XCTUnwrap(store.workout?.exercises.first)
+            XCTAssertEqual(updated.machineLoadType, setup)
+            XCTAssertEqual(store.displayState.exercises.first?.machineLoadType, setup)
+            XCTAssertEqual(store.previousSetLogsBySetNumber(for: updated, setNumbers: [1])[1]?.weight, Double(50 + index * 10))
+            XCTAssertEqual(store.setLogs(for: updated), originalSets)
+        }
+        XCTAssertEqual(repository.completedWorkouts, history)
+        repository.persistWorkoutSnapshot()
+        let saved = store.finish(effort: 3, notes: "")
+        XCTAssertEqual(saved?.exercises.first?.machineLoadType, .other)
+        XCTAssertEqual(saved?.sets.first { $0.id == log.id }?.weight, 75)
+    }
+
+    @MainActor
+    func testPreviousSetsExcludeFutureAndCurrentWorkoutAndRefreshWhenBackdatedDayChanges() throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        let now = Date(timeIntervalSince1970: floor(Date.now.timeIntervalSince1970))
+        let calendar = Calendar.current
+        let firstDay = try XCTUnwrap(calendar.date(byAdding: .day, value: -7, to: now))
+        let nextDay = try XCTUnwrap(calendar.date(byAdding: .day, value: 1, to: firstDay))
+        let store = ActiveWorkoutStore(repository: repository, now: { now })
+        let active = try XCTUnwrap(store.startFreestyle(gymID: nil, bodyweight: nil, unit: .kilograms, historyDate: firstDay))
+        let press = try XCTUnwrap(MockData.trainingExerciseLibrary.first { $0.id == "leg_press" })
+        store.addExercises([press])
+        let exercise = try XCTUnwrap(store.workout?.exercises.first)
+        store.setMachineLoadType(for: exercise.id, type: .plateLoaded)
+        let loaded = try XCTUnwrap(store.workout?.exercises.first)
+        var currentSet = try XCTUnwrap(store.setLogs(for: loaded).first)
+        currentSet.weight = 75
+        currentSet.reps = 8
+        store.updateSet(currentSet)
+        let originalSets = store.setLogs(for: loaded)
+
+        func record(offset: TimeInterval, weight: Double) -> CompletedWorkout {
+            var result = makeExerciseHistoryWorkout(completedAt: firstDay.addingTimeInterval(offset), unit: .kilograms,
+                                                    sets: [(weight, 8, false, true)])
+            result.sourcePlanID = UUID()
+            result.exercises[0].exerciseID = press.id
+            result.exercises[0].machineLoadType = .plateLoaded
+            return result
+        }
+        let prior = record(offset: -60, weight: 100)
+        let equal = record(offset: 0, weight: 120)
+        let later = record(offset: 60, weight: 130)
+        var current = record(offset: -1, weight: 180)
+        current.id = active.id
+        current.sets[0].workoutID = active.id
+        repository.completedWorkouts = [later, equal, current, prior]
+        XCTAssertEqual(store.previousSetLogsBySetNumber(for: loaded, setNumbers: [1])[1]?.id, prior.sets[0].id)
+
+        var draft = try XCTUnwrap(repository.activeWorkout)
+        draft.historyDate = calendar.startOfDay(for: nextDay)
+        repository.activeWorkout = draft
+        XCTAssertEqual(store.previousSetLogsBySetNumber(for: loaded, setNumbers: [1])[1]?.id, later.sets[0].id)
+        XCTAssertEqual(store.setLogs(for: loaded), originalSets)
+    }
+
+    @MainActor
+    func testMachineSetupCarriesOnlyFromEarlierWorkingSetsInSamePlanAndClearSurvivesReload() throws {
+        let persistence = InMemoryWorkoutPersistenceStore()
+        let repository = DemoRepository(workoutPersistenceStore: persistence)
+        let calendar = Calendar.current
+        let now = Date(timeIntervalSince1970: floor(Date.now.timeIntervalSince1970))
+        let cutoff = try XCTUnwrap(calendar.date(byAdding: .day, value: -7, to: now))
+        let programStore = ProgramStore(repository: repository)
+        let plan = try XCTUnwrap(programStore.createPlan(name: "Machine training"))
+        let week = try XCTUnwrap(programStore.weeks(planID: plan.id).first)
+        let session = programStore.addSession(to: week, day: "Tuesday", name: "Legs")
+        let press = try XCTUnwrap(MockData.trainingExerciseLibrary.first { $0.id == "leg_press" })
+        programStore.addExercises([press], to: session)
+
+        func prior(at offset: TimeInterval, setup: MachineLoadType, planID: UUID?, warmup: Bool = false) -> CompletedWorkout {
+            var history = makeExerciseHistoryWorkout(
+                completedAt: cutoff.addingTimeInterval(offset), unit: .kilograms, sets: [(80, 8, warmup, true)]
+            )
+            history.sourcePlanID = planID
+            history.exercises[0].exerciseID = press.id
+            history.exercises[0].machineLoadType = setup
+            return history
+        }
+        let usable = prior(at: -300, setup: .plateLoaded, planID: plan.id)
+        repository.completedWorkouts = [
+            prior(at: 60, setup: .stackLoaded, planID: plan.id),
+            prior(at: 0, setup: .stackLoaded, planID: plan.id),
+            prior(at: -60, setup: .stackLoaded, planID: nil),
+            prior(at: -120, setup: .other, planID: UUID()),
+            prior(at: -180, setup: .other, planID: plan.id, warmup: true),
+            usable
+        ]
+        let store = ActiveWorkoutStore(repository: repository, now: { now })
+        let active = try XCTUnwrap(store.startPlanned(session: session, planID: plan.id, gymID: nil,
+                                                      bodyweight: nil, unit: .kilograms, historyDate: cutoff))
+        let exercise = try XCTUnwrap(active.exercises.first)
+        XCTAssertEqual(exercise.machineLoadType, .plateLoaded)
+        XCTAssertEqual(store.lastRecordedMachineSetup(for: press.id)?.date, usable.completedAt)
+
+        store.setMachineLoadType(for: exercise.id, type: nil)
+        repository.persistWorkoutSnapshot()
+        let restored = DemoRepository(workoutPersistenceStore: persistence)
+        let restoredStore = ActiveWorkoutStore(repository: restored, now: { now.addingTimeInterval(1_800) })
+        let reopened = try XCTUnwrap(restoredStore.workout?.exercises.first)
+        XCTAssertEqual(reopened.id, exercise.id)
+        XCTAssertNil(reopened.machineLoadType)
+        var log = try XCTUnwrap(restoredStore.setLogs(for: reopened).first)
+        log.weight = 80
+        log.reps = 8
+        log.isComplete = true
+        restoredStore.updateSet(log)
+        let completed = try XCTUnwrap(restoredStore.finish(effort: 3, notes: ""))
+        let repeated = try XCTUnwrap(restoredStore.repeatWorkout(completed, gymID: nil, bodyweight: nil, unit: .kilograms))
+        XCTAssertNil(repeated.exercises.first?.machineLoadType)
+    }
+
+    @MainActor
+    func testSubstitutionKeepsCompletedSetsAndUsesTheReplacementMachineSetup() throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        let press = try XCTUnwrap(MockData.trainingExerciseLibrary.first { $0.id == "leg_press" })
+        let row = try XCTUnwrap(MockData.trainingExerciseLibrary.first { $0.id == "seated_cable_row" })
+        let now = Date.now
+        var history = makeExerciseHistoryWorkout(completedAt: now.addingTimeInterval(-600), unit: .kilograms,
+                                                 sets: [(70, 8, false, true)])
+        history.exercises[0].exerciseID = row.id
+        history.exercises[0].machineLoadType = .other
+        repository.completedWorkouts = [history]
+        let store = ActiveWorkoutStore(repository: repository, now: { now })
+        _ = try XCTUnwrap(store.startFreestyle(gymID: nil, bodyweight: nil, unit: .kilograms))
+        store.addExercises([press])
+        let exercise = try XCTUnwrap(store.workout?.exercises.first)
+        XCTAssertNil(exercise.machineLoadType)
+        store.setMachineLoadType(for: exercise.id, type: .plateLoaded)
+        let logs = store.setLogs(for: exercise)
+        var completed = try XCTUnwrap(logs.first)
+        completed.weight = 90
+        completed.reps = 8
+        completed.isComplete = true
+        store.updateSet(completed)
+        let originalCompleted = try XCTUnwrap(store.setLogs(for: exercise).first { $0.id == completed.id })
+        var unfinished = try XCTUnwrap(logs.dropFirst().first)
+        unfinished.weight = 95
+        unfinished.reps = 7
+        unfinished.rpe = 9
+        store.updateSet(unfinished)
+
+        let replacement = try XCTUnwrap(store.substituteExercise(exercise, with: row))
+        XCTAssertNotEqual(replacement.id, exercise.id)
+        XCTAssertEqual(replacement.machineLoadType, .other)
+        XCTAssertEqual(store.workout?.exercises.first { $0.id == exercise.id }?.machineLoadType, .plateLoaded)
+        XCTAssertEqual(store.setLogs(for: exercise).first { $0.id == completed.id }, originalCompleted)
+        XCTAssertFalse(repository.workoutSetLogs.contains { $0.id == unfinished.id })
+        let replacementSets = store.setLogs(for: replacement)
+        XCTAssertEqual(replacementSets.count, logs.count - 1)
+        XCTAssertTrue(replacementSets.allSatisfy { !$0.isComplete && $0.weight == nil && $0.reps == nil && $0.rpe == nil })
+    }
+
+    @MainActor
+    func testSetupFilterSeparatesSetsWithinWorkoutAndPreservesRecordLinks() throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        var workout = makeExerciseHistoryWorkout(
+            completedAt: .now, unit: .kilograms, sets: [(80, 5, false, true)]
+        )
+        workout.exercises[0].machineLoadType = .plateLoaded
+        for (setup, weight) in [(MachineLoadType.stackLoaded, 100.0), (.other, 120.0)] {
+            var exercise = workout.exercises[0]
+            exercise.id = UUID()
+            exercise.machineLoadType = setup
+            workout.exercises.append(exercise)
+            var set = workout.sets[0]
+            set.id = UUID()
+            set.prescriptionID = exercise.id
+            set.weight = weight
+            workout.sets.append(set)
+        }
+        var unknown = makeExerciseHistoryWorkout(
+            completedAt: Date().addingTimeInterval(-86_400), unit: .kilograms,
+            sets: [(150, 5, false, true)]
+        )
+        unknown.exercises[0].machineLoadType = nil
+        repository.completedWorkouts = [workout, unknown]
+        let store = TrainingProgressStore(repository: repository)
+        for (filter, expectedWeight, expectedID) in [
+            (ExerciseHistorySetupFilter.setup(.plateLoaded), 80.0, workout.id),
+            (.setup(.stackLoaded), 100.0, workout.id),
+            (.setup(.other), 120.0, workout.id),
+            (.setup(nil), 150.0, unknown.id),
+            (.setup(.plateLoaded), 80.0, workout.id)
+        ] {
+            let history = store.exerciseHistory(for: "barbell_bench_press", setupFilter: filter)
+            XCTAssertEqual(history.count, 1)
+            XCTAssertEqual(history.first?.sets.count, 1)
+            XCTAssertEqual(try XCTUnwrap(history.first?.sessionVolumeKilograms), expectedWeight * 5, accuracy: 0.001)
+            let records = store.exerciseRecords(for: "barbell_bench_press", setupFilter: filter)
+            XCTAssertEqual(records.heaviestWeightKilograms, expectedWeight)
+            XCTAssertEqual(records.estimatedMaxWorkoutID, expectedID)
+            XCTAssertEqual(records.sessionVolumeWorkoutID, expectedID)
+            XCTAssertEqual(records.setVolumeWorkoutID, expectedID)
+            XCTAssertEqual(records.heaviestWeightWorkoutID, expectedID)
+        }
+        XCTAssertEqual(store.exerciseHistory(for: "barbell_bench_press").flatMap(\.sets).count, 4)
+        XCTAssertEqual(store.exerciseRecords(for: "barbell_bench_press").heaviestWeightKilograms, 150)
+        XCTAssertEqual(repository.completedWorkouts, [workout, unknown])
+    }
+
+    @MainActor
+    func testRepeatCopiesLoggedStructureAndConvertsEveryRecordedUnit() throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        var original = makeExerciseHistoryWorkout(completedAt: .now, unit: .pounds,
+            sets: [(45, 10, true, true), (135, 5, false, true), (225, 3, false, true),
+                   (245, 1, false, true), (275, 1, false, true), (315, 1, false, false)])
+        original.exercises[0].targetSets = 3
+        original.exercises[0].machineLoadType = .plateLoaded
+        original.sets[2].recordedUnit = .kilograms
+        original.sets[2].weight = 100
+        var second = makeExerciseHistoryWorkout(completedAt: .now, unit: .pounds,
+            sets: [(90, 12, false, true), (180, 8, false, true)])
+        second.exercises[0].targetSets = 3
+        second.exercises[0].exerciseID = "machine_iso_lateral_shoulder_press"
+        second.exercises[0].order = 1
+        original.exercises.append(second.exercises[0])
+        original.sets += second.sets.map { log in
+            var copy = log
+            copy.workoutID = original.id
+            return copy
+        }
+        let plansBefore = repository.workoutPrescriptions
+        let store = ActiveWorkoutStore(repository: repository)
+        let repeated = try XCTUnwrap(store.repeatWorkout(original, gymID: nil, bodyweight: nil, unit: .kilograms))
+        XCTAssertEqual(repeated.exercises.map(\.targetSets), [3, 3], "Plan references stay separate from copied rows")
+        XCTAssertEqual(store.setLogs(for: repeated.exercises[0]).count, 5)
+        XCTAssertEqual(store.setLogs(for: repeated.exercises[1]).count, 2)
+        XCTAssertEqual(repeated.exercises[0].machineLoadType, .plateLoaded)
+        for (oldExercise, newExercise) in zip(original.exercises, repeated.exercises) {
+            let expected = original.sets.filter { $0.prescriptionID == oldExercise.id && $0.isComplete }.sorted { $0.setNumber < $1.setNumber }
+            for (old, new) in zip(expected, store.setLogs(for: newExercise)) {
+                XCTAssertEqual(try XCTUnwrap(new.weight), MeasurementFormatting.convert(try XCTUnwrap(old.weight), from: old.recordedUnit, to: .kilograms), accuracy: 0.001)
+                XCTAssertEqual(new.reps, old.reps)
+                XCTAssertEqual(new.isWarmup, old.isWarmup)
+                XCTAssertFalse(new.isComplete)
+                XCTAssertNil(new.rpe)
+                XCTAssertNotEqual(new.id, old.id)
+            }
+        }
+        XCTAssertEqual(repository.workoutPrescriptions, plansBefore)
+        XCTAssertTrue(repository.completedWorkouts.isEmpty)
+    }
+
+    @MainActor
+    func testPlanProgressSeparatesMissingTargetsFromExtraSets() throws {
+        let first = WorkoutExercisePrescription(
+            id: UUID(), sessionID: UUID(), exerciseID: "bench", exerciseName: "Bench",
+            bodyPart: "Chest", equipment: "Barbell", sets: 3, reps: "5", restSeconds: 120, order: 0, notes: ""
+        )
+        var second = first
+        second.id = UUID()
+        second.exerciseName = "Shoulder Press"
+        var bench = makeExerciseHistoryWorkout(completedAt: .now, unit: .pounds,
+            sets: [(100, 5, false, true), (100, 5, false, true), (100, 5, false, true), (100, 5, false, true)])
+        bench.exercises[0].sourcePrescriptionID = first.id
+        var shoulder = makeExerciseHistoryWorkout(completedAt: .now, unit: .pounds,
+            sets: [(100, 5, false, true), (100, 5, false, true)])
+        shoulder.exercises[0].sourcePrescriptionID = second.id
+        let progress = WorkoutPlanProgress(prescriptions: [first, second], exercises: bench.exercises + shoulder.exercises, sets: bench.sets + shoulder.sets)
+        XCTAssertEqual(progress.plannedSets, 6)
+        XCTAssertEqual(progress.matchedSets, 5)
+        XCTAssertEqual(progress.extraSets, 1)
+        XCTAssertFalse(progress.isComplete)
+        XCTAssertEqual(progress.unmetTargets, ["Shoulder Press: 2/3 sets"])
+    }
+
+    func testFinishEstimateGainForUnrankedExerciseRequiresPriorBest() {
+        var old = makeCompletedWorkout(completedAt: .now)
+        old.exercises[0].exerciseID = "custom_curl"
+        old.exercises[0].rankingExerciseID = nil
+        old.exercises[0].trackingType = "Weight + Reps"
+        var current = old
+        current.id = UUID()
+        func gains() -> [WorkoutPRDetector.EstimateGain] {
+            WorkoutPRDetector.estimateGains(exercises: current.exercises, sets: current.sets,
+                history: [old], excluding: current.id, catalog: [])
+        }
+        XCTAssertTrue(gains().isEmpty)
+        current.sets[0].weight = 200
+        XCTAssertTrue(gains().isEmpty)
+        current.sets[0].weight = 230
+        XCTAssertEqual(gains().count, 1)
+        current.sets[0].isWarmup = true
+        XCTAssertTrue(gains().isEmpty)
+    }
+
+    func testWorkoutComparisonExplainsSetupAndExerciseChanges() {
+        let previous = makeExerciseHistoryWorkout(completedAt: .now, unit: .kilograms, sets: [(100, 5, false, true)])
+        var current = makeExerciseHistoryWorkout(completedAt: .now, unit: .pounds, sets: [(220.462, 5, false, true)])
+        var comparison = WorkoutComparison(exercises: current.exercises, sets: current.sets, previous: previous, catalog: [])
+        XCTAssertEqual(comparison.matchedCount, 1)
+        XCTAssertEqual(comparison.entries.first?.currentVolumeKilograms ?? 0, comparison.entries.first?.previousVolumeKilograms ?? 1, accuracy: 0.01)
+        current.exercises[0].exerciseID = "substitute"
+        comparison = WorkoutComparison(exercises: current.exercises, sets: current.sets, previous: previous, catalog: [])
+        XCTAssertEqual(comparison.matchedCount, 0)
+        XCTAssertTrue(comparison.entries[0].exclusionReason?.contains("Added or substituted") == true)
+        XCTAssertEqual(comparison.added, [current.exercises[0].exerciseName])
+        XCTAssertEqual(comparison.omitted, [previous.exercises[0].exerciseName])
+        XCTAssertEqual(comparison.previousOnly.count, 1)
+
+        var machinePrevious = previous
+        machinePrevious.exercises[0].equipment = "Machine"
+        machinePrevious.exercises[0].machineLoadType = .plateLoaded
+        current.exercises[0].exerciseID = previous.exercises[0].exerciseID
+        current.exercises[0].equipment = "Machine"
+        current.exercises[0].machineLoadType = nil
+        comparison = WorkoutComparison(exercises: current.exercises, sets: current.sets, previous: machinePrevious, catalog: [])
+        XCTAssertEqual(comparison.matchedCount, 0)
+        XCTAssertTrue(comparison.entries[0].exclusionReason?.contains("not specific enough") == true)
+        current.exercises[0].machineLoadType = .stackLoaded
+        comparison = WorkoutComparison(exercises: current.exercises, sets: current.sets, previous: machinePrevious, catalog: [])
+        XCTAssertTrue(comparison.entries[0].exclusionReason?.contains("different or unrecorded") == true)
+        current.exercises[0].machineLoadType = .plateLoaded
+        comparison = WorkoutComparison(exercises: current.exercises, sets: current.sets, previous: machinePrevious, catalog: [])
+        XCTAssertEqual(comparison.matchedCount, 1)
+        current.exercises[0].trackingType = "Time"
+        comparison = WorkoutComparison(exercises: current.exercises, sets: current.sets, previous: machinePrevious, catalog: [])
+        XCTAssertEqual(comparison.matchedCount, 0)
+    }
+
+    @MainActor
+    func testMachineSuggestionSkipsUnknownAndUnloggedSetups() throws {
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        var known = makeExerciseHistoryWorkout(completedAt: Date(timeIntervalSince1970: 100), unit: .pounds, sets: [(100, 5, false, true)])
+        known.exercises[0].machineLoadType = .plateLoaded
+        let unknown = makeExerciseHistoryWorkout(completedAt: Date(timeIntervalSince1970: 200), unit: .pounds, sets: [(100, 5, false, true)])
+        var unfinished = makeExerciseHistoryWorkout(completedAt: Date(timeIntervalSince1970: 300), unit: .pounds, sets: [(100, 5, false, false)])
+        unfinished.exercises[0].machineLoadType = .stackLoaded
+        repository.completedWorkouts = [unknown, unfinished, known]
+        let suggestion = TrainingProgressStore(repository: repository).exerciseHistory(for: "barbell_bench_press")
+        XCTAssertEqual(suggestion.count, 2)
+        let store = ActiveWorkoutStore(repository: repository)
+        _ = try XCTUnwrap(store.startFreestyle(gymID: nil, bodyweight: nil, unit: .pounds))
+        let result = store.lastRecordedMachineSetup(for: "barbell_bench_press")
+        XCTAssertEqual(result?.type, .plateLoaded)
+        XCTAssertEqual(result?.date, known.completedAt)
+        XCTAssertNil(repository.completedWorkouts[0].exercises[0].machineLoadType)
     }
 
     private func makeExerciseHistoryWorkout(

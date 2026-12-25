@@ -3,6 +3,7 @@ import UIKit
 
 struct WorkoutSetLogRow: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState.Binding var focusedInput: WorkoutSetInputFocus?
     @Binding var completionRequest: UUID?
     @State private var draft: WorkoutSetLog
@@ -15,6 +16,7 @@ struct WorkoutSetLogRow: View {
     @State private var isDeleting = false
     let log: WorkoutSetLog
     let previousLog: WorkoutSetLog?
+    let isNextSet: Bool
     let lastCompletedLog: WorkoutSetLog?
     let trackingKind: ExerciseTrackingKind
     let showsEffortControls: Bool
@@ -29,6 +31,7 @@ struct WorkoutSetLogRow: View {
         log: WorkoutSetLog,
         trackingKind: ExerciseTrackingKind = .weightReps,
         previousLog: WorkoutSetLog? = nil,
+        isNextSet: Bool = false,
         lastCompletedLog: WorkoutSetLog? = nil,
         showsEffortControls: Bool = false,
         focusedInput: FocusState<WorkoutSetInputFocus?>.Binding,
@@ -48,6 +51,7 @@ struct WorkoutSetLogRow: View {
         _lastPersistedDraft = State(initialValue: log)
         self.log = log
         self.previousLog = previousLog
+        self.isNextSet = isNextSet
         self.lastCompletedLog = lastCompletedLog
         self.trackingKind = trackingKind
         self.showsEffortControls = showsEffortControls
@@ -147,12 +151,17 @@ struct WorkoutSetLogRow: View {
             }
         }
         .padding(10)
-        .background(draft.isComplete ? Color.liftGreen.opacity(0.07) : Color.liftCard)
+        .background(
+            draft.isComplete ? Color.liftGreen.opacity(0.08) : (isNextSet ? Color.liftAccentText.opacity(0.07) : Color.clear)
+        )
+        .background(Color.liftCard)
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(draft.isComplete ? Color.liftGreen.opacity(0.35) : Color.liftOverlay, lineWidth: 1)
+                .stroke(draft.isComplete ? Color.liftGreen.opacity(0.35) : (isNextSet ? Color.liftAccentText.opacity(0.60) : Color.liftOverlay), lineWidth: 1)
+                .allowsHitTesting(false)
         }
+        .animation(reduceMotion ? nil : LiftMotion.quick, value: isNextSet)
         .contextMenu {
             if !draft.isComplete, let lastCompletedLog {
                 Button("Copy last set") { useValues(from: lastCompletedLog) }
@@ -277,15 +286,15 @@ struct WorkoutSetLogRow: View {
     private var setNumberBadge: some View {
         Text("\(draft.setNumber)")
             .font(.subheadline.weight(.bold).monospacedDigit())
-            .foregroundStyle(draft.isComplete ? Color.liftOnGreen : Color.liftText)
+            .foregroundStyle(draft.isComplete ? Color.liftOnGreen : (isNextSet ? Color.liftOnAccent : Color.liftText))
             .frame(
                 width: dynamicTypeSize.isAccessibilitySize ? 56 : 34,
                 height: dynamicTypeSize.isAccessibilitySize ? 56 : LiftDesign.minimumTouchTarget
             )
-            .background(draft.isComplete ? Color.liftGreen : Color.liftCardRaised)
+            .background(draft.isComplete ? Color.liftGreen : (isNextSet ? Color.liftLime : Color.liftCardRaised))
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .accessibilityLabel("Set \(draft.setNumber), \(draft.isWarmup ? "warm-up" : "working set")")
-            .accessibilityValue(draft.isComplete ? "Complete" : "Incomplete")
+            .accessibilityValue(draft.isComplete ? "Complete" : (isNextSet ? "Next set" : "Incomplete"))
     }
 
     private var previousValuesButton: some View {
@@ -310,9 +319,10 @@ struct WorkoutSetLogRow: View {
         .accessibilityLabel(previousLog == nil ? "No previous set values" : "Use previous workout values: \(previousSummary())")
     }
 
+    // Avoid the number-pad input-mode setup seen in the Mirroring crash reports.
     private var repsInput: some View {
         compactField(trackingKind.usesDuration ? "Sec" : "Reps", text: $repsText, width: 56, field: .reps)
-            .keyboardType(.numberPad)
+            .keyboardType(.numbersAndPunctuation)
             .onChange(of: repsText) { _, _ in
                 draft.reps = parsedReps
                 invalidateCompletedSetWithoutRequiredInputs()
@@ -322,7 +332,7 @@ struct WorkoutSetLogRow: View {
 
     private var weightInput: some View {
         compactField(weightPlaceholder, text: $weightText, width: 64, field: .weight)
-            .keyboardType(.decimalPad)
+            .keyboardType(.numbersAndPunctuation)
             .onChange(of: weightText) { _, _ in
                 // Formatting a restored or copied load must not round its stored value.
                 if let weight = draft.weight, weightText == Self.formatWeight(weight) { return }

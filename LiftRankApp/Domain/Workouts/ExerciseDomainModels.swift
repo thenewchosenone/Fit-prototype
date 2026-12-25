@@ -29,6 +29,14 @@ struct TrainingExerciseCatalogItem: Identifiable, Codable, Hashable {
     /// A nil value keeps the exercise private to workout progress.
     var rankingExerciseID: String? = nil
 
+    var equipmentGroup: String {
+        if equipment == "Smith Machine" { return equipment }
+        if equipment.hasSuffix("Machine") || ["Leg Press", "Leg Curl", "Hack Squat", "Leg Extension"].contains(equipment) {
+            return "Machine"
+        }
+        return equipment.hasSuffix("Band") ? "Band" : equipment
+    }
+
     var resolvedMuscleProfile: ExerciseMuscleProfile {
         muscleProfile ?? ExerciseMuscleProfileResolver.profile(name: name, bodyPart: bodyPart)
     }
@@ -245,7 +253,7 @@ enum ExerciseCatalogSearch {
                 return muscle.contains(token) || token.contains(muscle)
             }
         }
-        let searchableValues = [normalizedName] + normalizedAliases
+        let searchableValues = [normalizedName, normalize(exercise.equipmentGroup)] + normalizedAliases + metadataTokens
         let partialTokenMatch = queryTokens.allSatisfy { token in
             guard token.count >= 2 else { return false }
             return searchableValues.contains { $0.contains(token) }

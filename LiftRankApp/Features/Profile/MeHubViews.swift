@@ -2,213 +2,73 @@ import SwiftUI
 
 enum MeRoute: Hashable {
     case publicProfile
-    case personalProfile(ProfileSection)
-    case awards
     case gyms
 }
 
-struct MeHubContentView: View {
+struct MeHubContentView<Details: View>: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @State private var showingWorkoutHistory = false
+    @Binding var section: ProfileSection
+    let rank: Int?
+    let canShare: Bool
+    @ViewBuilder let details: () -> Details
     @State private var selectedTopLiftCard: TopLiftCardDestination?
 
     var body: some View {
-        AppBackground {
-            ScrollView {
-                let profile = appState.currentProfile
-                let preferredUnit = profile.preferredUnit
-                let tierSummary = appState.strengthTierSummary
-                let trainingStats = appState.competitiveStatistics
-                let displayName = profile.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Your profile" : profile.displayName
-                let handle = profile.username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Add a username in Edit Profile" : "@\(profile.username)"
+        let profile = appState.currentProfile
+        let tierSummary = appState.strengthTierSummary
+        let displayName = profile.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Your profile" : profile.displayName
+        let handle = profile.username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Add a username in Edit Profile" : "@\(profile.username)"
 
-                LazyVStack(alignment: .leading, spacing: 24) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        (dynamicTypeSize.isAccessibilitySize
-                         ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
-                         : AnyLayout(HStackLayout(alignment: .top, spacing: 12))) {
-                            ProfileAvatar(profile: profile, size: 64, accent: .liftAccentText)
-                                .accessibilityIdentifier("me.profileHeader")
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(displayName)
-                                    .font(.title2.weight(.bold))
-                                Text(handle)
-                                    .font(.caption)
-                                    .foregroundStyle(profile.username.isEmpty ? Color.liftAccentText : Color.liftMuted)
-                                Text("Rival Tier · \(tierSummary.overallTier.label)")
-                                    .font(LiftTypography.compactEmphasis)
-                                    .foregroundStyle(Color.liftAccentText)
-                            }
-
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                            compactHeaderIconButton("gearshape", "Open settings", accessibilityIdentifier: "me.header.settings") {
-                                appState.showingSettings = true
-                            }
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                (dynamicTypeSize >= .xxLarge
+                 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+                 : AnyLayout(HStackLayout(alignment: .top, spacing: 12))) {
+                    ProfileAvatar(profile: profile, size: 64, accent: .liftAccentText)
+                        .overlay {
+                            Circle().strokeBorder(Color.liftAccentText.opacity(0.45), lineWidth: 1)
+                                .allowsHitTesting(false)
                         }
-
-                        if let bio = profile.bio, !bio.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            Text(bio).font(.subheadline).foregroundStyle(Color.liftMuted).lineLimit(3)
-                        }
-
-                        (dynamicTypeSize.isAccessibilitySize
-                         ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
-                         : AnyLayout(HStackLayout(spacing: 24))) {
-                            profileActions
-                        }
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(Color.liftMuted)
-                        .buttonStyle(.plain)
-
+                        .accessibilityIdentifier("me.profileHeader")
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(displayName)
+                            .font(.title.weight(.bold))
+                            .accessibilityAddTraits(.isHeader)
+                        Text(handle)
+                            .font(.caption)
+                            .foregroundStyle(profile.username.isEmpty ? Color.liftAccentText : Color.liftMuted)
+                        Text("Rival Tier · \(tierSummary.overallTier.label)")
+                            .font(LiftTypography.compactEmphasis)
+                            .foregroundStyle(Color.liftText)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.liftControlTint.opacity(0.14), in: Capsule())
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                    let bestStrengthLifts = Dictionary(uniqueKeysWithValues: ["bench", "squat", "deadlift"].compactMap { exerciseID in
-                        RankingCalculator.bestSubmittedLift(exerciseID: exerciseID, repetitions: 1, submissions: appState.currentUserLifts)
-                            .map { (exerciseID, $0) }
-                    })
-                    let hasSubmittedLifts = bestStrengthLifts["bench"] != nil || bestStrengthLifts["squat"] != nil || bestStrengthLifts["deadlift"] != nil
-                    DisclosureGroup("Submitted strength records") {
-                        HStack {
-                            Text("STRENGTH RECORD")
-                                .font(.caption.weight(.semibold))
-                                .tracking(1)
-                                .foregroundStyle(Color.liftAccentText)
-                            Spacer()
-                            Button("Submit lift") { appState.showingSubmitSheet = true }
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(Color.liftAccentText)
-                                .frame(minHeight: LiftDesign.minimumTouchTarget)
-                        }
-                        .accessibilityIdentifier("me.section.topLifts")
-                        if hasSubmittedLifts {
-                            let breakdown = RankingCalculator.powerliftingBreakdown(for: profile.id, lifts: appState.currentUserLifts)
-                            Button {
-                                selectedTopLiftCard = .totalStrength(breakdown)
-                            } label: {
-                                HStack(alignment: .firstTextBaseline) {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text("Submitted three-lift total")
-                                            .font(.caption)
-                                            .foregroundStyle(Color.liftMuted)
-                                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                            Text(RankingCalculator.format(MeasurementFormatting.convert(breakdown.totalKilograms, from: .kilograms, to: preferredUnit)))
-                                                .font(.largeTitle.weight(.bold))
-                                                .monospacedDigit()
-                                            Text(preferredUnit.shortLabel)
-                                                .font(.headline)
-                                                .foregroundStyle(Color.liftMuted)
-                                        }
-                                    }
-                                    Spacer()
-                                    Image(systemName: "arrow.up.right")
-                                        .font(.subheadline)
-                                        .foregroundStyle(Color.liftMuted)
-                                }
-                                .frame(maxWidth: .infinity, minHeight: LiftDesign.minimumTouchTarget, alignment: .leading)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Total submitted strength, \(MeasurementFormatting.formatDisplayedWeight(breakdown.totalKilograms, unit: preferredUnit)). View breakdown")
-                            .accessibilityHint("Shows the submitted one-rep-max lifts included in your total")
-                        } else {
-                            Text("Your strength story starts here.")
-                                .font(.title3.weight(.semibold))
-                            Text("Submit a one-rep max for bench press, squat, or deadlift to start your record.")
-                                .font(.subheadline)
-                                .foregroundStyle(Color.liftMuted)
-                        }
-                        Divider().overlay(Color.liftSeparator)
-                        Text("Best submitted 1RM")
-                            .font(.caption)
-                            .foregroundStyle(Color.liftMuted)
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .leading), count: dynamicTypeSize.isAccessibilitySize ? 1 : 3), alignment: .leading, spacing: 12) {
-                            topLiftCardButton("Bench", exerciseID: "bench", lift: bestStrengthLifts["bench"], preferredUnit: preferredUnit)
-                            topLiftCardButton("Squat", exerciseID: "squat", lift: bestStrengthLifts["squat"], preferredUnit: preferredUnit)
-                            topLiftCardButton("Deadlift", exerciseID: "deadlift", lift: bestStrengthLifts["deadlift"], preferredUnit: preferredUnit)
-                        }
+                    compactHeaderIconButton("gearshape", "Open settings", accessibilityIdentifier: "me.header.settings") {
+                        appState.showingSettings = true
                     }
-                    .padding(20)
-                    .liftSurface(radius: 18)
-                    .accessibilityIdentifier("me.trainingDetails")
-
-                    (dynamicTypeSize.isAccessibilitySize
-                     ? AnyLayout(VStackLayout(alignment: .leading, spacing: 16))
-                     : AnyLayout(HStackLayout(spacing: 0))) {
-                        meHeaderStat("Workouts", trainingStats.totalWorkouts.formatted(), detail: "all time") {
-                            showingWorkoutHistory = true
-                        }
-                        if !dynamicTypeSize.isAccessibilitySize { Divider().frame(height: 28).overlay(Color.liftSeparator) }
-                        meHeaderStat("Workout PRs", trainingStats.prCount.formatted(), detail: "lifetime events") {
-                            openTrainingProgress(category: .strength)
-                        }
-                        if !dynamicTypeSize.isAccessibilitySize { Divider().frame(height: 28).overlay(Color.liftSeparator) }
-                        meHeaderStat("Weekly streak", "\(appState.workoutStreak())w", detail: "current") {
-                            openTrainingProgress(category: .consistency)
-                        }
-                    }
-                    .padding(.top, 2)
-
-                    CompactSectionHeader(title: "Your training")
-                        .accessibilityIdentifier("me.section.awardsHistory")
-                    VStack(spacing: 0) {
-                        NavigationLink(value: MeRoute.awards) {
-                            meRow("Rival tier & awards", "Strength milestones, records, and progress", "trophy.fill")
-                        }
-                        .accessibilityIdentifier("me.awards")
-                        Divider().overlay(Color.liftSeparator).padding(.leading, 66)
-                        NavigationLink(value: MeRoute.personalProfile(.history)) {
-                            meRow("Workout history", "Your private completed workouts", "clock.arrow.circlepath")
-                        }
-                        .accessibilityIdentifier("me.workoutHistory")
-                        Divider().overlay(Color.liftSeparator).padding(.leading, 66)
-                        NavigationLink(value: MeRoute.personalProfile(.submissions)) {
-                            meRow("Lift submissions", "All attempts, evidence, and sharing", "chart.xyaxis.line")
-                        }
-                        .accessibilityIdentifier("me.personalProfile")
-                        Divider().overlay(Color.liftSeparator).padding(.leading, 66)
-                        Button {
-                            openTrainingProgress(category: appState.currentProfile.trainingFocus?.startingCategory ?? .consistency)
-                        } label: {
-                            meRow("Training progress", "Consistency, strength, muscle, and body trends", "chart.line.uptrend.xyaxis")
-                        }
-                        Divider().overlay(Color.liftSeparator).padding(.leading, 66)
-                        NavigationLink(value: MeRoute.gyms) {
-                            meRow(
-                                "Gyms",
-                                "Primary: \(appState.currentProfile.primaryGymName.isEmpty ? "none selected" : appState.currentProfile.primaryGymName) · \(appState.joinedGymCount) joined",
-                                "building.2.fill"
-                            )
-                        }
-                        .accessibilityIdentifier("me.gyms")
-                    }
-                    .buttonStyle(.plain)
-                    .liftSurface(radius: 18)
-
                 }
-                .padding(.horizontal, LiftDesign.screenHorizontalPadding)
-                .padding(.vertical, 20)
-                .padding(.bottom, 24)
+
+                (dynamicTypeSize >= .xxLarge
+                 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+                 : AnyLayout(HStackLayout(spacing: 8))) {
+                    profileActions
+                }
+
+                if let bio = profile.bio, !bio.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(bio)
+                        .font(.subheadline)
+                        .foregroundStyle(Color.liftMuted)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 3)
+                }
             }
-            .scrollIndicators(.hidden)
-            .refreshable {
-                await appState.refreshProductionLifts(force: true)
-            }
-        }
-        .toolbar(.hidden, for: .navigationBar)
-        .task {
-            await appState.refreshProductionLifts()
-        }
-        .sheet(isPresented: $showingWorkoutHistory) {
-            NavigationStack {
-                ProfileView(profile: appState.currentProfile, surface: .personal, initialSection: .history)
-                    .toolbar {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button("Close", systemImage: "xmark") { showingWorkoutHistory = false }.labelStyle(.iconOnly)
-                        }
-                    }
-            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            ProfileSectionNavigation(selection: $section, sections: [.overview, .submissions, .prVideos, .history, .awards])
+            if section == .overview { overview }
         }
         .sheet(item: $selectedTopLiftCard) { destination in
             TopLiftCardDetailSheet(destination: destination)
@@ -217,24 +77,185 @@ struct MeHubContentView: View {
         }
     }
 
+    private var overview: some View {
+        let profile = appState.currentProfile
+        let preferredUnit = profile.preferredUnit
+        let trainingStats = appState.competitiveStatistics
+        return VStack(alignment: .leading, spacing: 16) {
+            let bestStrengthLifts = Dictionary(uniqueKeysWithValues: ["bench", "squat", "deadlift"].compactMap { exerciseID in
+                RankingCalculator.bestSubmittedLift(exerciseID: exerciseID, repetitions: 1, submissions: appState.currentUserLifts)
+                    .map { (exerciseID, $0) }
+            })
+            let hasSubmittedLifts = bestStrengthLifts["bench"] != nil || bestStrengthLifts["squat"] != nil || bestStrengthLifts["deadlift"] != nil
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Strength records").font(.headline)
+                    Spacer()
+                    if let rank {
+                        Button { appState.selectedTab = 1 } label: {
+                            Label("#\(rank) overall", systemImage: "trophy.fill")
+                                .foregroundStyle(Color.liftAccentText)
+                        }
+                        .accessibilityLabel("Verified total rank \(rank). View rankings")
+                    }
+                }
+                .font(.subheadline.weight(.semibold))
+                .frame(minHeight: LiftDesign.minimumTouchTarget)
+                if hasSubmittedLifts {
+                    let breakdown = RankingCalculator.powerliftingBreakdown(for: profile.id, lifts: appState.currentUserLifts)
+                    let groupCount = [breakdown.benchKilograms, breakdown.squatKilograms, breakdown.deadliftKilograms].compactMap { $0 }.count
+                    Button {
+                        selectedTopLiftCard = .totalStrength(breakdown)
+                    } label: {
+                        HStack(alignment: .firstTextBaseline) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Submitted three-lift total · \(groupCount)/3")
+                                    .font(.caption)
+                                    .foregroundStyle(Color.liftMuted)
+                                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                    Text(RankingCalculator.format(MeasurementFormatting.convert(breakdown.totalKilograms, from: .kilograms, to: preferredUnit)))
+                                        .font(.largeTitle.weight(.bold))
+                                        .foregroundStyle(Color.liftAccentText)
+                                        .monospacedDigit()
+                                    Text(preferredUnit.shortLabel)
+                                        .font(.headline)
+                                        .foregroundStyle(Color.liftMuted)
+                                }
+                            }
+                            Spacer()
+                            Image(systemName: "arrow.up.right")
+                                .font(.subheadline)
+                                .foregroundStyle(Color.liftAccentText)
+                                .accessibilityHidden(true)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: LiftDesign.minimumTouchTarget, alignment: .leading)
+                        .padding(.vertical, 8)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Total submitted strength, \(MeasurementFormatting.formatDisplayedWeight(breakdown.totalKilograms, unit: preferredUnit)). View breakdown")
+                    .accessibilityValue("\(groupCount) of 3 lift groups")
+                    .accessibilityHint("Shows the submitted one-rep-max lifts included in your total")
+                } else {
+                    Text("Your strength story starts here.")
+                        .font(.title3.weight(.semibold))
+                    Text("Submit a one-rep max for bench press, squat, or deadlift to start your record.")
+                        .font(.subheadline)
+                        .foregroundStyle(Color.liftMuted)
+                }
+                Divider().overlay(Color.liftSeparator)
+                Text("Best submitted 1RM")
+                    .font(.caption)
+                    .foregroundStyle(Color.liftMuted)
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .topLeading), count: dynamicTypeSize >= .xxLarge ? 1 : 3), alignment: .leading, spacing: 8) {
+                    topLiftCardButton("Bench", exerciseID: "bench", lift: bestStrengthLifts["bench"], preferredUnit: preferredUnit)
+                    topLiftCardButton("Squat", exerciseID: "squat", lift: bestStrengthLifts["squat"], preferredUnit: preferredUnit)
+                    topLiftCardButton("Deadlift", exerciseID: "deadlift", lift: bestStrengthLifts["deadlift"], preferredUnit: preferredUnit)
+                }
+                Button("Submit lift") { appState.showingSubmitSheet = true }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.liftAccentText)
+                    .frame(maxWidth: .infinity, minHeight: LiftDesign.minimumTouchTarget, alignment: .trailing)
+                    .accessibilityIdentifier("me.section.topLifts")
+            }
+            .padding(16)
+            .liftSurface()
+            .accessibilityIdentifier("me.trainingDetails")
+
+            (dynamicTypeSize >= .xxLarge
+             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+             : AnyLayout(HStackLayout(alignment: .top, spacing: 8))) {
+                meHeaderStat("Workouts", trainingStats.totalWorkouts.formatted(), detail: "all time") {
+                    section = .history
+                }
+                .accessibilityIdentifier("me.workoutsStat")
+                meHeaderStat("Workout PRs", trainingStats.prCount.formatted(), detail: "lifetime events") {
+                    openTrainingProgress(category: .strength)
+                }
+                meHeaderStat("Weekly streak", "\(appState.workoutStreak())w", detail: "current") {
+                    openTrainingProgress(category: .consistency)
+                }
+            }
+
+            .padding(.vertical, 6)
+
+            details()
+
+            CompactSectionHeader(title: "Your training")
+                .accessibilityIdentifier("me.section.awardsHistory")
+            VStack(spacing: 0) {
+                Button { section = .awards } label: {
+                    let latest = appState.achievementUnlocks.max { $0.unlockedAt < $1.unlockedAt }
+                    meRow("Rival tier & awards", latest.map { "Latest award · \($0.title)" } ?? "Strength milestones, records, and progress", "trophy.fill")
+                }
+                .accessibilityIdentifier("me.awards")
+                Divider().overlay(Color.liftSeparator).padding(.leading, 66)
+                Button { section = .history } label: {
+                    meRow("Workout history", "Your private completed workouts", "clock.arrow.circlepath")
+                }
+                .accessibilityIdentifier("me.workoutHistory")
+                Divider().overlay(Color.liftSeparator).padding(.leading, 66)
+                Button { section = .submissions } label: {
+                    meRow("Lift submissions", "All attempts, evidence, and sharing", "chart.xyaxis.line")
+                }
+                .accessibilityIdentifier("me.personalProfile")
+                Divider().overlay(Color.liftSeparator).padding(.leading, 66)
+                Button {
+                    openTrainingProgress(category: appState.currentProfile.trainingFocus?.startingCategory ?? .consistency)
+                } label: {
+                    meRow("Training progress", "Consistency, strength, muscle, and body trends", "chart.line.uptrend.xyaxis")
+                }
+            }
+            .buttonStyle(.plain)
+            .liftSurface()
+
+            CompactSectionHeader(title: "Community")
+            VStack(spacing: 0) {
+                if appState.features.forum {
+                    NavigationLink {
+                        FriendTrainingActivityView()
+                            .navigationTitle("Friend activity")
+                            .navigationBarTitleDisplayMode(.inline)
+                    } label: {
+                        meRow("Friend activity", "Shared workouts, friends, and requests", "person.2.fill")
+                    }
+                    .accessibilityIdentifier("me.friendActivity")
+                    Divider().overlay(Color.liftSeparator).padding(.leading, 66)
+                }
+                NavigationLink(value: MeRoute.gyms) {
+                    meRow(
+                        "Gyms",
+                        "Primary: \(appState.currentProfile.primaryGymName.isEmpty ? "none selected" : appState.currentProfile.primaryGymName) · \(appState.joinedGymCount) joined",
+                        "building.2.fill"
+                    )
+                }
+                .accessibilityIdentifier("me.gyms")
+            }
+            .buttonStyle(.plain)
+            .liftSurface()
+
+        }
+    }
+
     @ViewBuilder
     private var profileActions: some View {
         Button {
             appState.showingEditProfile = true
         } label: {
-            Label("Edit profile", systemImage: "pencil")
+            Text("Edit profile")
         }
-        .frame(minWidth: LiftDesign.minimumTouchTarget, minHeight: LiftDesign.minimumTouchTarget)
-        .contentShape(Rectangle())
+        .buttonStyle(LiftCompactProminentButtonStyle())
         .accessibilityLabel("Edit athlete profile")
         .accessibilityIdentifier("me.header.editProfile")
         NavigationLink(value: MeRoute.publicProfile) {
-            Label("Public preview", systemImage: "arrow.up.right")
+            Text("View as public")
         }
-        .frame(minWidth: LiftDesign.minimumTouchTarget, minHeight: LiftDesign.minimumTouchTarget)
-        .contentShape(Rectangle())
-        .accessibilityLabel("Preview public profile")
+        .buttonStyle(LiftSecondaryButtonStyle())
+        .accessibilityLabel("View as public")
         .accessibilityIdentifier("me.publicProfile")
+        if canShare {
+            ProfileShareButton(profileID: appState.currentProfile.id)
+        }
     }
 
     private func topLiftCardButton(
@@ -368,6 +389,21 @@ struct MeHubContentView: View {
 }
 
 struct AwardsView: View {
+    var body: some View {
+        AppBackground {
+            ScrollView {
+                AwardsContent()
+                    .padding(16)
+                    .padding(.bottom, 28)
+            }
+            .scrollIndicators(.hidden)
+        }
+        .navigationTitle("Awards")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+struct AwardsContent: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var selectedAward: Achievement?
@@ -425,9 +461,7 @@ struct AwardsView: View {
         let otherAwardGroups = Dictionary(grouping: visibleOtherAwards, by: awardGroup(for:))
             .map { (key: $0.key, value: $0.value) }
             .sorted { $0.key < $1.key }
-        AppBackground {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+        return VStack(alignment: .leading, spacing: 18) {
                     if appState.isLoadingInitialTrainingData && unlockedCount == 0 {
                         ProgressView("Loading awards…")
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -482,9 +516,25 @@ struct AwardsView: View {
                         }
                     }
 
-                    NavigationLink("Milestone timeline") {
+                    NavigationLink {
                         ProfileView(profile: appState.currentProfile, surface: .personal, initialSection: .timeline)
-                    }.frame(minHeight: 44)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Label("Milestone timeline", systemImage: "clock.arrow.circlepath")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.liftMuted)
+                        }
+                        .foregroundStyle(Color.liftText)
+                        .padding(.horizontal, 14)
+                        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .liftSurface(radius: 12)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("awards.milestoneTimeline")
                     if let rivalTierShareImage {
                         ShareLink(
                             item: rivalTierShareImage,
@@ -574,13 +624,6 @@ struct AwardsView: View {
                     }
                     }
                 }
-                .padding(16)
-                .padding(.bottom, 28)
-            }
-            .scrollIndicators(.hidden)
-        }
-        .navigationTitle("Awards")
-        .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("awards.screen")
         .task {
             await appState.refreshProductionLifts()
@@ -608,6 +651,7 @@ struct AwardsView: View {
                     VStack(alignment: .leading, spacing: 16) {
                         Text(display.title).font(.title2.bold())
                         Text(display.description)
+                        strengthAwardDetails(for: achievement)
                         if let date = appState.achievementUnlocks.first(where: { $0.title == achievement.title })?.unlockedAt {
                             Text("Earned \(date.formatted(date: .abbreviated, time: .omitted))")
                         }
@@ -621,6 +665,83 @@ struct AwardsView: View {
             TopLiftCardDetailSheet(destination: destination)
                 .environmentObject(appState)
                 .presentationDetents([.large])
+        }
+    }
+
+    @ViewBuilder
+    private func strengthAwardDetails(for achievement: Achievement) -> some View {
+        let title = achievement.title
+        let unit = appState.currentProfile.preferredUnit
+        let requirement: (ids: [String], target: Double?)? = {
+            if let milestone = MeasurementFormatting.liftAwardMilestone(for: title) {
+                let id = milestone.exercise == "Bench" ? "bench" : milestone.exercise.lowercased()
+                return ([id], RankingCalculator.poundsToKilograms(milestone.pounds))
+            }
+            if let pounds = MeasurementFormatting.totalAwardPounds(for: title) {
+                return (["bench", "squat", "deadlift"], RankingCalculator.poundsToKilograms(pounds))
+            }
+            if title.contains("Bodyweight"),
+               let movement = ["Bench", "Squat", "Deadlift"].first(where: title.contains) {
+                let bodyweight = appState.currentProfile.bodyweightPounds
+                let target = bodyweight.isFinite && bodyweight > 0
+                    ? RankingCalculator.poundsToKilograms(bodyweight) * (parseLeadingValue(from: title) ?? 1) : nil
+                return ([movement.lowercased()], target)
+            }
+            return nil
+        }()
+        if let requirement {
+            let singles = RankingCalculator.achievementEligibleOneRepWeights(
+                lifts: appState.currentUserLifts, completedWorkouts: appState.completedWorkouts
+            )
+            let current = requirement.ids.reduce(0) { $0 + (singles[$1] ?? 0) }
+            VStack(alignment: .leading, spacing: 10) {
+                Text(requirement.ids.count == 1 ? "Best recorded single" : "Recorded-single total")
+                    .font(.headline)
+                if let target = requirement.target {
+                    Text(MeasurementFormatting.awardWeightProgress(
+                        currentKilograms: current, targetKilograms: target, unit: unit
+                    ))
+                    .monospacedDigit()
+                } else {
+                    Text(MeasurementFormatting.formatDisplayedWeight(current, unit: unit)).monospacedDigit()
+                    Text("Log your bodyweight to calculate the target.")
+                }
+                Text(requirement.target == nil ? "Estimated 1RMs do not count toward this award." : "Current / target in your selected unit. The award title gives the exact rule. Estimated 1RMs do not count toward this award.")
+                    .font(.caption).foregroundStyle(Color.liftMuted)
+                ForEach(requirement.ids, id: \.self) { id in
+                    singleAwardSource(exerciseID: id, kilograms: singles[id])
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func singleAwardSource(exerciseID: String, kilograms: Double?) -> some View {
+        if let kilograms {
+            let submission = appState.currentUserLifts.first {
+                !$0.hasUnavailableStatus && $0.repetitions == 1 && $0.resolvedModerationStatus != .rejected
+                    && RankingCalculator.matchesExerciseID($0, exerciseID: exerciseID)
+                    && $0.normalizedWeightKilograms == kilograms
+            }
+            let workout = appState.completedWorkouts.sorted { $0.completedAt > $1.completedAt }.first { workout in
+                workout.completedWorkingSets.contains { set in
+                    guard set.reps == 1, let weight = set.weight,
+                          let exercise = workout.exercises.first(where: { $0.id == set.prescriptionID }),
+                          RankingCalculator.strengthTierExerciseID(for: exercise) == exerciseID else { return false }
+                    return MeasurementFormatting.normalizeToKilograms(weight, unit: set.recordedUnit) == kilograms
+                }
+            }
+            if let workout {
+                Text("\(exerciseID.capitalized): \(MeasurementFormatting.formatDisplayedWeight(kilograms, unit: appState.currentProfile.preferredUnit)) · \(workout.name) · \(LiftTimeFormatter.shortDateNoTime(workout.completedAt))")
+                    .font(.caption).foregroundStyle(Color.liftMuted)
+            }
+            if let submission {
+                Text("\(exerciseID.capitalized): \(MeasurementFormatting.formatDisplayedWeight(kilograms, unit: appState.currentProfile.preferredUnit)) · Lift submission · \(LiftTimeFormatter.shortDateNoTime(submission.performedAt))")
+                    .font(.caption).foregroundStyle(Color.liftMuted)
+            }
+        } else {
+            Text("\(exerciseID.capitalized): No recorded single yet")
+                .font(.caption).foregroundStyle(Color.liftMuted)
         }
     }
 
@@ -649,10 +770,10 @@ struct AwardsView: View {
             HStack {
                 Text(lift.estimatedOneRepMaxKilograms.map {
                     "Est. 1RM \(MeasurementFormatting.formatDisplayedWeight($0, unit: preferredUnit))"
-                } ?? "Complete a set of 10 reps or fewer")
+                } ?? "Log or submit a set of 1–10 reps")
                 Spacer()
                 if let nextTier = lift.nextTier, let threshold = lift.nextThresholdMultiple {
-                    Text("\(RankingCalculator.format(threshold))× BW to \(nextTier.label)")
+                    Text("\(threshold.formatted(.number.precision(.fractionLength(0...2))))× BW to \(nextTier.label)")
                 }
             }
             .font(.caption2.weight(.semibold))
@@ -730,7 +851,7 @@ struct AwardsView: View {
 
     private func awardGroup(for achievement: Achievement) -> String {
         let title = achievement.title
-        if title.contains("Verified") { return "Verified lifts" }
+        if title.contains("Verified") { return "Evidence-marked lifts" }
         if title.contains("Workouts") || title.contains("Workout") || title.contains("Training Hours") || title.contains("Reps") {
             return "Training milestones"
         }
@@ -758,19 +879,22 @@ struct AwardsView: View {
                     .foregroundStyle(Color.liftGold)
             }
             Text(tierSummary.completedRequiredLiftCount == tierSummary.requiredLiftCount
-                 ? "Your Rival Tier is set by your lowest tier across squat, bench press, and deadlift."
-                 : "Log completed working sets for all three lifts to unlock your starting tier.")
+                 ? "Your Rival Tier is your lowest tier across squat, bench press, and deadlift, using estimates from completed working sets and lift submissions."
+                 : "Use completed working sets or lift submissions of 1–10 reps for squat, bench press, and deadlift. All three must meet the starting standard.")
                 .font(.subheadline)
                 .foregroundStyle(Color.liftMuted)
             ForEach(tierSummary.liftProgress) { lift in
                 Button {
                     selectedLiftHistory = .exerciseHistory(id: lift.exerciseID, name: lift.exerciseName)
                 } label: {
-                    strengthLiftRow(lift, preferredUnit: preferredUnit)
+                    VStack(alignment: .leading, spacing: 4) {
+                        strengthLiftRow(lift, preferredUnit: preferredUnit)
+                        Text("Workout history").font(.caption).foregroundStyle(Color.liftAccentText)
+                    }
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("View \(lift.exerciseName) workout history")
-                .accessibilityHint("Opens the evidence for this record")
+                .accessibilityHint("Opens workout history. Submitted lifts may also contribute to this tier.")
             }
         }
         .padding(14)
@@ -834,18 +958,18 @@ struct AwardsView: View {
             guard let target = parseLeadingValue(from: title) else { return nil }
             metric = metricProgress(current: Double(stats.totalWorkouts), target: target, status: "\(stats.totalWorkouts) / \(Int(target)) workouts")
         } else if title == "First Lift Logged" {
-            metric = metricProgress(current: Double(liftCount), target: 1, status: "\(liftCount) / 1 lift logged")
+            metric = metricProgress(current: Double(liftCount), target: 1, status: "\(liftCount) / 1 lift submission")
         } else if title.contains("Lifts Logged") {
             guard let target = parseLeadingValue(from: title) else { return nil }
-            metric = metricProgress(current: Double(liftCount), target: target, status: "\(liftCount) / \(Int(target)) lifts logged")
+            metric = metricProgress(current: Double(liftCount), target: target, status: "\(liftCount) / \(Int(target)) lift submissions")
         } else if title == "First Verified Lift" {
-            metric = metricProgress(current: Double(stats.verifiedLiftCount), target: 1, status: "\(stats.verifiedLiftCount) / 1 verified lift")
+            metric = metricProgress(current: Double(stats.verifiedLiftCount), target: 1, status: "\(stats.verifiedLiftCount) / 1 evidence-marked lift")
         } else if title == "Five Verified Lifts" || title == "Ten Verified Lifts" {
             let target = title == "Five Verified Lifts" ? 5.0 : 10.0
-            metric = metricProgress(current: Double(stats.verifiedLiftCount), target: target, status: "\(stats.verifiedLiftCount) / \(Int(target)) verified lifts")
+            metric = metricProgress(current: Double(stats.verifiedLiftCount), target: target, status: "\(stats.verifiedLiftCount) / \(Int(target)) evidence-marked lifts")
         } else if title.contains("Verified Lifts") {
             guard let target = parseLeadingValue(from: title) else { return nil }
-            metric = metricProgress(current: Double(stats.verifiedLiftCount), target: target, status: "\(stats.verifiedLiftCount) / \(Int(target)) verified lifts")
+            metric = metricProgress(current: Double(stats.verifiedLiftCount), target: target, status: "\(stats.verifiedLiftCount) / \(Int(target)) evidence-marked lifts")
         } else if title == "First PR" {
             metric = metricProgress(current: Double(stats.prCount), target: 1, status: "\(stats.prCount) / 1 PR")
         } else if title.contains(" PRs") {
@@ -860,7 +984,7 @@ struct AwardsView: View {
             metric = metricProgress(
                 current: stats.totalActiveTrainingTime,
                 target: targetSeconds,
-                status: "\(String(format: "%.1f", min(stats.totalActiveTrainingTime, targetSeconds) / 3600)) / \(Int(targetHours)) hrs"
+                status: MeasurementFormatting.awardMetricProgress(current: stats.totalActiveTrainingTime / 3600, target: targetHours, unit: "hrs")
             )
         } else if title == "Bodyweight Logged" {
             metric = metricProgress(current: Double(bodyweightLogCount), target: 1, status: "\(bodyweightLogCount) / 1 bodyweight log")
@@ -885,20 +1009,20 @@ struct AwardsView: View {
             metric = metricProgress(
                 current: current,
                 target: target,
-                status: "\(MeasurementFormatting.formattedAwardWeight(kilograms: min(current, target), unit: preferredUnit)) / \(MeasurementFormatting.formattedAwardWeight(kilograms: target, unit: preferredUnit))"
+                status: MeasurementFormatting.awardWeightProgress(currentKilograms: current, targetKilograms: target, unit: preferredUnit)
             )
         } else if let totalPounds = MeasurementFormatting.totalAwardPounds(for: title) {
             let target = RankingCalculator.poundsToKilograms(totalPounds)
             metric = metricProgress(
                 current: totalPowerlifting,
                 target: target,
-                status: "\(MeasurementFormatting.formattedAwardWeight(kilograms: min(totalPowerlifting, target), unit: preferredUnit)) / \(MeasurementFormatting.formattedAwardWeight(kilograms: target, unit: preferredUnit))"
+                status: MeasurementFormatting.awardWeightProgress(currentKilograms: totalPowerlifting, targetKilograms: target, unit: preferredUnit)
             )
         } else if let volumeKilograms = MeasurementFormatting.volumeAwardKilograms(for: title) {
             metric = metricProgress(
                 current: stats.lifetimeWorkingSetVolume,
                 target: volumeKilograms,
-                status: "\(MeasurementFormatting.formattedAwardWeight(kilograms: min(stats.lifetimeWorkingSetVolume, volumeKilograms), unit: preferredUnit)) / \(MeasurementFormatting.formattedAwardWeight(kilograms: volumeKilograms, unit: preferredUnit))"
+                status: MeasurementFormatting.awardWeightProgress(currentKilograms: stats.lifetimeWorkingSetVolume, targetKilograms: volumeKilograms, unit: preferredUnit)
             )
         } else if let streakTarget = parseLeadingValue(from: title), title.contains("Week Workout Streak") {
             metric = metricProgress(current: Double(stats.currentStreak), target: streakTarget, status: "\(stats.currentStreak) / \(Int(streakTarget)) weeks")
@@ -924,7 +1048,7 @@ struct AwardsView: View {
             metric = metricProgress(
                 current: current,
                 target: target,
-                status: "\(MeasurementFormatting.formattedAwardWeight(kilograms: min(current, target), unit: preferredUnit)) / \(MeasurementFormatting.formattedAwardWeight(kilograms: target, unit: preferredUnit))"
+                status: MeasurementFormatting.awardWeightProgress(currentKilograms: current, targetKilograms: target, unit: preferredUnit)
             )
         } else if title.hasSuffix(" Rival"), let rivalTier = rivalTier(for: title) {
             let currentTier = tierSummary.overallTier == .unranked ? 0 : tierSummary.overallTier.rawValue
@@ -1072,125 +1196,347 @@ private struct RivalTierShareCard: View {
 struct FriendRequestsView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
-    @State private var requests: [FriendRequest] = []
+    @Environment(\.dynamicTypeSize) private var textSize
+    @FocusState private var isSearchFocused: Bool
+    @State private var directory: (scope: String, requests: [FriendRequest])?
     @State private var searchText = ""
-    @State private var results: [UserProfile] = []
+    @State private var lookup: PeopleLookup?
     @State private var isLoading = true
+    @State private var directoryRequestID = UUID()
     @State private var isSaving = false
-    @State private var message: String?
+    @State private var loadFailure: (scope: String, message: String)?
+    @State private var actionError: (userID: UUID, message: String)?
+    @State private var openingProfileID: UUID?
+    @State private var selectedProfile: UserProfile?
+    @State private var showRequests: Bool
+
+    private struct PeopleLookup {
+        enum Phase {
+            case loading
+            case results([UserProfile])
+            case failed(String)
+        }
+
+        let id = UUID()
+        let scope: String
+        let query: String
+        var phase: Phase = .loading
+    }
+
+    init(showRequests: Bool = true) {
+        _showRequests = State(initialValue: showRequests)
+    }
+
+    private var scope: String {
+        "\(appState.currentProfile.id)|\(appState.remotePresentationGeneration)|\(appState.canPresentRemoteData)"
+    }
+
+    private var currentRequests: [FriendRequest] {
+        guard let directory, directory.scope == scope else { return [] }
+        return directory.requests.filter { !appState.isBlocked($0.userID) }
+    }
+
+    private var directoryError: String? {
+        loadFailure?.scope == scope ? loadFailure?.message : nil
+    }
+
+    private var cleanQuery: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var searchBinding: Binding<String> {
+        Binding(get: { searchText }, set: { value in
+            let value = String(value.prefix(100))
+            guard value != searchText else { return }
+            searchText = value
+            lookup = nil
+        })
+    }
 
     var body: some View {
-        List {
-            if let message {
+        searchContent
+            .navigationTitle("Friends")
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(item: $selectedProfile) { profile in
+                ProfileView(profile: profile, surface: .public, showsDismissButton: false)
+            }
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Close", systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly)
+                }
+            }
+            .onChange(of: appState.currentProfile.id) {
+                selectedProfile = nil
+                searchText = ""
+                lookup = nil
+            }
+            .onChange(of: scope) { actionError = nil }
+            .onChange(of: selectedProfile?.id) { previous, current in
+                if previous != nil, current == nil { Task { await load() } }
+            }
+            .task(id: scope) {
+                await load()
+            }
+            .refreshable { await load() }
+    }
+
+    @ViewBuilder
+    private var searchContent: some View {
+        if #available(iOS 18.0, *) {
+            searchableDirectory.searchFocused($isSearchFocused)
+        } else {
+            searchableDirectory
+        }
+    }
+
+    private var searchableDirectory: some View {
+        directoryList
+            .searchable(text: searchBinding, placement: .navigationBarDrawer(displayMode: .always), prompt: "Find lifters")
+            .onSubmit(of: .search) { submitSearch() }
+            .task(id: lookup?.id) {
+                guard let lookup, case .loading = lookup.phase else { return }
+                await findPeople(lookup)
+            }
+    }
+
+    private var directoryList: some View {
+        let visible = currentRequests.filter { $0.isAccepted != showRequests }
+        return List {
+            Picker("Connections", selection: $showRequests) {
+                Text("Friends").tag(false)
+                Text("Requests").tag(true)
+            }
+            .pickerStyle(.segmented)
+            if let directoryError {
                 Section {
-                    Text(message).foregroundStyle(Color.liftRed)
+                    Text(directoryError).foregroundStyle(Color.liftRed)
                     Button("Retry") { Task { await load() } }
                 }
             }
-            if isLoading { ProgressView() }
-            if !results.isEmpty {
-                Section("Find friends") {
-                    ForEach(results) { profile in
-                        HStack {
-                            Text(profile.displayName)
-                            Spacer()
-                            if requests.contains(where: { $0.userID == profile.id }) {
-                                Text("Connected or pending").font(.caption).foregroundStyle(Color.liftMuted)
-                            } else {
-                                Button("Add friend") {
-                                    Task { await sendRequest(to: profile.id) }
-                                }.disabled(isSaving)
+            if appState.canPresentRemoteData {
+                if !searchText.isEmpty { searchResults }
+                Section(showRequests ? "Requests" : "Friends") {
+                    if isLoading && visible.isEmpty {
+                        ProgressView("Loading connections…")
+                    } else if visible.isEmpty, directoryError == nil {
+                        Text(showRequests ? "No pending friend requests." : "Find lifters by name or username to add friends.")
+                            .foregroundStyle(Color.liftMuted)
+                    }
+                    ForEach(visible, content: requestRow)
+                }
+            } else {
+                ProgressView("Loading connections…")
+            }
+        }
+    }
+
+    private var searchResults: some View {
+        Section("Find lifters") {
+            if let lookup, lookup.scope == scope, lookup.query == cleanQuery {
+                switch lookup.phase {
+                case .loading:
+                    ProgressView("Searching…")
+                case .failed(let message):
+                    Text(message).foregroundStyle(Color.liftRed)
+                    Button("Retry search", action: submitSearch)
+                        .accessibilityIdentifier("friends.search.retry")
+                case .results(let results):
+                    let visible = results.filter { !appState.isBlocked($0.id) }
+                    if visible.isEmpty {
+                        Text("No lifters found for “\(lookup.query)”.").foregroundStyle(Color.liftMuted)
+                            .accessibilityIdentifier("friends.search.empty")
+                    } else {
+                        ForEach(visible, content: resultRow)
+                    }
+                }
+            } else if cleanQuery.count < 2 {
+                Text("Enter at least two characters.").foregroundStyle(Color.liftMuted)
+                    .accessibilityIdentifier("friends.search.minimum")
+            } else {
+                Button("Search for “\(cleanQuery)”", action: submitSearch)
+                    .accessibilityIdentifier("friends.search.submit")
+            }
+        }
+    }
+
+    private var rowLayout: AnyLayout {
+        textSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 12))
+    }
+
+    private func resultRow(_ profile: UserProfile) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            rowLayout {
+                profileButton(id: profile.id, name: profile.displayName, username: profile.username)
+                if let request = currentRequests.first(where: { $0.userID == profile.id }) {
+                    connectionStatus(request)
+                } else {
+                    Button("Add friend") {
+                        Task {
+                            await updateConnection(userID: profile.id) {
+                                try await appState.accountSocialStore.requestFriendship(userID: profile.id)
+                            }
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isSaving || isLoading || directory?.scope != scope || directoryError != nil)
+                    .accessibilityLabel("Add \(profile.displayName) as friend")
+                    .accessibilityIdentifier("friends.add.\(profile.id.uuidString)")
+                }
+            }
+            actionFeedback(userID: profile.id)
+        }
+    }
+
+    private func requestRow(_ request: FriendRequest) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            profileButton(id: request.userID, name: request.displayName,
+                          username: appState.profileStore.profile(id: request.userID)?.username)
+            if !request.isAccepted && request.isIncoming {
+                rowLayout {
+                    Button("Accept") {
+                        Task {
+                            await updateConnection(userID: request.userID) {
+                                try await appState.accountSocialStore.respondToFriendship(id: request.id, accept: true)
+                            }
+                        }
+                    }
+                    Button("Decline", role: .destructive) {
+                        Task {
+                            await updateConnection(userID: request.userID) {
+                                try await appState.accountSocialStore.respondToFriendship(id: request.id, accept: false)
                             }
                         }
                     }
                 }
+                .buttonStyle(.bordered)
+                .disabled(isSaving || isLoading || directoryError != nil)
+            } else {
+                connectionStatus(request)
             }
-            Section("Friends and requests") {
-                if !isLoading && requests.isEmpty {
-                    Text("Search a lifter’s name to send a friend request.")
-                        .foregroundStyle(Color.liftMuted)
-                }
-                ForEach(requests) { request in
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(request.displayName).font(.headline)
-                        if request.isAccepted {
-                            Text("Friends").foregroundStyle(Color.liftMuted)
-                        } else if request.isIncoming {
-                            HStack {
-                                Button("Accept") { Task { await respond(to: request, accept: true) } }
-                                Button("Decline", role: .destructive) { Task { await respond(to: request, accept: false) } }
-                            }
-                            .buttonStyle(.bordered)
-                            .disabled(isSaving)
-                        } else {
-                            Text("Request sent").foregroundStyle(Color.liftMuted)
-                        }
+            actionFeedback(userID: request.userID)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func profileButton(id: UUID, name: String, username: String?) -> some View {
+        Button {
+            Task { await openProfile(id) }
+        } label: {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(name).font(.headline).foregroundStyle(Color.liftText)
+                    if let username, !username.isEmpty {
+                        Text(username.hasPrefix("@") ? username : "@\(username)")
+                            .font(.subheadline).foregroundStyle(Color.liftMuted)
                     }
-                    .padding(.vertical, 4)
+                }
+                Spacer(minLength: 4)
+                if openingProfileID == id {
+                    ProgressView()
+                } else {
+                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(Color.liftMuted)
+                        .accessibilityHidden(true)
                 }
             }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
-        .navigationTitle("Friends")
-        .searchable(text: $searchText, prompt: "Find lifters")
-        .onSubmit(of: .search) {
-            Task {
-                let accountID = appState.currentProfile.id
-                let loaded = await appState.searchAthletes(searchText)
-                guard appState.currentProfile.id == accountID else { return }
-                results = loaded
-            }
+        .buttonStyle(.plain)
+        .disabled(openingProfileID != nil)
+        .accessibilityHint("Opens public profile")
+        .accessibilityIdentifier("friends.profile.\(id.uuidString)")
+    }
+
+    private func connectionStatus(_ request: FriendRequest) -> some View {
+        Text(request.isAccepted ? "Friends" : request.isIncoming ? "Incoming request" : "Request sent")
+            .font(.subheadline)
+            .foregroundStyle(Color.liftMuted)
+    }
+
+    @ViewBuilder
+    private func actionFeedback(userID: UUID) -> some View {
+        if let actionError, actionError.userID == userID {
+            Text(actionError.message).foregroundStyle(Color.liftRed)
         }
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button("Close", systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly)
-            }
+    }
+
+    private func submitSearch() {
+        guard appState.canPresentRemoteData, cleanQuery.count >= 2 else { return }
+        lookup = PeopleLookup(scope: scope, query: cleanQuery)
+        if #available(iOS 18.0, *) { isSearchFocused = false }
+    }
+
+    private func findPeople(_ request: PeopleLookup) async {
+        guard request.scope == scope, !Task.isCancelled else { return }
+        let phase: PeopleLookup.Phase
+        do {
+            phase = .results(try await appState.findPublicAthletes(matching: request.query))
+        } catch is CancellationError {
+            return
+        } catch {
+            phase = .failed(appState.userMessage(error))
         }
-        .task(id: appState.currentProfile.id) { await load() }
-        .refreshable { await load() }
+        guard lookup?.id == request.id, request.scope == scope, request.query == cleanQuery, !Task.isCancelled else { return }
+        lookup?.phase = phase
     }
 
     private func load() async {
-        let accountID = appState.currentProfile.id
+        guard appState.canPresentRemoteData, !Task.isCancelled else { return }
+        let requestScope = scope
+        let requestID = UUID()
+        directoryRequestID = requestID
         isLoading = true
-        message = nil
-        requests = []
-        results = []
-        do {
-            let loaded = try await appState.accountSocialStore.friendRequests()
-            guard appState.currentProfile.id == accountID else { return }
-            requests = loaded
-        } catch {
-            guard appState.currentProfile.id == accountID else { return }
-            message = appState.userMessage(error)
+        loadFailure = nil
+        defer {
+            if directoryRequestID == requestID { isLoading = false }
         }
-        isLoading = false
-    }
-
-    private func sendRequest(to userID: UUID) async {
-        let accountID = appState.currentProfile.id
-        isSaving = true
-        defer { isSaving = false }
         do {
-            try await appState.accountSocialStore.requestFriendship(userID: userID)
-            guard appState.currentProfile.id == accountID else { return }
-            await load()
+            let requests = try await appState.accountSocialStore.friendRequests()
+            guard requestScope == scope, directoryRequestID == requestID, !Task.isCancelled else { return }
+            directory = (requestScope, requests)
         } catch {
-            guard appState.currentProfile.id == accountID else { return }
-            message = appState.userMessage(error)
+            guard requestScope == scope, directoryRequestID == requestID, !Task.isCancelled else { return }
+            loadFailure = (requestScope, appState.userMessage(error))
         }
     }
 
-    private func respond(to request: FriendRequest, accept: Bool) async {
-        let accountID = appState.currentProfile.id
+    private func updateConnection(userID: UUID, action: () async throws -> Void) async {
+        guard appState.canPresentRemoteData, !appState.isBlocked(userID), !isSaving else { return }
+        let requestScope = scope
         isSaving = true
+        actionError = nil
         defer { isSaving = false }
         do {
-            try await appState.accountSocialStore.respondToFriendship(id: request.id, accept: accept)
-            guard appState.currentProfile.id == accountID else { return }
+            try await action()
+            guard requestScope == scope else { return }
             await load()
         } catch {
-            guard appState.currentProfile.id == accountID else { return }
-            message = appState.userMessage(error)
+            guard requestScope == scope else { return }
+            actionError = (userID, appState.userMessage(error))
+        }
+    }
+
+    private func openProfile(_ userID: UUID) async {
+        guard appState.canPresentRemoteData, !appState.isBlocked(userID), openingProfileID == nil else { return }
+        let requestScope = scope
+        openingProfileID = userID
+        actionError = nil
+        defer { openingProfileID = nil }
+        do {
+            let profile = try await appState.profileStore.publicProfile(userID: userID)
+            guard requestScope == scope, !appState.isBlocked(userID), !Task.isCancelled else { return }
+            guard let profile else {
+                actionError = (userID, "This lifter’s profile is unavailable.")
+                return
+            }
+            selectedProfile = profile
+        } catch is CancellationError {
+            return
+        } catch {
+            guard requestScope == scope, !appState.isBlocked(userID), !Task.isCancelled else { return }
+            actionError = (userID, appState.userMessage(error))
         }
     }
 }

@@ -18,6 +18,8 @@ private enum ForumSort: String, CaseIterable, Identifiable {
 private enum ForumFeed: String, CaseIterable, Identifiable {
     case all = "All"
     case friends = "Friends"
+    case combined = "Following"
+    case watching = "Watching"
     case forYou = "Recommended"
     case following = "My communities"
 
@@ -48,12 +50,18 @@ struct ForumView: View {
     @State private var groups: [ForumCommunity] = []
     @State private var posts: [ForumPost] = []
     @State private var selectedGroupID: UUID?
-    @State private var joinedGroupIDs: Set<UUID> = []
+    private var joinedGroupIDs: Set<UUID> {
+        Set(membershipStatuses.filter { ["Joined", "Muted"].contains($0.value) }.keys)
+    }
+    @State private var isChangingMembership = false
     @State private var membershipStatuses: [UUID: String] = [:]
     @State private var showingComposer = false
     @State private var sort: ForumSort = .top
     @State private var feed: ForumFeed = .all
     @State private var searchText = ""
+    @State private var searchCursor: ForumSearchCursor?
+    @State private var usesIndex = false
+    @State private var searchTask: Task<Void, Never>?
     @State private var isLoading = true
     @State private var isLoadingMore = false
     @State private var hasMorePosts = false
@@ -63,46 +71,85 @@ struct ForumView: View {
     @State private var publishedPost: ForumPost?
     @State private var requestedCommentID: UUID?
     @State private var showingCommunityDirectory = false
+    @State private var loadedFeedAccessKey: String?
+    @State private var directoryRequestID = UUID()
+    @State private var postRequestID = UUID()
+    private var feedAccessKey: String {
+        "\(appState.remotePresentationGeneration).\(appState.currentProfile.id).\(appState.canPresentRemoteData)"
+    }
+    private var canShowFeed: Bool { loadedFeedAccessKey == feedAccessKey && appState.canPresentRemoteData }
 
     var body: some View {
         AppBackground {
             VStack(spacing: 0) {
                 forumFeedPicker
-                if feed == .friends {
+                if canShowFeed {
+                    HStack {
+                        communityDirectoryButton
+                        if feed != .friends && feed != .combined { forumFeedControls }
+                    }
+                    .padding(.horizontal, 16)
+                }
+                if !canShowFeed {
+                    if let message, appState.canPresentRemoteData {
+                        LiftEmptyState(title: "Feed unavailable", message: message,
+                                       actionTitle: "Retry", action: { Task { await load() } })
+                    } else {
+                        ProgressView("Checking feed access…")
+                    }
+                } else if feed == .friends {
                     FriendTrainingActivityView()
+                } else if feed == .combined {
+                    FollowingFeedView(openDiscussion: { post in
+                        requestedCommentID = nil
+                        requestedPost = post
+                    }) {
+                        FriendTrainingActivityView(discussions: feedPosts, groups: groups, selectCommunity: selectCommunity,
+                                                   removePost: { id in posts.removeAll { $0.id == id } },
+                                                   hasMore: hasMorePosts, loadMore: loadMorePosts, refreshDiscussions: load,
+                                                   discussionError: message)
+                    }
+                    .id(joinedGroupIDs)
                 } else {
                     discussionFeed
                 }
             }
         }
-        .navigationTitle(feed == .friends ? "Feed" : selectedGroup?.name ?? "Feed")
+        .refreshable { await load() }
+        .navigationTitle(!canShowFeed || feed == .friends ? "Feed" : selectedGroup?.name ?? "Feed")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showingComposer, onDismiss: {
             if let publishedPost { requestedCommentID = nil; requestedPost = publishedPost; self.publishedPost = nil }
         }) {
-            ForumComposerView(groups: groups, selectedGroupID: selectedGroupID, membershipStatuses: membershipStatuses) { post in
+            ForumComposerView(
+                groups: canShowFeed ? groups : [], selectedGroupID: selectedGroupID,
+                membershipStatuses: $membershipStatuses, hasAccess: canShowFeed, accessError: message, retryAccess: load
+            ) { post in
+                guard canShowFeed else { return }
                 publishedPost = post
-                await loadPosts()
-            }.environmentObject(appState)
+                selectCommunity(post.communityID)
+                sort = .new
+            }
+            .id(appState.currentProfile.id)
+            .environmentObject(appState)
         }
         .sheet(isPresented: $showingCommunityDirectory) {
+            if canShowFeed {
                 ForumCommunityDirectoryView(
-                    groups: groups,
-                    joinedGroupIDs: $joinedGroupIDs,
-                    membershipStatuses: $membershipStatuses,
-                    selectedGroupID: $selectedGroupID,
-                onMembershipChanged: { group in await toggleMembership(group) },
-                onCommunitySelected: {
-                    showingCommunityDirectory = false
-                    feed = .all
-                    Task { await loadPosts() }
-                }
-            )
+                    groups: groups, joinedGroupIDs: joinedGroupIDs, membershipStatuses: membershipStatuses,
+                    selectedGroupID: selectedGroupID, onMembershipChanged: toggleMembership,
+                    onCommunitySelected: selectCommunity
+                )
+            }
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button { showingComposer = true } label: { Image(systemName: "plus") }
+                Button { showingComposer = true } label: {
+                    Image(systemName: "plus").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                }
                     .accessibilityLabel("New discussion")
+                    .accessibilityHint("Choose a community to post in")
+                    .disabled(!canShowFeed || isChangingMembership)
             }
         }
         .sheet(item: $requestedPost, onDismiss: { Task { await loadPosts() } }) { post in
@@ -113,9 +160,18 @@ struct ForumView: View {
         }
         .onChange(of: appState.router.forumPostToOpen) { _, postID in
             guard postID != nil else { return }
-            Task { await openRequestedPostIfNeeded() }
+            openRequestedPostIfNeeded()
         }
-        .task { await load() }
+        .onChange(of: appState.currentProfile.id) { showingComposer = false }
+        .task(id: feedAccessKey) {
+            guard loadedFeedAccessKey != feedAccessKey else { return }
+            requestedPost = nil
+            publishedPost = nil
+            showingCommunityDirectory = false
+            selectedGroupID = nil
+            searchText = ""
+            await load()
+        }
     }
 
     private var forumHeader: some View {
@@ -127,7 +183,7 @@ struct ForumView: View {
                     Task { await toggleMembership(selectedGroup) }
                 }
                 .frame(minHeight: LiftDesign.minimumTouchTarget)
-                .disabled(["Pending", "Banned"].contains(membershipStatuses[selectedGroup.id] ?? ""))
+                .disabled(isChangingMembership || ["Pending", "Banned"].contains(membershipStatuses[selectedGroup.id] ?? ""))
             }
         }
         .padding(.horizontal, 16)
@@ -137,7 +193,10 @@ struct ForumView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 forumHeader
-                forumFeedControls
+                if hasMorePosts && !usesIndex {
+                    Text("Search and sort cover loaded discussions. Load more to include older posts.")
+                        .font(.caption).foregroundStyle(Color.liftMuted).padding(.horizontal, 16)
+                }
                 if let message {
                     HStack {
                         Text(message).font(.caption).foregroundStyle(Color.liftRed)
@@ -145,13 +204,14 @@ struct ForumView: View {
                     }.padding(16)
                 }
                 if isLoading { ProgressView().frame(maxWidth: .infinity).padding(40) }
-                else if sortedPosts.isEmpty {
+                else if sortedPosts.isEmpty && message == nil && !hasMorePosts {
                     LiftEmptyState(
                         title: searchText.isEmpty ? emptyFeedTitle : "No matching discussions",
                         message: searchText.isEmpty ? emptyFeedMessage : "Try another search or load more discussions.",
-                        actionTitle: !searchText.isEmpty ? "Clear search" : feed == .following ? "Browse communities" : "New discussion",
+                        actionTitle: !searchText.isEmpty ? "Clear search" : feed == .watching ? "Browse discussions" : feed == .following ? "Browse communities" : "New discussion",
                         action: {
                             if !searchText.isEmpty { searchText = "" }
+                            else if feed == .watching { selectCommunity(nil) }
                             else if feed == .following { showingCommunityDirectory = true }
                             else { showingComposer = true }
                         }
@@ -160,15 +220,16 @@ struct ForumView: View {
                 else {
                     ForEach(sortedPosts) { post in
                         ForumPostCard(post: post, community: groups.first { $0.id == post.communityID }, onCommunitySelected: {
-                            selectedGroupID = post.communityID
-                            feed = .all
-                            Task { await loadPosts() }
+                            selectCommunity(post.communityID)
                         }, onPostDeleted: {
                             posts.removeAll { $0.id == post.id }
                         }).environmentObject(appState)
                     }
                 }
                 if hasMorePosts {
+                    if sortedPosts.isEmpty {
+                        Text("No matches in the discussions loaded so far.").font(.subheadline).padding(.horizontal, 16)
+                    }
                     Button {
                         Task { await loadMorePosts() }
                     } label: {
@@ -187,63 +248,85 @@ struct ForumView: View {
                 }
             }
         }
-        .searchable(text: $searchText, prompt: hasMorePosts ? "Search loaded discussions" : "Search discussions")
-        .refreshable { await load() }
+        .onAppear {
+            if feed == .watching && !isLoading {
+                clearPage()
+                Task { await loadPosts() }
+            }
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .searchable(text: $searchText, prompt: hasMorePosts && !usesIndex ? "Search loaded discussions" : "Search discussions")
+        .onChange(of: searchText) { _, _ in
+            guard canShowFeed, feed != .watching, !appState.isDemoMode else { return }
+            clearPage()
+            searchTask = Task {
+                if !searchText.isEmpty { try? await Task.sleep(for: .milliseconds(300)) }
+                if !Task.isCancelled { await loadPosts() }
+            }
+        }
+        .onChange(of: sort) { _, _ in
+            guard canShowFeed, feed != .watching, !appState.isDemoMode else { return }
+            clearPage()
+            Task { await loadPosts() }
+        }
     }
 
     private var forumFeedPicker: some View {
-        Group {
-            if dynamicTypeSize.isAccessibilitySize {
-                Picker("Feed", selection: $feed) {
-                    ForEach(ForumFeed.allCases) { option in
-                        Text(option.rawValue).tag(option)
-                    }
-                }
-                .pickerStyle(.menu)
-                .tint(Color.liftAccentText)
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                .accessibilityIdentifier("forum.feed")
-            } else {
-                ScrollView(.horizontal) {
-                    HStack(spacing: 4) {
-                        ForEach(ForumFeed.allCases) { option in
-                            Button(option.rawValue) { feed = option }
+        let primary: [ForumFeed] = [.all, .friends, .combined, .watching]
+        return ViewThatFits(in: .horizontal) {
+            if !dynamicTypeSize.isAccessibilitySize && primary.contains(feed) {
+                HStack(spacing: 2) {
+                    ForEach(primary) { option in
+                        Button { selectFeed(option) } label: {
+                            Text(option.rawValue)
                                 .font(LiftTypography.compactEmphasis)
                                 .foregroundStyle(feed == option ? Color.liftOnAccent : Color.liftMuted)
-                                .padding(.horizontal, 12)
-                                .frame(minHeight: 44)
+                                .padding(.horizontal, 8)
+                                .frame(minWidth: 44, minHeight: 44)
                                 .background(feed == option ? Color.liftLime : Color.clear, in: Capsule())
-                                .accessibilityAddTraits(feed == option ? .isSelected : [])
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(feed == option ? .isSelected : [])
                     }
-                    .padding(4)
-                    .background(Color.liftSurfaceElevated, in: Capsule())
+                    Menu {
+                        Button(ForumFeed.forYou.rawValue) { selectFeed(.forYou) }
+                        Button(ForumFeed.following.rawValue) { selectFeed(.following) }
+                    } label: {
+                        Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("More feeds")
                 }
-                .scrollIndicators(.hidden)
+                .fixedSize(horizontal: true, vertical: false)
             }
+            Picker("Feed", selection: Binding(get: { feed }, set: selectFeed)) {
+                ForEach(ForumFeed.allCases) { option in
+                    Text(option.rawValue).tag(option)
+                }
+            }
+            .pickerStyle(.menu)
+            .tint(Color.liftAccentText)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .accessibilityIdentifier("forum.feed")
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 16)
-        .padding(.vertical, 8)
     }
 
     private var forumFeedControls: some View {
-        (dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0)) : AnyLayout(HStackLayout(spacing: 12))) {
-            Button { showingCommunityDirectory = true } label: {
-                Label(selectedGroup?.name ?? "All communities", systemImage: "chevron.down")
-                    .frame(minHeight: 44)
-            }
-            .accessibilityLabel("Browse communities")
-            .accessibilityValue(selectedGroup?.name ?? "All communities")
-            .accessibilityIdentifier("forum.community")
-            Spacer(minLength: 0)
+        HStack {
             Menu {
                 Picker("Sort discussions", selection: $sort) {
                     ForEach(ForumSort.allCases) { option in Text(option.title).tag(option) }
                 }
-                if hasMorePosts { Text("Applies to loaded discussions") }
+                if hasMorePosts && !usesIndex { Text("Applies to loaded discussions") }
             } label: {
-                Label(sort.title, systemImage: "line.3.horizontal.decrease")
-                    .frame(minHeight: 44)
+                HStack(spacing: 6) {
+                    if !dynamicTypeSize.isAccessibilitySize { Text(sort.title).font(.caption) }
+                    Image(systemName: "line.3.horizontal.decrease")
+                }
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
             }
             .accessibilityLabel("Sort discussions")
             .accessibilityValue(sort.title)
@@ -251,14 +334,35 @@ struct ForumView: View {
         }
         .font(.subheadline.weight(.semibold))
         .foregroundStyle(Color.liftTextSecondary)
-        .padding(.horizontal, 16)
+    }
+
+    private var communityDirectoryButton: some View {
+        Button { showingCommunityDirectory = true } label: {
+            HStack {
+                ViewThatFits(in: .horizontal) {
+                    Text("Communities").fixedSize()
+                    Text("Groups").fixedSize()
+                }
+                .font(.subheadline.weight(.semibold))
+                Image(systemName: "chevron.down").font(.caption.weight(.semibold))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(Color.liftAccentText)
+            .frame(minHeight: LiftDesign.minimumTouchTarget)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Communities")
+        .accessibilityValue(selectedGroup?.name ?? "All communities")
+        .accessibilityIdentifier("forum.community")
     }
 
     private var selectedGroup: ForumCommunity? { groups.first { $0.id == selectedGroupID } }
 
     private var emptyFeedTitle: String {
         switch feed {
-        case .friends: return "No friend activity yet"
+        case .watching: return "No watched discussions"
+        case .combined, .friends: return "No friend activity yet"
         case .all: return "No discussions yet"
         case .forYou: return "Your feed is empty"
         case .following: return joinedGroupIDs.isEmpty ? "Join your first community" : "No discussions in your communities"
@@ -267,7 +371,9 @@ struct ForumView: View {
 
     private var emptyFeedMessage: String {
         switch feed {
-        case .friends:
+        case .watching:
+            return "Tap Watch inside a discussion to find it here."
+        case .combined, .friends:
             return "Shared training from your friends appears here."
         case .all:
             return selectedGroup == nil ? "Choose a community and start a discussion." : "Start this community’s first discussion."
@@ -279,6 +385,7 @@ struct ForumView: View {
     }
 
     private var sortedPosts: [ForumPost] {
+        if usesIndex { return posts.filter { $0.authorID.map { appState.isBlocked($0) } != true } }
         let source = filteredPosts
         switch sort {
         case .top: return source.sorted { lhs, rhs in lhs.isPinned != rhs.isPinned ? lhs.isPinned : lhs.voteCount != rhs.voteCount ? lhs.voteCount > rhs.voteCount : lhs.createdAt > rhs.createdAt }
@@ -302,14 +409,14 @@ struct ForumView: View {
         switch feed {
         case .friends:
             return []
-        case .all:
+        case .all, .watching:
             return visiblePosts
         case .forYou:
             return visiblePosts.filter { post in
                 guard let communityID = post.communityID else { return false }
                 return joinedGroupIDs.contains(communityID) || post.isPinned
             }
-        case .following:
+        case .combined, .following:
             return visiblePosts.filter { post in
                 guard let communityID = post.communityID else { return false }
                 return joinedGroupIDs.contains(communityID)
@@ -317,81 +424,170 @@ struct ForumView: View {
         }
     }
 
+    private func clearPage() {
+        searchTask?.cancel()
+        searchCursor = nil
+        usesIndex = false
+        postRequestID = UUID()
+        posts = []
+        remotePostOffset = 0
+        hasMorePosts = false
+        isLoadingMore = false
+        isLoading = true
+        message = nil
+    }
+
+    private func selectCommunity(_ id: UUID?) {
+        showingCommunityDirectory = false
+        selectedGroupID = id
+        feed = .all
+        searchText = ""
+        clearPage()
+        Task { await loadPosts() }
+    }
+
+    private func selectFeed(_ next: ForumFeed) {
+        guard feed != next || selectedGroupID != nil else { return }
+        selectedGroupID = nil
+        searchText = ""
+        feed = next
+        clearPage()
+        Task { await loadPosts() }
+    }
+
     private func load() async {
+        let accessKey = feedAccessKey
+        let request = UUID()
+        directoryRequestID = request
+        loadedFeedAccessKey = nil
+        clearPage()
+        groups = []
+        membershipStatuses = [:]
+        guard appState.canPresentRemoteData else { return }
         do {
-            groups = try await appState.forumStore.communities()
-            membershipStatuses = try await appState.forumStore.communityMembershipStatuses()
-            joinedGroupIDs = Set(try await appState.forumStore.joinedCommunityIDs())
+            let (groups, statuses) = try await appState.forumStore.directory(viewerID: appState.currentProfile.id)
+            guard feedAccessKey == accessKey, directoryRequestID == request, !Task.isCancelled else { return }
+            self.groups = groups
+            membershipStatuses = statuses
+            if let selectedGroupID, !groups.contains(where: { $0.id == selectedGroupID }) {
+                self.selectedGroupID = nil
+            }
+            loadedFeedAccessKey = accessKey
+            openRequestedPostIfNeeded()
             await loadPosts()
-            await openRequestedPostIfNeeded()
-        }
-        catch { message = error.localizedDescription; isLoading = false }
-    }
-
-    private func openRequestedPostIfNeeded() async {
-        guard let postID = appState.router.forumPostToOpen else { return }
-        let commentID = appState.router.forumCommentToOpen
-        defer {
-            appState.router.forumPostToOpen = nil
-            appState.router.forumCommentToOpen = nil
-        }
-        if let post = posts.first(where: { $0.id == postID }) {
-            requestedCommentID = commentID
-            requestedPost = post
-            return
-        }
-        if let thread = try? await appState.forumStore.thread(postID: postID) {
-            requestedCommentID = commentID
-            requestedPost = thread.post
-        } else {
-            message = "This discussion is no longer available or you do not have access to it."
-        }
-    }
-
-    private func loadPosts() async {
-        do {
-            let remotePosts = try await appState.forumStore.posts(communityID: selectedGroupID, limit: 50, offset: 0)
-            remotePostOffset = remotePosts.count
-            hasMorePosts = remotePosts.count == 50
-#if DEBUG
-            posts = remotePosts + (appState.isDemoMode ? ForumDemoContent.posts(for: groups, communityID: selectedGroupID) : [])
-#else
-            posts = remotePosts
-#endif
-            message = nil
+        } catch {
+            guard feedAccessKey == accessKey, directoryRequestID == request, !Task.isCancelled else { return }
+            message = error.localizedDescription
             isLoading = false
         }
-        catch { message = error.localizedDescription; isLoading = false }
+    }
+
+    private func openRequestedPostIfNeeded() {
+        guard appState.canPresentRemoteData, let postID = appState.router.forumPostToOpen else { return }
+        let commentID = appState.router.forumCommentToOpen
+        guard let post = appState.consumeForumNotification(postID: postID, commentID: commentID) else { return }
+        requestedCommentID = commentID
+        requestedPost = post
     }
 
     private func loadMorePosts() async {
         guard hasMorePosts, !isLoadingMore else { return }
-        isLoadingMore = true
-        defer { isLoadingMore = false }
+        await loadPosts(append: true)
+    }
+
+    private func loadPosts(append: Bool = false) async {
+        guard canShowFeed, feed != .friends else { return }
+        let accessKey = feedAccessKey
+        let scope = selectedGroupID
+        let viewerID = appState.currentProfile.id
+        let offset = append ? remotePostOffset : 0
+        let requestID = UUID()
+        postRequestID = requestID
+        isLoadingMore = append
+        defer {
+            if postRequestID == requestID {
+                isLoadingMore = false
+                isLoading = false
+            }
+        }
         do {
-            let remotePosts = try await appState.forumStore.posts(communityID: selectedGroupID, limit: 50, offset: remotePostOffset)
-            let existingIDs = Set(posts.map(\.id))
-            posts.append(contentsOf: remotePosts.filter { !existingIDs.contains($0.id) })
+            let page: [ForumPost]
+            var indexed: ForumSearchPage?
+            let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !query.isEmpty, !appState.isDemoMode, feed != .watching, feed != .combined, !append || usesIndex {
+                indexed = try await appState.forumStore.search(
+                    query: query, communityID: scope,
+                    feed: feed == .forYou ? "recommended" : feed == .following ? "following" : "all",
+                    sort: sort == .top ? "best" : sort.rawValue,
+                    cursor: append ? searchCursor : nil, viewerID: viewerID
+                )
+                guard feedAccessKey == accessKey, postRequestID == requestID, !Task.isCancelled else { return }
+            }
+            if let indexed {
+                guard !indexed.restartRequired, !append || Set(posts.map(\.id)).isDisjoint(with: indexed.posts.map(\.id)) else {
+                    clearPage()
+                    isLoading = false
+                    message = "The discussion list changed. Refresh to see current posts."
+                    return
+                }
+                page = indexed.posts
+            } else if append && usesIndex {
+                clearPage()
+                isLoading = false
+                message = "Discussion search changed. Refresh to continue."
+                return
+            } else if feed == .watching {
+                page = try await appState.forumStore.watchedPosts(limit: 50, offset: offset, viewerID: viewerID)
+            } else {
+                page = try await appState.forumStore.posts(communityID: scope, limit: 50, offset: offset, viewerID: viewerID)
+            }
+            guard feedAccessKey == accessKey, postRequestID == requestID, selectedGroupID == scope,
+                  !Task.isCancelled else { return }
+            if !append { posts = [] }
+            var ids = Set(posts.map(\.id))
+            posts.append(contentsOf: page.filter { ids.insert($0.id).inserted })
+#if DEBUG
+            if !append, appState.isDemoMode, feed != .watching {
+                let member = appState.profileStore.profiles.first { $0.id != viewerID }
+                posts += ForumDemoContent.posts(for: groups, communityID: scope, authorID: member?.id)
+            }
+#endif
+            remotePostOffset = offset + page.count
+            usesIndex = indexed != nil
+            searchCursor = indexed?.nextCursor
+            hasMorePosts = usesIndex ? searchCursor != nil : page.count == 50
             message = nil
-            remotePostOffset += remotePosts.count
-            hasMorePosts = remotePosts.count == 50
-        } catch { message = error.localizedDescription }
+        } catch {
+            guard feedAccessKey == accessKey, postRequestID == requestID, !Task.isCancelled else { return }
+            message = appState.userMessage(error)
+        }
     }
 
     private func toggleMembership(_ group: ForumCommunity) async {
+        guard canShowFeed, !isChangingMembership else { return }
+        isChangingMembership = true
+        defer { isChangingMembership = false }
+        let accessKey = feedAccessKey
+        let leaving = joinedGroupIDs.contains(group.id)
         do {
-            if joinedGroupIDs.contains(group.id) {
-                try await appState.forumStore.leave(communityID: group.id)
-                joinedGroupIDs.remove(group.id)
-                membershipStatuses[group.id] = "Left"
-            } else {
-                let status = try await appState.forumStore.join(communityID: group.id, requestNote: "")
-                membershipStatuses[group.id] = status
-                if status == "Joined" || status == "Muted" {
-                    joinedGroupIDs.insert(group.id)
-                }
+            let status = try await appState.forumStore.setMembership(
+                communityID: group.id, joined: !leaving, viewerID: appState.currentProfile.id
+            )
+            guard feedAccessKey == accessKey else { return }
+            membershipStatuses[group.id] = status
+            if leaving {
+                clearPage()
+                requestedPost = nil
+                publishedPost = nil
+                if selectedGroupID == group.id { selectedGroupID = nil }
+                groups.removeAll { $0.id == group.id }
+                showingCommunityDirectory = false
+                await load()
             }
-        } catch { message = error.localizedDescription }
+        } catch {
+            guard feedAccessKey == accessKey, !Task.isCancelled else { return }
+            message = error.localizedDescription
+        }
     }
 }
 
@@ -400,22 +596,24 @@ private struct ForumCommunityDirectoryView: View {
     @State private var query = ""
     @State private var changingMembershipID: UUID?
     let groups: [ForumCommunity]
-    @Binding var joinedGroupIDs: Set<UUID>
-    @Binding var membershipStatuses: [UUID: String]
-    @Binding var selectedGroupID: UUID?
+    let joinedGroupIDs: Set<UUID>
+    let membershipStatuses: [UUID: String]
+    let selectedGroupID: UUID?
     let onMembershipChanged: (ForumCommunity) async -> Void
-    let onCommunitySelected: () -> Void
+    let onCommunitySelected: (UUID?) -> Void
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
+        let matchingGroups = groups.filter {
+            query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) ||
+                $0.category.localizedCaseInsensitiveContains(query)
+        }
         NavigationStack {
             AppBackground {
                 ScrollView {
                     LazyVStack(spacing: 12) {
                         Button {
-                            selectedGroupID = nil
-                            onCommunitySelected()
-                            dismiss()
+                            onCommunitySelected(nil)
                         } label: {
                             HStack(alignment: .firstTextBaseline) {
                                 Text("All communities")
@@ -430,22 +628,42 @@ private struct ForumCommunityDirectoryView: View {
                             .frame(minHeight: 44)
                         }
                         .accessibilityAddTraits(selectedGroupID == nil ? .isSelected : [])
-                        ForEach(groups.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.category.localizedCaseInsensitiveContains(query) }) { group in
-                            communityRow(group)
+                        directorySection("My communities", groups: matchingGroups.filter { joinedGroupIDs.contains($0.id) })
+                        directorySection("Discover", groups: matchingGroups.filter { !joinedGroupIDs.contains($0.id) })
+                        if !query.isEmpty && matchingGroups.isEmpty {
+                            LiftEmptyState(
+                                title: "No matching communities",
+                                message: "Try another community name or topic.",
+                                symbolName: "magnifyingglass"
+                            )
                         }
                     }
                     .padding(16)
                     .padding(.bottom, 24)
                 }
             }
-            .searchable(text: $query, prompt: "Search communities")
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search communities")
             .navigationTitle("Communities")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Close", systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly)
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Close")
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func directorySection(_ title: String, groups: [ForumCommunity]) -> some View {
+        if !groups.isEmpty {
+            Text(title)
+                .font(LiftTypography.sectionTitle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityAddTraits(.isHeader)
+            ForEach(groups) { group in communityRow(group) }
         }
     }
 
@@ -459,7 +677,7 @@ private struct ForumCommunityDirectoryView: View {
                     .fill(Color.liftLime.opacity(0.18))
                     .frame(width: 42, height: 42)
                     .overlay {
-                        Image(systemName: "figure.strengthtraining.traditional")
+                        Image(systemName: group.slug == "nutrition" ? "leaf" : group.slug == "powerlifting" ? "dumbbell" : "figure.strengthtraining.traditional")
                             .font(.system(size: 20, weight: .semibold))
                             .foregroundStyle(Color.liftAccentText)
                     }
@@ -486,10 +704,9 @@ private struct ForumCommunityDirectoryView: View {
                 }
             }
 
-            HStack(spacing: 10) {
+            (dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))) {
                 Button {
-                    selectedGroupID = group.id
-                    onCommunitySelected()
+                    onCommunitySelected(group.id)
                 } label: {
                     Text("View discussions")
                         .font(LiftTypography.rowEmphasis)
@@ -509,17 +726,16 @@ private struct ForumCommunityDirectoryView: View {
                 .disabled(membershipStatus == "Pending" || membershipStatus == "Banned" || changingMembershipID != nil)
             }
         }
-        .padding(16)
-        .liftSurface(radius: 16)
+        .padding(.vertical, 8)
+        .overlay(alignment: .bottom) { Divider() }
     }
 }
 
 #if DEBUG
 private enum ForumDemoContent {
-    private static let authorID = UUID(uuidString: "00000000-0000-0000-0000-000000000101")!
-
-    static func posts(for groups: [ForumCommunity], communityID: UUID?) -> [ForumPost] {
-        groups
+    static func posts(for groups: [ForumCommunity], communityID: UUID?, authorID: UUID?) -> [ForumPost] {
+        guard let authorID else { return [] }
+        return groups
             .filter { communityID == nil || $0.id == communityID }
             .enumerated()
             .flatMap { index, group in
@@ -546,17 +762,17 @@ private enum ForumDemoContent {
             post: post,
             comments: [
                 ForumComment(
-                    id: demoID(post.id, offset: 3), postID: post.id, authorID: authorID, parentCommentID: nil,
+                    id: demoID(post.id, offset: 3), postID: post.id, authorID: post.authorID, parentCommentID: nil,
                     body: "I’m focusing on consistent training days and tracking my working sets this block. What are your goals?",
                     createdAt: post.createdAt.addingTimeInterval(1800)
                 ),
                 ForumComment(
-                    id: demoID(post.id, offset: 4), postID: post.id, authorID: authorID, parentCommentID: nil,
+                    id: demoID(post.id, offset: 4), postID: post.id, authorID: post.authorID, parentCommentID: nil,
                     body: "I’m keeping a few main lifts consistent so I can compare my progress from week to week.",
                     createdAt: post.createdAt.addingTimeInterval(3600)
                 ),
                 ForumComment(
-                    id: demoID(post.id, offset: 5), postID: post.id, authorID: authorID,
+                    id: demoID(post.id, offset: 5), postID: post.id, authorID: post.authorID,
                     parentCommentID: demoID(post.id, offset: 3),
                     body: "Same here. Having a regular schedule makes it easier to see what’s working.",
                     createdAt: post.createdAt.addingTimeInterval(2700)
@@ -580,7 +796,7 @@ private enum ForumDemoContent {
 
     private static func demoID(_ base: UUID, offset: UInt8) -> UUID {
         var bytes = base.uuid
-        bytes.15 = bytes.15 &+ offset
+        bytes.0 = bytes.0 &+ offset
         return UUID(uuid: bytes)
     }
 }
@@ -588,14 +804,20 @@ private enum ForumDemoContent {
 
 private struct ForumComposerView: View {
     @EnvironmentObject private var appState: AppState
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let groups: [ForumCommunity]
+    let hasAccess: Bool
+    let accessError: String?
+    let retryAccess: () async -> Void
     let didPublish: (ForumPost) async -> Void
-    @State private var membershipStatuses: [UUID: String]
+    @Binding private var membershipStatuses: [UUID: String]
     @State private var isJoining = false
     @Environment(\.dismiss) private var dismiss
     @State private var groupID: UUID?
     @State private var title = ""
     @State private var draftBody = ""
+    private enum DraftField { case title, body }
+    @FocusState private var editingDraft: DraftField?
     @State private var error: String?
     @State private var isPublishing = false
     @State private var draftID = UUID()
@@ -604,10 +826,15 @@ private struct ForumComposerView: View {
     @State private var isPreparingMedia = false
     @State private var confirmingDiscard = false
 
-    init(groups: [ForumCommunity], selectedGroupID: UUID?, membershipStatuses: [UUID: String], didPublish: @escaping (ForumPost) async -> Void) {
+    init(groups: [ForumCommunity], selectedGroupID: UUID?, membershipStatuses: Binding<[UUID: String]>,
+         hasAccess: Bool, accessError: String?, retryAccess: @escaping () async -> Void,
+         didPublish: @escaping (ForumPost) async -> Void) {
+        self.hasAccess = hasAccess
+        self.accessError = accessError
+        self.retryAccess = retryAccess
         self.groups = groups
         self.didPublish = didPublish
-        _membershipStatuses = State(initialValue: membershipStatuses)
+        _membershipStatuses = membershipStatuses
         _groupID = State(initialValue: selectedGroupID)
     }
 
@@ -619,33 +846,49 @@ private struct ForumComposerView: View {
         NavigationStack {
             Form {
                 if isPublishing { ProgressView(media == nil ? "Publishing…" : "Uploading attachment and publishing…") }
-                Section("Community") {
+                Menu {
                     Picker("Community", selection: $groupID) {
                         Text("Choose a community").tag(UUID?.none)
                         ForEach(groups) { group in Text(group.name).tag(Optional(group.id)) }
                     }
+                } label: {
+                    HStack {
+                        Text(groups.first { $0.id == groupID }?.name ?? "Choose a community")
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Image(systemName: "chevron.up.chevron.down")
+                    }
                 }
+                .disabled(isJoining)
                 if let group = groups.first(where: { $0.id == groupID }) {
                     Label("\(group.name) · \(group.visibility)", systemImage: "person.3").font(.caption)
                     if let status = membershipStatuses[group.id], ["Pending", "Muted", "Banned"].contains(status) {
                         Text("Posting unavailable · \(status)").font(.caption).foregroundStyle(Color.liftMuted)
                     }
                 }
-                if let groupID, membershipStatuses[groupID] != "Joined" {
+                if let groupID, groups.contains(where: { $0.id == groupID }), membershipStatuses[groupID] != "Joined" {
                     Button(isJoining ? "Joining…" : "Join community to post") {
                         Task {
                             isJoining = true
                             defer { isJoining = false }
-                            do { membershipStatuses[groupID] = try await appState.forumStore.join(communityID: groupID, requestNote: ""); error = nil }
-                            catch { self.error = error.localizedDescription }
+                            let viewerID = appState.currentProfile.id
+                            let generation = appState.remotePresentationGeneration
+                            do {
+                                let status = try await appState.forumStore.setMembership(communityID: groupID, joined: true, viewerID: viewerID)
+                                guard generation == appState.remotePresentationGeneration, viewerID == appState.currentProfile.id else { return }
+                                membershipStatuses[groupID] = status
+                                error = nil
+                            } catch { self.error = error.localizedDescription }
                         }
                     }.disabled(isJoining || ["Pending", "Banned", "Muted"].contains(membershipStatuses[groupID] ?? ""))
                 }
                 Section("Discussion") {
                     TextField("Title", text: $title)
+                        .focused($editingDraft, equals: .title)
                         .accessibilityIdentifier("forum.composer.title")
                     TextField("Share the training context", text: $draftBody, axis: .vertical)
                         .lineLimit(5...12)
+                        .focused($editingDraft, equals: .body)
                         .accessibilityIdentifier("forum.composer.body")
                 }
                 Section("Photo or video · Optional") {
@@ -668,7 +911,7 @@ private struct ForumComposerView: View {
                         }
                         .accessibilityIdentifier("forum.composer.addMedia")
                     }
-                    Text("Photos up to 10 MB · Videos up to 2 minutes and 50 MB")
+                    Text("Photos up to 10 MB · Videos up to 2 minutes and 50 MB. Media is reviewed before other people can see your discussion.")
                         .font(.caption).foregroundStyle(Color.liftMuted)
                 }
                 DisclosureGroup("Posting rules") {
@@ -686,22 +929,49 @@ private struct ForumComposerView: View {
                     Label("\(group.visibility) community · \(group.name)", systemImage: group.visibility == "Invite Only" ? "lock" : "person.3")
                         .font(.caption).foregroundStyle(Color.liftMuted)
                 }
-                if let error { Text(error).foregroundStyle(Color.liftRed) }
             }
-            .disabled(isPublishing)
-            .navigationTitle("New discussion")
+            .scrollDismissesKeyboard(.interactively)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if let error {
+                    Text(error).font(.subheadline.weight(.medium)).foregroundStyle(Color.liftRed)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                        .background(Color.liftBackground)
+                }
+            }
+            .onChange(of: error) { _, message in
+                if let message { AccessibilityNotification.Announcement(message).post() }
+            }
+            .disabled(isPublishing || !hasAccess)
+            .opacity(hasAccess ? 1 : 0)
+            .accessibilityHidden(!hasAccess)
+            .onChange(of: hasAccess) { _, allowed in
+                if !allowed { editingDraft = nil }
+            }
+            .overlay {
+                if !hasAccess {
+                    if let message = appState.canPresentRemoteData ? accessError : appState.remotePresentationError {
+                        LiftEmptyState(title: "Feed unavailable", message: message, actionTitle: "Retry") {
+                            Task {
+                                if appState.canPresentRemoteData { await retryAccess() }
+                                else { await appState.verifyRemotePresentation() }
+                            }
+                        }
+                    } else { ProgressView("Checking feed access…") }
+                }
+            }
+            .navigationTitle(dynamicTypeSize.isAccessibilitySize ? "New post" : "New discussion")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
                         if hasDraft { confirmingDiscard = true } else { dismiss() }
-                    }.disabled(isPublishing)
+                    }.disabled(isPublishing || isJoining)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button { Task { await publish() } } label: {
                         if isPublishing { ProgressView() } else { Text("Publish") }
                     }
-                    .disabled(isPublishing || isPreparingMedia || groupID == nil || membershipStatuses[groupID ?? UUID()] != "Joined" || title.count > 180 || draftBody.count > 10_000 || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draftBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(isPublishing || isPreparingMedia || !groups.contains(where: { $0.id == groupID && membershipStatuses[$0.id] == "Joined" }) || title.count > 180 || draftBody.count > 10_000 || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draftBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .task(id: pickerItem) { await prepareSelectedMedia() }
@@ -713,7 +983,7 @@ private struct ForumComposerView: View {
                 }
                 Button("Keep editing", role: .cancel) {}
             }
-            .interactiveDismissDisabled(hasDraft || isPublishing)
+            .interactiveDismissDisabled(hasDraft || isPublishing || isJoining)
         }
     }
 
@@ -749,8 +1019,9 @@ private struct ForumComposerView: View {
     }
 
     private func publish() async {
-        guard let groupID else { return }
+        guard let groupID, groups.contains(where: { $0.id == groupID }), membershipStatuses[groupID] == "Joined" else { return }
         guard !isPublishing else { return }
+        error = nil
         isPublishing = true
         defer { isPublishing = false }
         do {
@@ -758,7 +1029,10 @@ private struct ForumComposerView: View {
             await didPublish(created)
             removeMedia()
             dismiss()
-        } catch let publishError { error = publishError.localizedDescription }
+        } catch let publishError {
+            editingDraft = nil
+            error = publishError.localizedDescription
+        }
     }
 }
 
@@ -785,7 +1059,7 @@ private struct ForumPostCard: View {
     var body: some View {
         Group {
             VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
+                (dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2)) : AnyLayout(HStackLayout(spacing: 8))) {
                     Button(action: onCommunitySelected) {
                         Text(community?.name ?? "Community")
                             .font(.subheadline.weight(.semibold))
@@ -793,11 +1067,18 @@ private struct ForumPostCard: View {
                             .frame(minHeight: 44, alignment: .leading)
                     }
                     .disabled(community == nil)
-                    Spacer(minLength: 4)
+                    if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 4) }
                     Text(LiftTimeFormatter.relativeNoSeconds(from: displayedPost.createdAt))
                         .font(.caption)
                         .foregroundStyle(Color.liftMuted)
                 }
+                if !displayedPost.attachments.isEmpty, displayedPost.mediaReviewedAt == nil {
+                    Text("Media awaiting review · Only you and moderators can see this discussion")
+                        .font(.caption)
+                        .foregroundStyle(Color.liftMuted)
+                }
+                ForumAuthorLink(profile: author ?? post.authorID.flatMap { appState.profileStore.profile(id: $0) },
+                                name: authorLabel, identifier: "forum.author.\(post.id)")
                 postPreview
                 ForEach(displayedPost.attachments) { attachment in
                     ForumMediaView(attachment: attachment, compact: true)
@@ -833,9 +1114,6 @@ private struct ForumPostCard: View {
             discussionDestination(opensComments: false)
         } label: {
             VStack(alignment: .leading, spacing: 8) {
-                Text(authorLabel)
-                    .font(.caption)
-                    .foregroundStyle(Color.liftMuted)
                 if displayedPost.isPinned || displayedPost.isLocked || displayedPost.kind == "Question" {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 8) { postBadges }
@@ -870,7 +1148,7 @@ private struct ForumPostCard: View {
 
     private var postActions: some View {
         (dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(spacing: 12))) {
-            ForumVoteControls(score: displayedPost.voteCount, vote: displayedPost.currentUserVote, isDisabled: isVoting || (appState.isDemoMode && post.tag == "demo")) { direction in
+            ForumVoteControls(postID: displayedPost.id, score: displayedPost.voteCount, vote: displayedPost.currentUserVote, isDisabled: isVoting || (appState.isDemoMode && post.tag == "demo")) { direction in
                 Task { await toggleVote(direction) }
             }
             NavigationLink {
@@ -882,17 +1160,18 @@ private struct ForumPostCard: View {
             .accessibilityLabel("\(commentCount) \(commentCount == 1 ? "comment" : "comments")")
             .accessibilityIdentifier("forum.post.comments.\(post.id)")
             Spacer(minLength: 0)
-            ShareLink(item: "\(displayedPost.title)\n\n\(displayedPost.body)", subject: Text(displayedPost.title)) {
-                Image(systemName: "square.and.arrow.up").frame(minWidth: 44, minHeight: 44)
+            if community?.visibility.lowercased() == "public", displayedPost.gymID == nil {
+                ShareLink(item: "\(displayedPost.title)\n\n\(displayedPost.body)", subject: Text(displayedPost.title)) {
+                    Image(systemName: "square.and.arrow.up").frame(minWidth: 44, minHeight: 44)
+                }
+                .accessibilityLabel("Share discussion text")
             }
-            .accessibilityLabel("Share discussion text")
         }
         .font(.subheadline.weight(.semibold))
         .foregroundStyle(Color.liftTextSecondary)
     }
 
     private var authorLabel: String {
-        if post.tag == "demo" { return "lift_rank_member" }
         if post.authorID == appState.currentProfile.id {
             return appState.currentProfile.username.isEmpty ? "You" : "@\(appState.currentProfile.username)"
         }
@@ -923,7 +1202,34 @@ private struct ForumPostCard: View {
     }
 }
 
+private struct ForumAuthorLink: View {
+    let profile: UserProfile?
+    let name: String
+    let identifier: String
+
+    var body: some View {
+        if let profile {
+            NavigationLink {
+                ProfileView(profile: profile, surface: .public)
+            } label: {
+                HStack(spacing: 8) {
+                    ProfileAvatar(profile: profile, size: 30)
+                    Text(name).font(LiftTypography.compactEmphasis)
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Opens this athlete’s profile")
+            .accessibilityIdentifier(identifier)
+        } else {
+            Text(name).font(LiftTypography.compactEmphasis).foregroundStyle(Color.liftMuted)
+        }
+    }
+}
+
 private struct ForumVoteControls: View {
+    let postID: UUID
     let score: Int
     let vote: Int?
     let isDisabled: Bool
@@ -935,7 +1241,10 @@ private struct ForumVoteControls: View {
             Text("\(score)")
                 .font(.subheadline.weight(.semibold))
                 .monospacedDigit()
-                .accessibilityLabel("\(score) votes")
+                .lineLimit(1)
+                .fixedSize()
+                .accessibilityLabel("\(score) \(score == 1 || score == -1 ? "vote" : "votes")")
+                .accessibilityIdentifier("forum.score.\(postID)")
             voteButton(direction: -1, icon: "arrow.down", label: "Downvote discussion")
         }
         .background(Color.liftSurfaceElevated, in: Capsule())
@@ -947,9 +1256,11 @@ private struct ForumVoteControls: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(vote == direction ? Color.liftAccentText : Color.liftTextSecondary)
                 .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)
+        .accessibilityIdentifier("forum.vote.\(postID).\(direction)")
         .accessibilityLabel(vote == direction ? (direction == 1 ? "Remove upvote" : "Remove downvote") : label)
         .accessibilityAddTraits(vote == direction ? .isSelected : [])
     }
@@ -965,13 +1276,26 @@ private struct ForumThreadView: View {
     var opensComments = false
     var onPostChange: ((ForumPost) -> Void)? = nil
     var onPostDeleted: (() -> Void)? = nil
-    @State private var thread: ForumThread?
+    @State private var isAdministrator = false
+    @State private var moderationAction: String?
+    @State private var isModerating = false
+    @State private var loadedThread: ForumThread?
+    @State private var loadedThreadKey: String?
+    @State private var threadRequestID = UUID()
+    private var threadAccessKey: String {
+        "\(appState.remotePresentationGeneration).\(appState.currentProfile.id).\(post.id).\(appState.canPresentRemoteData).\(post.authorID.map(appState.isBlocked) == true)"
+    }
+    private var thread: ForumThread? {
+        get { loadedThreadKey == threadAccessKey ? loadedThread : nil }
+        nonmutating set { loadedThread = newValue }
+    }
     @FocusState private var replyFocused: Bool
     @State private var didScrollToInitialTarget = false
     @State private var reply = ""
     @State private var replyingTo: UUID?
     @State private var error: String?
     @State private var isWatching = false
+    @State private var allowsTextSharing = false
     @State private var isLoadingThread = true
     @State private var draftOwnerID: UUID?
     @State private var isUpdatingReaction = false
@@ -1010,10 +1334,10 @@ private struct ForumThreadView: View {
                     if let thread {
                         VStack(alignment: .leading, spacing: 12) {
                             HStack(spacing: 10) {
-                                forumAvatar
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(authorDisplayName(for: post.authorID, isDemo: isDemoReadOnly))
-                                        .font(.subheadline.weight(.semibold))
+                                    ForumAuthorLink(profile: post.authorID.flatMap { authors[$0] ?? appState.profileStore.profile(id: $0) },
+                                                    name: authorDisplayName(for: post.authorID),
+                                                    identifier: "forum.thread.author")
                                     Text(LiftTimeFormatter.relativeNoSeconds(from: post.createdAt))
                                         .font(.caption)
                                         .foregroundStyle(Color.liftMuted)
@@ -1037,7 +1361,7 @@ private struct ForumThreadView: View {
                                             Divider()
                                         }
                                         Button("Report discussion", role: .destructive) { showingReportReasons = true }
-                                        if post.authorID != appState.currentProfile.id {
+                                        if post.authorID != nil, post.authorID != appState.currentProfile.id {
                                             Button("Block author", systemImage: "person.crop.circle.badge.xmark", role: .destructive) {
                                                 blockingAuthorID = post.authorID
                                             }
@@ -1060,6 +1384,19 @@ private struct ForumThreadView: View {
                                 .foregroundStyle(Color.liftTextSecondary)
                             ForEach(thread.post.attachments) { attachment in
                                 ForumMediaView(attachment: attachment)
+                            }
+                            if isAdministrator && !isDemoReadOnly {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text(thread.post.mediaReviewedAt == nil ? "Review this discussion and any media before approving." : "Media review completed.")
+                                        .font(.caption).foregroundStyle(Color.liftMuted)
+                                    HStack {
+                                        if thread.post.mediaReviewedAt == nil {
+                                            Button("Approve media") { moderationAction = "Restored" }
+                                        }
+                                        Button("Remove discussion", role: .destructive) { moderationAction = "Removed" }
+                                    }
+                                    .disabled(isModerating)
+                                }
                             }
                             discussionActions(for: thread.post)
                         }
@@ -1096,7 +1433,7 @@ private struct ForumThreadView: View {
                                 forumComment(
                                     row.comment,
                                     depth: row.depth,
-                                    hasReplies: thread.comments.contains { $0.parentCommentID == row.comment.id }
+                                    hasReplies: row.hasReplies
                                 )
                                     .id(row.comment.id)
                             }
@@ -1120,9 +1457,9 @@ private struct ForumThreadView: View {
         }
     }
 
-    var body: some View {
+    private var threadNavigation: some View {
         threadContent
-        .navigationTitle(communityName ?? "Discussion")
+        .navigationTitle(thread == nil ? "Discussion" : communityName ?? "Discussion")
         .navigationBarBackButtonHidden(!reply.isEmpty || isSubmittingReply)
         .toolbar {
             if isPresentedAsSheet || !reply.isEmpty || isSubmittingReply {
@@ -1134,23 +1471,30 @@ private struct ForumThreadView: View {
                 }
             }
         }
-        .interactiveDismissDisabled(!reply.isEmpty || isSubmittingReply)
+        .confirmationDialog("Confirm moderation", isPresented: Binding(get: { moderationAction != nil }, set: { if !$0 { moderationAction = nil } }), titleVisibility: .visible) {
+            if let action = moderationAction {
+                Button(action == "Restored" ? "I reviewed the content — approve" : "Remove discussion", role: action == "Removed" ? .destructive : nil) {
+                    Task { await moderate(action) }
+                }
+            }
+            Button("Cancel", role: .cancel) { moderationAction = nil }
+        }
+        .interactiveDismissDisabled(!reply.isEmpty || isSubmittingReply || isModerating)
         .confirmationDialog("Leave this reply?", isPresented: $confirmingReplyDiscard, titleVisibility: .visible) {
             Button("Keep draft & leave") { dismiss() }
             Button("Discard reply", role: .destructive) { reply = ""; replyingTo = nil; saveReplyDraft(); dismiss() }
             Button("Keep writing", role: .cancel) {}
         }
-        .onChange(of: appState.currentProfile.id) {
-            reply = ""
-            thread = nil
-            authors = [:]
-            dismiss()
-        }
+        .onChange(of: appState.currentProfile.id) { clearForAccountChange() }
         .onChange(of: reply) { saveReplyDraft() }
         .onChange(of: replyingTo) { saveReplyDraft() }
         .onChange(of: thread?.post) { _, updated in
             if let updated { onPostChange?(updated) }
         }
+    }
+
+    var body: some View {
+        threadNavigation
         .safeAreaInset(edge: .top) {
             if let feedback {
                 HStack { Label(feedback, systemImage: "checkmark.circle"); Spacer(); Button("Dismiss") { self.feedback = nil } }
@@ -1198,6 +1542,7 @@ private struct ForumThreadView: View {
             Text("The comment will be removed from the discussion.")
         }
         .sheet(isPresented: $showingEditSheet) {
+            if thread != nil {
             NavigationStack {
                 Form {
                     if editingCommentID == nil {
@@ -1230,6 +1575,7 @@ private struct ForumThreadView: View {
                     }
                 }
             }
+            }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if thread?.post.isLocked == true {
@@ -1253,7 +1599,7 @@ private struct ForumThreadView: View {
                     } else if let replyingTo,
                        let parent = thread?.comments.first(where: { $0.id == replyingTo }) {
                         HStack(spacing: 6) {
-                            Text("Replying to \(authorDisplayName(for: parent.authorID, isDemo: isDemoReadOnly))")
+                            Text("Replying to \(authorDisplayName(for: parent.authorID))")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(Color.liftMuted)
                             Spacer()
@@ -1291,26 +1637,22 @@ private struct ForumThreadView: View {
                 .background(Color.liftBackground)
             }
         }
-        .task { await load() }
+        .task(id: threadAccessKey) { await load() }
     }
 
     private func discussionActions(for post: ForumPost) -> some View {
         (dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(spacing: 9))) {
-            ForumVoteControls(score: post.voteCount, vote: post.currentUserVote, isDisabled: isDemoReadOnly || isUpdatingReaction) { direction in
+            ForumVoteControls(postID: post.id, score: post.voteCount, vote: post.currentUserVote, isDisabled: isDemoReadOnly || isUpdatingReaction) { direction in
                 Task { await toggleVote(direction) }
             }
 
             Spacer()
-            Menu {
-            ShareLink(
-                item: "\(post.title)\n\n\(post.body)",
-                subject: Text(post.title),
-                message: Text("Text from a Lift Rivals discussion")
-            ) {
-                Label("Share discussion text", systemImage: "text.quote")
+            if allowsTextSharing {
+                ShareLink(item: "\(post.title)\n\n\(post.body)", subject: Text(post.title)) {
+                    Image(systemName: "square.and.arrow.up").frame(minWidth: 44, minHeight: 44)
+                }
+                .accessibilityLabel("Share discussion text")
             }
-            } label: { Image(systemName: "square.and.arrow.up").frame(minWidth: 44, minHeight: 44) }
-            .accessibilityLabel("Share options")
             Button { Task { await toggleWatch() } } label: {
                 Label(isWatching ? "Watching" : "Watch", systemImage: isWatching ? "bell.fill" : "bell").font(.caption).frame(minHeight: 44)
             }
@@ -1338,19 +1680,8 @@ private struct ForumThreadView: View {
         return "Why are you reporting this \(target)?"
     }
 
-    private var forumAvatar: some View {
-        Group {
-            if let profile = post.authorID.flatMap { authors[$0] ?? appState.profileStore.profile(id: $0) } {
-                ProfileAvatar(profile: profile, size: 38)
-            } else {
-                Image(systemName: "person.crop.circle.fill").font(.title).foregroundStyle(Color.liftMuted).frame(width: 38, height: 38)
-            }
-        }
-    }
-
-    private func authorDisplayName(for authorID: UUID?, isDemo: Bool) -> String {
-        guard let authorID else { return "Deleted account" }
-        if isDemo { return "lift_rank_member" }
+    private func authorDisplayName(for authorID: UUID?) -> String {
+        guard let authorID else { return "Deleted user" }
         if authorID == appState.currentProfile.id {
             return appState.currentProfile.username.isEmpty ? "You" : "@\(appState.currentProfile.username)"
         }
@@ -1365,38 +1696,33 @@ private struct ForumThreadView: View {
         let isCollapsed = collapsedCommentIDs.contains(comment.id)
         let indentation = CGFloat(min(depth, 3) * (dynamicTypeSize.isAccessibilitySize ? 6 : 12))
         return HStack(alignment: .top, spacing: 10) {
-            if let profile = comment.authorID.flatMap { authors[$0] ?? appState.profileStore.profile(id: $0) } {
-                ProfileAvatar(profile: profile, size: 30)
-            } else { Image(systemName: "person.crop.circle").foregroundStyle(Color.liftMuted).frame(width: 30, height: 30) }
             VStack(alignment: .leading, spacing: 8) {
-                Button {
-                    if isCollapsed { collapsedCommentIDs.remove(comment.id) }
-                    else { collapsedCommentIDs.insert(comment.id) }
-                } label: {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(authorDisplayName(for: comment.authorID, isDemo: isDemoReadOnly))
-                                .font(LiftTypography.compactEmphasis)
-                                .foregroundStyle(Color.liftText)
-                            Text(LiftTimeFormatter.relativeNoSeconds(from: comment.createdAt))
-                                .font(.caption2)
-                                .foregroundStyle(Color.liftMuted)
-                        }
-                        if comment.authorID == post.authorID {
-                            Text("OP").font(.caption.weight(.bold)).foregroundStyle(Color.liftAccentText)
-                                .accessibilityLabel("Original poster")
-                        }
-                        Spacer(minLength: 0)
+                HStack(spacing: 6) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForumAuthorLink(profile: comment.authorID.flatMap { authors[$0] ?? appState.profileStore.profile(id: $0) },
+                                        name: authorDisplayName(for: comment.authorID),
+                                        identifier: "forum.comment.author.\(comment.id)")
+                        Text(LiftTimeFormatter.relativeNoSeconds(from: comment.createdAt))
+                            .font(.caption2).foregroundStyle(Color.liftMuted)
+                    }
+                    if comment.authorID != nil, comment.authorID == post.authorID {
+                        Text("OP").font(.caption.weight(.bold)).foregroundStyle(Color.liftAccentText)
+                            .accessibilityLabel("Original poster")
+                    }
+                    Spacer(minLength: 0)
+                    Button {
+                        if isCollapsed { collapsedCommentIDs.remove(comment.id) }
+                        else { collapsedCommentIDs.insert(comment.id) }
+                    } label: {
                         Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
                             .font(.caption).foregroundStyle(Color.liftMuted)
+                            .frame(minWidth: 44, minHeight: 44)
                     }
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(isCollapsed ? "Expand" : "Collapse") \(hasReplies ? "thread" : "comment") by \(authorDisplayName(for: comment.authorID))")
+                    .accessibilityValue(isCollapsed ? "Collapsed" : "Expanded")
+                    .accessibilityIdentifier("forum.comment.toggle.\(comment.id)")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("\(isCollapsed ? "Expand" : "Collapse") \(hasReplies ? "thread" : "comment") by \(authorDisplayName(for: comment.authorID, isDemo: isDemoReadOnly))")
-                .accessibilityValue(isCollapsed ? "Collapsed" : "Expanded")
-                .accessibilityIdentifier("forum.comment.toggle.\(comment.id)")
                 if isCollapsed {
                     Text("Comment collapsed").font(.caption).foregroundStyle(Color.liftMuted)
                 } else {
@@ -1432,7 +1758,7 @@ private struct ForumThreadView: View {
                             showingReportReasons = true
                         }
                         .disabled(isDemoReadOnly || isUpdatingReaction)
-                        if comment.authorID != appState.currentProfile.id && !isDemoReadOnly {
+                        if comment.authorID != nil, comment.authorID != appState.currentProfile.id && !isDemoReadOnly {
                             Button("Block author", systemImage: "person.crop.circle.badge.xmark", role: .destructive) {
                                 blockingAuthorID = comment.authorID
                             }
@@ -1465,14 +1791,14 @@ private struct ForumThreadView: View {
         }
     }
 
-    private func displayComments(from comments: [ForumComment]) -> [(comment: ForumComment, depth: Int)] {
+    private func displayComments(from comments: [ForumComment]) -> [(comment: ForumComment, depth: Int, hasReplies: Bool)] {
         let comments = comments.filter { $0.authorID.map { appState.isBlocked($0) } != true }
-        var rows: [(comment: ForumComment, depth: Int)] = []
+        var rows: [(comment: ForumComment, depth: Int, hasReplies: Bool)] = []
         let byParent = Dictionary(grouping: comments, by: \.parentCommentID)
         let commentIDs = Set(comments.map(\.id))
 
         func append(_ comment: ForumComment, depth: Int) {
-            rows.append((comment, depth))
+            rows.append((comment, depth, byParent[comment.id] != nil))
             guard !collapsedCommentIDs.contains(comment.id) else { return }
             for child in sortedComments(byParent[comment.id, default: []]) {
                 append(child, depth: depth + 1)
@@ -1504,42 +1830,101 @@ private struct ForumThreadView: View {
         appState.forumStore.replyDrafts[draftOwnerID, default: [:]][post.id] = reply.isEmpty ? nil : (reply, replyingTo)
     }
 
+    private func moderate(_ action: String) async {
+        guard !isModerating else { return }
+        isModerating = true
+        defer { isModerating = false }
+        let viewerID = appState.currentProfile.id
+        do {
+            try await appState.forumStore.moderate(postID: post.id, action: action, reason: "Administrator reviewed discussion")
+            guard viewerID == appState.currentProfile.id else { return }
+            if action == "Removed" {
+                onPostDeleted?()
+                dismiss()
+            } else {
+                await load()
+                if let updated = thread?.post { onPostChange?(updated) }
+            }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func clearForAccountChange() {
+        reply = ""
+        thread = nil
+        isAdministrator = false
+        authors = [:]
+        dismiss()
+    }
+
     private func load() async {
         let viewerID = appState.currentProfile.id
         if draftOwnerID == nil { draftOwnerID = viewerID }
         guard draftOwnerID == viewerID else { return }
+        let accessKey = threadAccessKey
+        let requestID = UUID()
+        threadRequestID = requestID
+        loadedThreadKey = nil
+        thread = nil
+        authors = [:]
+        communityName = nil
+        allowsTextSharing = false
+        isAdministrator = false
+        isWatching = false
+        commentVoteValues = [:]
         isLoadingThread = true
         error = nil
-        defer { isLoadingThread = false }
+        func isCurrentRequest() -> Bool {
+            !Task.isCancelled && accessKey == threadAccessKey && threadRequestID == requestID
+        }
+        defer { if isCurrentRequest() { isLoadingThread = false } }
+        guard appState.canPresentRemoteData, post.authorID.map(appState.isBlocked) != true else { return }
         if reply.isEmpty, let draft = appState.forumStore.replyDrafts[appState.currentProfile.id]?[post.id] {
             reply = draft.body
             replyingTo = draft.parentID
         }
         do {
-            let loadedThread = try await appState.forumStore.thread(postID: post.id)
-            guard viewerID == appState.currentProfile.id else { return }
+            let loadedThread = try await appState.forumStore.thread(postID: post.id, viewerID: viewerID)
+            guard isCurrentRequest() else { return }
+            loadedThreadKey = accessKey
+            isWatching = loadedThread?.isWatching ?? false
             thread = loadedThread
-            isWatching = thread?.isWatching ?? false
+            let administrator = try await appState.forumStore.isAdministrator()
+            guard isCurrentRequest() else { return }
+            isAdministrator = administrator
             commentVoteValues = Dictionary(uniqueKeysWithValues: (thread?.comments ?? []).compactMap { comment in
                 comment.currentUserVote.map { (comment.id, $0) }
             })
             if let groupID = post.communityID {
-                do { communityName = try await appState.forumStore.communities().first { $0.id == groupID }?.name }
-                catch { communityName = "Community unavailable" }
+                let directory = try? await appState.forumStore.directory(viewerID: viewerID)
+                guard isCurrentRequest() else { return }
+                let community = directory?.communities.first { $0.id == groupID }
+                communityName = community?.name
+                allowsTextSharing = community?.visibility.lowercased() == "public" && post.gymID == nil
             }
-            let authorIDs = Set(([post.authorID] + (thread?.comments.map(\.authorID) ?? [])).compactMap { $0 })
-            for authorID in authorIDs where authors[authorID] == nil {
-                do {
-                    let profile = try await appState.profileStore.publicProfile(userID: authorID)
-                    guard appState.currentProfile.id == viewerID else { return }
-                    authors[authorID] = profile
-                } catch { /* The discussion remains readable with an unavailable-author label. */ }
+            var seen = Set<UUID>()
+            let authorIDs = ([post.authorID] + (thread?.comments.map(\.authorID) ?? [])).compactMap { $0 }.filter {
+                seen.insert($0).inserted && !appState.isBlocked($0) && !isDemoReadOnly
+            }
+            for start in stride(from: 0, to: authorIDs.count, by: 4) {
+                guard isCurrentRequest() else { return }
+                await withTaskGroup(of: (UUID, UserProfile?).self) { group in
+                    for id in authorIDs.dropFirst(start).prefix(4) {
+                        group.addTask { @MainActor [store = appState.profileStore] in
+                            (id, try? await store.publicProfile(userID: id))
+                        }
+                    }
+                    for await (id, profile) in group where isCurrentRequest() {
+                        authors[id] = profile
+                    }
+                }
             }
 #if DEBUG
             if thread == nil, isDemoReadOnly { thread = ForumDemoContent.thread(for: post) }
 #endif
         } catch let loadError {
+            guard isCurrentRequest() else { return }
 #if DEBUG
+            if isDemoReadOnly { loadedThreadKey = accessKey }
             if isDemoReadOnly { thread = ForumDemoContent.thread(for: post) }
             else { error = loadError.localizedDescription }
 #else
@@ -1549,19 +1934,21 @@ private struct ForumThreadView: View {
     }
 
     private func toggleVote(_ direction: Int) async {
+        let accessKey = threadAccessKey
         guard !isUpdatingReaction, let current = thread?.post else { return }
         isUpdatingReaction = true
         defer { isUpdatingReaction = false }
         let viewerID = appState.currentProfile.id
         do {
             let updated = try await appState.forumStore.toggleVote(on: current, direction: direction)
-            guard viewerID == appState.currentProfile.id else { return }
+            guard viewerID == appState.currentProfile.id, accessKey == threadAccessKey else { return }
             thread?.post = updated
             error = nil
         } catch { self.error = error.localizedDescription }
     }
 
     private func toggleCommentVote(_ comment: ForumComment) async {
+        let accessKey = threadAccessKey
         guard !isUpdatingReaction else { return }
         isUpdatingReaction = true
         defer { isUpdatingReaction = false }
@@ -1569,6 +1956,7 @@ private struct ForumThreadView: View {
         let nextValue: Int? = previousValue == 1 ? nil : 1
         do {
             try await appState.forumStore.vote(commentID: comment.id, value: nextValue)
+            guard accessKey == threadAccessKey else { return }
             if let nextValue { commentVoteValues[comment.id] = nextValue }
             else { commentVoteValues.removeValue(forKey: comment.id) }
             updateCommentVoteCount(comment, previousValue: previousValue, nextValue: nextValue)
@@ -1576,6 +1964,7 @@ private struct ForumThreadView: View {
     }
 
     private func toggleCommentDownvote(_ comment: ForumComment) async {
+        let accessKey = threadAccessKey
         guard !isUpdatingReaction else { return }
         isUpdatingReaction = true
         defer { isUpdatingReaction = false }
@@ -1583,6 +1972,7 @@ private struct ForumThreadView: View {
         let nextValue: Int? = previousValue == -1 ? nil : -1
         do {
             try await appState.forumStore.vote(commentID: comment.id, value: nextValue)
+            guard accessKey == threadAccessKey else { return }
             if let nextValue { commentVoteValues[comment.id] = nextValue }
             else { commentVoteValues.removeValue(forKey: comment.id) }
             updateCommentVoteCount(comment, previousValue: previousValue, nextValue: nextValue)
@@ -1610,13 +2000,16 @@ private struct ForumThreadView: View {
     }
 
     private func toggleWatch() async {
+        let accessKey = threadAccessKey
         guard !isUpdatingReaction else { return }
         isUpdatingReaction = true
         defer { isUpdatingReaction = false }
         let nextValue = !isWatching
         do {
             try await appState.forumStore.watch(postID: post.id, watched: nextValue)
+            guard accessKey == threadAccessKey else { return }
             isWatching = nextValue
+            feedback = nextValue ? "Saved in Feed → Watching. Check your inbox for replies." : "Removed from Watching."
             error = nil
         } catch let watchError { error = watchError.localizedDescription }
     }
@@ -1686,6 +2079,7 @@ private struct ForumThreadView: View {
     }
 
     private func saveEdit() async {
+        let accessKey = threadAccessKey
         let body = editBody.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !body.isEmpty, !editTooLong, !isSavingEdit else { return }
         isSavingEdit = true
@@ -1693,6 +2087,7 @@ private struct ForumThreadView: View {
         do {
             if let editingCommentID {
                 let updated = try await appState.forumStore.updateComment(commentID: editingCommentID, body: body)
+                guard accessKey == threadAccessKey else { return }
                 if let thread {
                     self.thread = ForumThread(post: thread.post, comments: thread.comments.map { $0.id == editingCommentID ? updated : $0 })
                 }
@@ -1700,6 +2095,7 @@ private struct ForumThreadView: View {
                 let title = editTitle.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !title.isEmpty else { return }
                 let updated = try await appState.forumStore.updatePost(postID: post.id, title: title, body: body)
+                guard accessKey == threadAccessKey else { return }
                 if let thread { self.thread = ForumThread(post: updated, comments: thread.comments) }
             }
             showingEditSheet = false
@@ -1725,9 +2121,39 @@ private struct ForumThreadView: View {
     }
 }
 
-private struct FriendTrainingActivityView: View {
+struct FriendTrainingActivityView: View {
     @EnvironmentObject private var appState: AppState
+    var discussions: [ForumPost] = []
+    var groups: [ForumCommunity] = []
+    var selectCommunity: ((UUID?) -> Void)?
+    var removePost: ((UUID) -> Void)?
+    var hasMore = false
+    var loadMore: (() async -> Void)?
+    var refreshDiscussions: (() async -> Void)?
+    var discussionError: String?
+    @State private var showingFriends = false
     @State private var activities: [FriendTrainingActivity] = []
+    private enum Event: Identifiable {
+        case discussion(ForumPost)
+        case activity(FriendTrainingActivity)
+
+        var id: String {
+            switch self {
+            case .discussion(let post): return "discussion-\(post.id)"
+            case .activity(let activity): return "activity-\(activity.id)"
+            }
+        }
+        var date: Date {
+            switch self {
+            case .discussion(let post): return post.createdAt
+            case .activity(let activity): return activity.occurredAt
+            }
+        }
+    }
+    private var events: [Event] {
+        let visible = activities.filter { !appState.isBlocked($0.ownerID) }
+        return (visible.map(Event.activity) + discussions.map(Event.discussion)).sorted { $0.date > $1.date }
+    }
     @State private var isLoading = true
     @State private var loadError: String?
     @State private var profileError: String?
@@ -1737,85 +2163,117 @@ private struct FriendTrainingActivityView: View {
         AppBackground {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    Button("Friends and requests", systemImage: "person.2") {
-                        appState.router.sheet = .friendRequests
+                    HStack {
+                        Button("Friends and requests", systemImage: "person.2") { showingFriends = true }
+                            .frame(minHeight: 44)
+                        Spacer()
+                        Button { appState.router.sheet = .settings(.privacy) } label: {
+                            Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
+                        }
+                        .accessibilityLabel("Activity sharing settings")
                     }
-                    .frame(minHeight: 44)
-                    Button("Activity sharing settings", systemImage: "slider.horizontal.3") { appState.showingSettings = true }
-                        .font(.subheadline).frame(minHeight: 44)
+                    .font(.subheadline.weight(.semibold))
                     if isLoading {
                         ProgressView().frame(maxWidth: .infinity).padding(32)
                     } else if let loadError {
                         LiftEmptyState(title: "Friend activity unavailable", message: loadError,
                                        actionTitle: "Retry", action: { Task { await load() } })
-                    } else if activities.isEmpty {
-                        LiftEmptyState(title: "No friend activity yet",
-                                       message: "When friends choose to share a workout start or new top lift, it appears here.")
+                    }
+                    if let discussionError {
+                        Text(discussionError).foregroundStyle(Color.liftRed)
+                        Button("Retry") { Task { await refreshDiscussions?() } }
+                    }
+                    if events.isEmpty && !isLoading && loadError == nil && discussionError == nil {
+                        LiftEmptyState(title: selectCommunity == nil ? "No friend activity yet" : "Nothing to show yet",
+                                       message: selectCommunity == nil ? "Shared workout starts and top lifts appear here." : "Join communities and connect with friends to see updates here.")
                     } else {
                         if let profileError {
                             Text(profileError).font(.caption).foregroundStyle(Color.liftRed)
                         }
-                        ForEach(activities) { activity in
-                            Button {
-                                Task { await openProfile(activity.ownerID) }
-                            } label: {
-                                LiftCard {
-                                    HStack(spacing: 12) {
-                                        Image(systemName: activity.kind == .workoutStarted ? "figure.strengthtraining.traditional" : "dumbbell.fill")
-                                            .foregroundStyle(Color.liftAccentText)
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            Text("\(activity.displayName) \(activity.kind == .workoutStarted ? "started a workout" : "shared a new top lift")")
-                                                .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(Color.liftText)
-                                            if let lift = activity.lift {
-                                                Text(lift.exerciseName)
-                                                    .font(LiftTypography.cardTitle)
-                                                    .foregroundStyle(Color.liftText)
-                                                Text(MeasurementFormatting.recordedLiftSetText(
-                                                    weight: MeasurementFormatting.displayWeight(lift.normalizedWeightKilograms, unit: appState.currentProfile.preferredUnit),
-                                                    unit: appState.currentProfile.preferredUnit,
-                                                    repetitions: lift.repetitions, includeRepLabel: true
-                                                ))
-                                                .font(.title3.weight(.semibold))
-                                                .foregroundStyle(Color.liftAccentText)
-                                                .accessibilityIdentifier("feed.friendActivity.liftWeight")
-                                                VerificationBadge(evidenceStatus: lift.resolvedEvidenceStatus, compact: true)
-                                                if !lift.caption.isEmpty {
-                                                    Text(lift.caption).font(.subheadline).foregroundStyle(Color.liftText)
-                                                }
-                                            } else if activity.kind == .workoutStarted {
-                                                Text("Workout started · Session details are private")
-                                                    .font(.subheadline).foregroundStyle(Color.liftMuted)
-                                            }
-                                            Text(activity.occurredAt.formatted(date: .abbreviated, time: .shortened))
-                                                .font(.caption)
-                                                .foregroundStyle(Color.liftMuted)
-                                        }
-                                        Spacer(minLength: 0)
-                                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(Color.liftMuted)
-                                    }
-                                }
+                        ForEach(events) { event in
+                            switch event {
+                            case .discussion(let post):
+                                ForumPostCard(post: post, community: groups.first { $0.id == post.communityID },
+                                              onCommunitySelected: { selectCommunity?(post.communityID) },
+                                              onPostDeleted: { removePost?(post.id) })
+                                    .padding(.horizontal, -LiftDesign.screenHorizontalPadding)
+                            case .activity(let activity):
+                                activityRow(activity)
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityHint("Opens this athlete's profile")
                         }
                     }
+                    if hasMore {
+                        Button("Load more discussions") { Task { await loadMore?() } }.frame(minHeight: 44)
+                    }
                 }
-                .padding(LiftDesign.screenHorizontalPadding)
-                .padding(.bottom, 86)
+                .padding(.horizontal, LiftDesign.screenHorizontalPadding)
+                .padding(.bottom, 24)
             }
-            .refreshable { await load() }
+            .refreshable {
+                await load()
+                await refreshDiscussions?()
+            }
         }
         .task { await load() }
+        .sheet(isPresented: $showingFriends) {
+            NavigationStack { FriendRequestsView(showRequests: false) }
+                .environmentObject(appState)
+        }
         .sheet(item: $selectedProfile) { profile in
             NavigationStack { ProfileView(profile: profile, surface: .public) }
                 .environmentObject(appState)
         }
     }
 
+    private func activityRow(_ activity: FriendTrainingActivity) -> some View {
+        Button {
+            Task { await openProfile(activity.ownerID) }
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: activity.kind == .workoutStarted ? "figure.strengthtraining.traditional" : "dumbbell.fill")
+                    .foregroundStyle(Color.liftAccentText)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(activity.displayName) \(activity.kind == .workoutStarted ? "started a workout" : "shared a new top lift")")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color.liftText)
+                    if let lift = activity.lift {
+                        Text(lift.exerciseName)
+                            .font(LiftTypography.cardTitle)
+                            .foregroundStyle(Color.liftText)
+                        Text(MeasurementFormatting.recordedLiftSetText(
+                            weight: MeasurementFormatting.displayWeight(lift.normalizedWeightKilograms, unit: appState.currentProfile.preferredUnit),
+                            unit: appState.currentProfile.preferredUnit,
+                            repetitions: lift.repetitions, includeRepLabel: true
+                        ))
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(Color.liftAccentText)
+                        .accessibilityIdentifier("feed.friendActivity.liftWeight")
+                        VerificationBadge(evidenceStatus: lift.resolvedEvidenceStatus, compact: true)
+                        if !lift.caption.isEmpty {
+                            Text(lift.caption).font(.subheadline).foregroundStyle(Color.liftText)
+                        }
+                    } else if activity.kind == .workoutStarted {
+                        Text("Workout started · Session details are private")
+                            .font(.subheadline).foregroundStyle(Color.liftMuted)
+                    }
+                    Text(activity.occurredAt.formatted(date: .abbreviated, time: .shortened))
+                        .font(.caption)
+                        .foregroundStyle(Color.liftMuted)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(Color.liftMuted)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Opens this athlete's profile")
+        .padding(.vertical, 10)
+        .overlay(alignment: .bottom) { Divider() }
+    }
+
     private func load() async {
         let viewerID = appState.currentProfile.id
         isLoading = true
+        activities = []
         loadError = nil
         do {
             let loaded = try await appState.profileStore.friendTrainingActivity()

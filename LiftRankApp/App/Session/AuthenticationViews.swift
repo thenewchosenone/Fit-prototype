@@ -49,6 +49,18 @@ struct AuthenticationView: View {
                             .background(Color.liftGold.opacity(0.09))
                             .clipShape(RoundedRectangle(cornerRadius: 12))
                     } else {
+                        if case .failure(let message) = appState.accountStatus {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(message)
+                                    .font(.subheadline)
+                                    .foregroundStyle(Color.liftMuted)
+                                Button("Retry account connection") {
+                                    Task { await appState.restoreAccount() }
+                                }
+                                .disabled(appState.accountOperationInProgress)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                         Picker("Account action", selection: $mode) {
                             Text("Sign In").tag("Sign In")
                             Text("Create Account").tag("Create Account")

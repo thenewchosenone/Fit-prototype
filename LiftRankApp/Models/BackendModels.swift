@@ -52,9 +52,14 @@ struct ProfilePrivacySettings: Codable, Equatable {
     var friendListAudience: PrivacyAudience = .friends
     var showLiftVideos: Bool = true
     var workoutStatsAudience: PrivacyAudience? = nil
+    var shareWorkoutComparisons: Bool? = nil
     var shareWorkoutStartsWithFriends: Bool? = nil
     var sharePRsWithFriends: Bool? = nil
     var gymOvertakeAlerts: Bool? = nil
+
+    var sharesWorkoutStatsPublicly: Bool {
+        profileAudience == .publicProfile && workoutStatsAudience == .publicProfile
+    }
 }
 
 // Only the account preferences owned by Settings; never a full profile snapshot.
@@ -74,6 +79,7 @@ struct ProfileSettingsSnapshot: Equatable {
             "friend_list_audience": privacy.friendListAudience.rawValue,
             "show_lift_videos": String(privacy.showLiftVideos),
             "workout_stats_audience": (privacy.workoutStatsAudience ?? .privateProfile).rawValue,
+            "share_workout_comparisons": String(privacy.shareWorkoutComparisons ?? false),
             "share_workout_starts_with_friends": String(privacy.shareWorkoutStartsWithFriends ?? false),
             "share_prs_with_friends": String(privacy.sharePRsWithFriends ?? false),
             "gym_overtake_alerts": String(privacy.gymOvertakeAlerts ?? false)

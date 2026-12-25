@@ -12,13 +12,13 @@ struct WorkoutProgramTemplateDetailView: View {
     @State private var method: WorkoutProgressionMethod
     @State private var startDate = Date.now
     @State private var scheduledWeekdays: [Int]
-    @State private var flexibleSessionOrder = false
     @State private var trainingMaxInputs: [String: String] = [:]
     @State private var originalTrainingMaxInputs: [String: String] = [:]
     @State private var originalTrainingMaxKilograms: [String: Double] = [:]
     @State private var startingNewCycle = false
     @State private var didStart = false
-    @State private var editingExisting = false
+    @State private var editingPlan: (id: UUID, template: WorkoutProgramTemplate)?
+    @State private var setupSaveFailed = false
     @State private var confirmingDiscard = false
     @State private var originalSetup: (days: Int, method: WorkoutProgressionMethod, date: Date, weekdays: [Int], inputs: [String: String])?
     private var hasDraftChanges: Bool {
@@ -28,12 +28,12 @@ struct WorkoutProgramTemplateDetailView: View {
             || trainingMaxInputs != originalSetup.inputs
     }
     @State private var expandedSessionIndices: Set<Int> = [0]
+    @State private var previewWeek = 1
 
     init(template: WorkoutProgramTemplate, editingPlanID: UUID? = nil, onUsePlan: (() -> Void)? = nil) {
         self.onUsePlan = onUsePlan
         self.sourceTemplate = template
         self.editingPlanID = editingPlanID
-        _editingExisting = State(initialValue: editingPlanID != nil)
         _trainingDays = State(initialValue: template.daysPerWeek)
         _method = State(initialValue: template.defaultProgression)
         _scheduledWeekdays = State(initialValue: template.sessions.map(\.dayIndex))
@@ -43,8 +43,10 @@ struct WorkoutProgramTemplateDetailView: View {
         WorkoutProgramCatalog.scheduleVariants(for: sourceTemplate)
     }
 
+    private var editingExisting: Bool { editingPlan != nil }
+
     private var template: WorkoutProgramTemplate {
-        scheduleVariants.first { $0.daysPerWeek == trainingDays } ?? sourceTemplate
+        editingPlan?.template ?? scheduleVariants.first { $0.daysPerWeek == trainingDays } ?? sourceTemplate
     }
 
     private var progressionMethods: [WorkoutProgressionMethod] {
@@ -52,8 +54,11 @@ struct WorkoutProgramTemplateDetailView: View {
     }
 
     private var canStart: Bool {
-        appState.activeWorkout == nil && !didStart && Set(scheduledWeekdays).count == scheduledWeekdays.count &&
-            (method != .percentage || template.requiredTrainingMaxExerciseIDs.allSatisfy { parsedTrainingMaxKilograms[$0, default: 0] > 0 })
+        appState.activeWorkout == nil && !didStart &&
+            (editingExisting || WorkoutProgramCatalog.canEnroll(template)) &&
+            scheduledWeekdays.count == template.sessions.count &&
+            Set(scheduledWeekdays).count == scheduledWeekdays.count &&
+            template.acceptsProgression(method, trainingMaxKilograms: parsedTrainingMaxKilograms)
     }
 
     private var parsedTrainingMaxKilograms: [String: Double] {
@@ -82,7 +87,8 @@ struct WorkoutProgramTemplateDetailView: View {
     private func preview(_ base: WorkoutProgramExerciseTemplate, sessionIndex: Int, exerciseIndex: Int) -> WorkoutExercisePrescription? {
         appState.programPreviewPrescription(
             base,
-            templateID: template.id, sessionIndex: sessionIndex, exerciseIndex: exerciseIndex,
+            templateID: template.id, templateVersion: template.version,
+            sessionIndex: sessionIndex, exerciseIndex: exerciseIndex, week: previewWeek,
             method: method, trainingMaxKilograms: parsedTrainingMaxKilograms
         )
     }
@@ -101,29 +107,27 @@ struct WorkoutProgramTemplateDetailView: View {
                                     Text("Resume keeps your schedule and progress.")
                                         .font(.caption).foregroundStyle(Color.liftMuted)
                                     DisclosureGroup("Other setup options") {
-                                    Button("Edit existing setup") {
-                                        guard let settings = appState.workoutPlanProgressionSettings.first(where: { $0.planID == existingPlan.id }) else { return }
-                                        startDate = settings.startedAt
-                                        trainingDays = settings.scheduledWeekdays.count
-                                        scheduledWeekdays = settings.scheduledWeekdays
-                                        flexibleSessionOrder = existingPlan.queueEnabled
-                                        method = settings.method
-                                        trainingMaxInputs = settings.trainingMaxKilograms.mapValues {
-                                            MeasurementFormatting.convert($0, from: .kilograms, to: appState.currentProfile.preferredUnit).formatted(.number.grouping(.never).precision(.fractionLength(1)))
+                                        if let settings = appState.workoutPlanProgressionSettings.first(where: { $0.planID == existingPlan.id }),
+                                           let saved = WorkoutProgramCatalog.template(id: settings.sourceTemplateID, version: settings.sourceTemplateVersion) {
+                                            Button("Edit existing setup") {
+                                                editSetup(settings, template: saved)
+                                            }
+                                            .disabled(appState.activeWorkout != nil)
+                                        } else {
+                                            Text("This saved program version is unavailable. You can still edit individual exercises.")
+                                                .font(.caption).foregroundStyle(Color.liftMuted)
                                         }
-                                        originalTrainingMaxInputs = trainingMaxInputs
-                                        originalTrainingMaxKilograms = settings.trainingMaxKilograms
-                                        originalSetup = (trainingDays, method, startDate, scheduledWeekdays, trainingMaxInputs)
-                                        editingExisting = true
-                                    }
-                                    .disabled(appState.activeWorkout != nil)
-                                    Button("Set up a new cycle") { startingNewCycle = true }
-                                        .disabled(appState.activeWorkout != nil)
+                                        Button("Set up a new cycle") { startingNewCycle = true }
+                                            .disabled(appState.activeWorkout != nil)
                                     }
                                 }
                             }
                         } else {
                             setup
+                            if !editingExisting && !WorkoutProgramCatalog.canEnroll(template) {
+                                Text("New enrollment is currently unavailable for this program.")
+                                    .font(.caption).foregroundStyle(Color.liftMuted)
+                            }
                         }
                         if appState.activeWorkout != nil {
                             Text("Finish or discard your active workout before changing programs.")
@@ -138,28 +142,7 @@ struct WorkoutProgramTemplateDetailView: View {
                 .accessibilityIdentifier("training.programPreview.screen")
                 .safeAreaInset(edge: .bottom) {
                     Button(editingExisting ? "Save setup changes" : (existingPlan != nil && !startingNewCycle ? (existingPlan?.id == appState.selectedWorkoutPlanID ? "View current plan" : "Use plan") : "Start new 12-week cycle")) {
-                        if editingExisting, let existingPlan {
-                            if appState.updateWorkoutProgramSetup(planID: existingPlan.id, startDate: startDate, scheduledWeekdays: scheduledWeekdays, method: method, trainingMaxKilograms: parsedTrainingMaxKilograms, flexibleSessionOrder: flexibleSessionOrder) { dismiss() }
-                            return
-                        }
-                        if let existingPlan, !startingNewCycle, !editingExisting {
-                            if existingPlan.id == appState.selectedWorkoutPlanID || appState.selectWorkoutPlan(existingPlan.id) { onUsePlan?(); dismiss() }
-                            return
-                        }
-                        guard !didStart else { return }
-                        didStart = true
-                        if appState.startWorkoutProgram(
-                            template: template,
-                            startDate: startDate,
-                            scheduledWeekdays: scheduledWeekdays,
-                            method: method,
-                            trainingMaxKilograms: parsedTrainingMaxKilograms
-                        ) != nil {
-                            if flexibleSessionOrder {
-                                _ = appState.setSelectedPlanQueueEnabled(true)
-                            }
-                            dismiss()
-                        } else { didStart = false }
+                        confirmSetup()
                     }
                     .buttonStyle(LiftPrimaryButtonStyle())
                     .disabled((appState.activeWorkout != nil && (existingPlan?.id != appState.selectedWorkoutPlanID || startingNewCycle || editingExisting)) || didStart || ((existingPlan == nil || startingNewCycle || editingExisting) && !canStart))
@@ -185,7 +168,7 @@ struct WorkoutProgramTemplateDetailView: View {
                 if editingExisting || startingNewCycle {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("Preview") {
-                            editingExisting = false
+                            editingPlan = nil
                             startingNewCycle = false
                         }
                     }
@@ -193,20 +176,16 @@ struct WorkoutProgramTemplateDetailView: View {
             }
             .onAppear {
                 if scheduleVariants.count > 1, let existingPlan,
-                   let settings = appState.workoutPlanProgressionSettings.first(where: { $0.planID == existingPlan.id }) {
-                    trainingDays = settings.scheduledWeekdays.count
-                    scheduledWeekdays = settings.scheduledWeekdays
+                   let settings = appState.workoutPlanProgressionSettings.first(where: { $0.planID == existingPlan.id }),
+                   let saved = WorkoutProgramCatalog.template(id: settings.sourceTemplateID, version: settings.sourceTemplateVersion) {
+                    trainingDays = saved.daysPerWeek
+                    scheduledWeekdays = usableWeekdays(settings.scheduledWeekdays, for: saved)
                     method = settings.method
                 }
-                if let editingPlanID,
-                   let settings = appState.workoutPlanProgressionSettings.first(where: { $0.planID == editingPlanID }) {
-                    startDate = settings.startedAt
-                    trainingDays = settings.scheduledWeekdays.count
-                    scheduledWeekdays = settings.scheduledWeekdays
-                    method = settings.method
-                    trainingMaxInputs = settings.trainingMaxKilograms.mapValues {
-                        MeasurementFormatting.convert($0, from: .kilograms, to: appState.currentProfile.preferredUnit).formatted(.number.grouping(.never).precision(.fractionLength(1)))
-                    }
+                if let editingPlanID, originalSetup == nil,
+                   let settings = appState.workoutPlanProgressionSettings.first(where: { $0.planID == editingPlanID }),
+                   let saved = WorkoutProgramCatalog.template(id: settings.sourceTemplateID, version: settings.sourceTemplateVersion) {
+                    editSetup(settings, template: saved)
                 }
                 seedTrainingMaxesIfNeeded()
                 if originalSetup == nil { originalSetup = (trainingDays, method, startDate, scheduledWeekdays, trainingMaxInputs) }
@@ -220,6 +199,58 @@ struct WorkoutProgramTemplateDetailView: View {
             Button("Discard changes", role: .destructive) { dismiss() }
             Button("Keep editing", role: .cancel) {}
         }
+        .alert("Couldn’t save program setup", isPresented: $setupSaveFailed) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Open the saved plan again to check its current setup.")
+        }
+    }
+
+    private func confirmSetup() {
+        if let editingPlan {
+            guard appState.workoutPlanProgressionSettings.contains(where: {
+                $0.planID == editingPlan.id && $0.sourceTemplateID == editingPlan.template.id &&
+                    $0.sourceTemplateVersion == editingPlan.template.version
+            }), appState.updateWorkoutProgramSetup(
+                planID: editingPlan.id, startDate: startDate, scheduledWeekdays: scheduledWeekdays,
+                method: method, trainingMaxKilograms: parsedTrainingMaxKilograms
+            ) else {
+                setupSaveFailed = true
+                return
+            }
+            dismiss()
+            return
+        }
+        if let existingPlan, !startingNewCycle, !editingExisting {
+            if existingPlan.id == appState.selectedWorkoutPlanID || appState.selectWorkoutPlan(existingPlan.id) { onUsePlan?(); dismiss() }
+            return
+        }
+        guard !didStart else { return }
+        didStart = true
+        if appState.startWorkoutProgram(
+            template: template,
+            startDate: startDate,
+            scheduledWeekdays: scheduledWeekdays,
+            method: method,
+            trainingMaxKilograms: parsedTrainingMaxKilograms
+        ) != nil {
+            dismiss()
+        } else { didStart = false }
+    }
+
+    private func editSetup(_ settings: WorkoutPlanProgressionSettings, template: WorkoutProgramTemplate) {
+        editingPlan = (settings.planID, template)
+        startDate = settings.startedAt
+        trainingDays = template.daysPerWeek
+        scheduledWeekdays = usableWeekdays(settings.scheduledWeekdays, for: template)
+        method = settings.method
+        trainingMaxInputs = settings.trainingMaxKilograms.mapValues {
+            MeasurementFormatting.convert($0, from: .kilograms, to: appState.currentProfile.preferredUnit)
+                .formatted(.number.grouping(.never).precision(.fractionLength(1)))
+        }
+        originalTrainingMaxInputs = trainingMaxInputs
+        originalTrainingMaxKilograms = settings.trainingMaxKilograms
+        originalSetup = (trainingDays, method, startDate, scheduledWeekdays, trainingMaxInputs)
     }
 
     private var overview: some View {
@@ -411,16 +442,17 @@ struct WorkoutProgramTemplateDetailView: View {
         }
         let setsByMuscle = template.sessions.enumerated().reduce(into: [String: Int]()) { totals, session in
             for (exerciseIndex, prescription) in session.element.exercises.enumerated() {
-                let exercise = templateExercise(for: prescription)
-                let sets = preview(prescription, sessionIndex: session.offset, exerciseIndex: exerciseIndex)?.sets ?? prescription.sets
-                for muscle in exercise.resolvedMuscleProfile.primary {
+                let generated = preview(prescription, sessionIndex: session.offset, exerciseIndex: exerciseIndex)
+                let profile = generated?.muscleProfile ?? templateExercise(for: prescription).resolvedMuscleProfile
+                let sets = generated?.sets ?? prescription.sets
+                for muscle in profile.primary {
                     totals[muscle.displayName, default: 0] += sets
                 }
             }
         }
         let allExpanded = expandedSessionIndices.count == template.sessions.count
         let previewHeading = VStack(alignment: .leading, spacing: 3) {
-            Text("Template · Week 1 preview")
+            Text("Template · Week \(previewWeek) preview")
                 .font(LiftTypography.sectionTitle)
             Text("Tap a training day to view its exercises")
                 .font(.caption)
@@ -447,6 +479,14 @@ struct WorkoutProgramTemplateDetailView: View {
                     expandButton
                 }
             }
+
+            Picker("Preview week", selection: $previewWeek) {
+                ForEach(1...12, id: \.self) { week in
+                    Text("Week \(week)").tag(week)
+                }
+            }
+            .pickerStyle(.menu)
+            .frame(minHeight: 44)
 
             if dynamicTypeSize.isAccessibilitySize {
                 VStack(spacing: 8) {
@@ -504,7 +544,8 @@ struct WorkoutProgramTemplateDetailView: View {
     private func weeklySessionCard(_ session: WorkoutProgramSessionTemplate, index: Int) -> some View {
         let isExpanded = expandedSessionIndices.contains(index)
         let setCount = session.exercises.enumerated().reduce(0) { $0 + (preview($1.element, sessionIndex: index, exerciseIndex: $1.offset)?.sets ?? 0) }
-        let weekday = Calendar.current.weekdayName(for: scheduledWeekdays[index])
+        let day = scheduledWeekdays.indices.contains(index) ? scheduledWeekdays[index] : session.dayIndex
+        let weekday = Calendar.current.weekdayName(for: day)
 
         return VStack(alignment: .leading, spacing: 0) {
             Button {
@@ -577,7 +618,8 @@ struct WorkoutProgramTemplateDetailView: View {
                 VStack(spacing: 0) {
                     ForEach(Array(session.exercises.enumerated()), id: \.offset) { exerciseIndex, prescription in
                         let generated = preview(prescription, sessionIndex: index, exerciseIndex: exerciseIndex)
-                        let exercise = templateExercise(for: prescription)
+                        let exercise = appState.trainingExerciseLibrary.first { $0.id == generated?.exerciseID }
+                            ?? templateExercise(for: prescription)
                         let setRepText = "\(generated?.sets ?? prescription.sets) × \(generated?.reps ?? prescription.reps)"
                         let targetText: String? = {
                             if let load = generated?.targetLoadKilograms {
@@ -722,6 +764,11 @@ struct WorkoutProgramTemplateDetailView: View {
 
     private func weekdayBinding(_ index: Int) -> Binding<Int> {
         Binding(get: { scheduledWeekdays[index] }, set: { scheduledWeekdays[index] = $0 })
+    }
+
+    private func usableWeekdays(_ days: [Int], for template: WorkoutProgramTemplate) -> [Int] {
+        if days.count == template.sessions.count, days.allSatisfy({ (1...7).contains($0) }) { return days }
+        return template.sessions.map(\.dayIndex)
     }
 
     private func exerciseName(_ id: String) -> String {

@@ -6,8 +6,7 @@ struct ExerciseLibraryDetailView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let exercise: TrainingExerciseCatalogItem
-    private let machineLoadType: MachineLoadType?
-    private let filtersByMachineLoadType: Bool
+    @State private var setupFilter: ExerciseHistorySetupFilter
     @State private var selectedTab: ExerciseDetailTab = .about
     @State private var chartMetric: ExerciseChartMetric = .estimatedMax
     @State private var selectedWorkout: CompletedWorkout?
@@ -17,13 +16,15 @@ struct ExerciseLibraryDetailView: View {
     init(
         exercise: TrainingExerciseCatalogItem,
         startsOnHistory: Bool = false,
+        startsOnStrength: Bool = false,
         machineLoadType: MachineLoadType? = nil,
         filtersByMachineLoadType: Bool = false
     ) {
         self.exercise = exercise
-        self.machineLoadType = machineLoadType
-        self.filtersByMachineLoadType = filtersByMachineLoadType
-        _selectedTab = State(initialValue: startsOnHistory ? .history : .about)
+        _setupFilter = State(initialValue: filtersByMachineLoadType ? .setup(machineLoadType) : .all)
+        let usesWeight = ExerciseTrackingKind(exercise.trackingType) == .weightReps
+        let progressTab: ExerciseDetailTab = usesWeight ? .charts : .history
+        _selectedTab = State(initialValue: startsOnStrength ? progressTab : (startsOnHistory ? .history : .about))
     }
 
     private enum ExerciseDetailTab: String, CaseIterable, Identifiable {
@@ -49,33 +50,19 @@ struct ExerciseLibraryDetailView: View {
     private var substitutes: [ExerciseSubstitutionRecommendation] {
         appState.substitutionRecommendations(for: exercise, limit: 5)
     }
+    private var showsSetupFilter: Bool {
+        MachineLoadType.applies(to: exercise.equipment, trackingType: exercise.trackingType)
+    }
     private var history: [ExerciseHistoryEntry] {
-        let entries = appState.exerciseHistory(for: exercise.id)
-        guard filtersByMachineLoadType else { return entries }
-        return entries.filter { entry in
-            entry.workout.exercises.first(where: { $0.exerciseID == exercise.id })?.machineLoadType == machineLoadType
-        }
+        appState.exerciseHistory(for: exercise.id, setupFilter: setupFilter)
     }
     private var records: ExerciseRecords {
-        guard filtersByMachineLoadType else { return appState.exerciseRecords(for: exercise.id) }
-        let sets = history.flatMap(\.sets).compactMap { set -> (weight: Double, reps: Int, workoutID: UUID?)? in
-            guard let weight = set.weight, weight > 0, let reps = set.reps, reps > 0 else { return nil }
-            let kilograms = set.recordedUnit == .kilograms ? weight : RankingCalculator.poundsToKilograms(weight)
-            return (kilograms, reps, set.workoutID)
-        }
-        let estimatedMaxes = sets.filter { (1...10).contains($0.reps) }.map {
-            (value: RankingCalculator.epleyOneRepMax(weight: $0.weight, repetitions: $0.reps), workoutID: $0.workoutID)
-        }
-        return ExerciseRecords(
-            bestEstimatedOneRepMaxKilograms: estimatedMaxes.max { $0.value < $1.value }?.value,
-            bestSessionVolumeKilograms: history.map(\.sessionVolumeKilograms).filter { $0 > 0 }.max(),
-            bestSetVolumeKilograms: sets.map { $0.weight * Double($0.reps) }.max(),
-            heaviestWeightKilograms: sets.map(\.weight).max(),
-            mostRepetitions: history.compactMap(\.bestRepetitions).max(),
-            estimatedMaxWorkoutID: estimatedMaxes.max { $0.value < $1.value }?.workoutID
-        )
+        appState.exerciseRecords(for: exercise.id, setupFilter: setupFilter)
     }
-    private var repDBImageURL: URL? { RepDBExerciseMedia.imageURL(for: exercise.id) }
+    private var needsSetupSelection: Bool { showsSetupFilter && setupFilter == .all }
+    private var hasUnknownSetup: Bool {
+        showsSetupFilter && (setupFilter == .setup(nil) || setupFilter == .setup(.other))
+    }
 
     var body: some View {
         AppBackground {
@@ -87,14 +74,27 @@ struct ExerciseLibraryDetailView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     detailTabs
-                    if filtersByMachineLoadType {
-                        Text("\(machineLoadType?.rawValue ?? "Unselected machine setup") history")
-                            .font(.caption.weight(.semibold))
+                    if showsSetupFilter && selectedTab != .about {
+                        Picker("History setup", selection: $setupFilter) {
+                            Text("All setups").tag(ExerciseHistorySetupFilter.all)
+                            ForEach(MachineLoadType.allCases) { type in
+                                Text(type.rawValue).tag(ExerciseHistorySetupFilter.setup(type))
+                            }
+                            Text("Setup not recorded").tag(ExerciseHistorySetupFilter.setup(nil))
+                        }
+                        .accessibilityIdentifier("exercise.history.setup")
+                        Text("Filters history only; your workout's machine setup stays unchanged.")
+                            .font(.caption)
                             .foregroundStyle(Color.liftMuted)
+                        if hasUnknownSetup {
+                            Text("These entries may use different machines. Recorded highs are not directly comparable, and chart points are not joined.")
+                                .font(.caption)
+                                .foregroundStyle(Color.liftMuted)
+                        }
                     }
                     selectedTabContent
                     if selectedTab == .about {
-                        DisclosureGroup("Muscles worked") { exerciseMedia }
+                        DisclosureGroup("Muscles worked") { muscleDiagram }
                     }
                 }
                 .padding(16)
@@ -112,43 +112,48 @@ struct ExerciseLibraryDetailView: View {
         }
     }
 
-    private var exerciseMedia: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Muscles worked")
-                .font(.headline)
-            if let repDBImageURL {
-                VStack(alignment: .leading, spacing: 6) {
-                    AsyncImage(url: repDBImageURL) { phase in
-                        if let image = phase.image {
-                            image.resizable().scaledToFit()
-                        } else if phase.error != nil {
-                            Text("Illustration unavailable")
-                                .font(.caption)
-                                .foregroundStyle(Color.liftMuted)
+    @ViewBuilder
+    private var exerciseGuide: some View {
+        let frames = RepDBExerciseMedia.imageURLs(for: exercise.id)
+        if !frames.isEmpty {
+            let stacked = dynamicTypeSize.isAccessibilitySize || frames.count == 1
+            VStack(spacing: 0) {
+                (stacked
+                 ? AnyLayout(VStackLayout(spacing: 8))
+                 : AnyLayout(HStackLayout(spacing: 0))) {
+                    ForEach(Array(frames.enumerated()), id: \.element) { index, url in
+                        if let image = UIImage(contentsOfFile: url.path) {
+                            Image(uiImage: image)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(maxWidth: 260, maxHeight: 260)
+                                .clipShape(RoundedRectangle(cornerRadius: stacked ? LiftDesign.cardRadius : 0, style: .continuous))
+                                .accessibilityLabel("\(exercise.name), position \(index + 1) of \(frames.count)")
                         } else {
-                            ProgressView().frame(maxWidth: .infinity, minHeight: 180)
+                            Text("Illustration unavailable")
                         }
                     }
-                    .frame(maxWidth: .infinity, minHeight: 180, maxHeight: 240)
-                    .background(Color.liftCard)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    Link(RepDBExerciseMedia.attribution, destination: URL(string: "https://repdb.co")!)
-                        .font(.caption2)
-                        .foregroundStyle(Color.liftMuted)
                 }
+                .frame(maxWidth: stacked ? 260 : 520)
+                .clipShape(RoundedRectangle(cornerRadius: LiftDesign.cardRadius, style: .continuous))
+                Link(RepDBExerciseMedia.attribution, destination: URL(string: "https://repdb.co")!)
+                    .font(.caption)
+                    .frame(minHeight: LiftDesign.minimumTouchTarget)
             }
-            VStack(alignment: .leading, spacing: 10) {
-                ExerciseMuscleMap(profile: splitProfile, displayStyle: .hero)
-                    .frame(height: 230)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(anatomyAccessibilityLabel)
-                muscleChipGroup("Primary", regions: profile.primary, color: Color.liftBlue)
-                if !profile.secondary.isEmpty {
-                    muscleChipGroup("Secondary", regions: profile.secondary, color: Color.liftGreen)
-                }
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var muscleDiagram: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ExerciseMuscleMap(profile: splitProfile, displayStyle: .hero)
+                .frame(height: 230)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(anatomyAccessibilityLabel)
+            muscleChipGroup("Primary", regions: profile.primary, color: Color.liftBlue)
+            if !profile.secondary.isEmpty {
+                muscleChipGroup("Secondary", regions: profile.secondary, color: Color.liftGreen)
             }
-            .padding(14)
-            .liftSurface()
         }
     }
 
@@ -191,13 +196,30 @@ struct ExerciseLibraryDetailView: View {
         switch selectedTab {
         case .about: aboutTab
         case .history: historyTab
-        case .records: recordsTab
-        case .charts: chartsTab
+        case .records, .charts:
+            if history.isEmpty && setupFilter == .all {
+                LiftEmptyState(
+                    title: "No history yet",
+                    message: "Log a working set of \(exercise.name) in a workout to see your progress.",
+                    symbolName: "chart.xyaxis.line"
+                )
+            } else if needsSetupSelection {
+                LiftEmptyState(
+                    title: "Choose a machine setup",
+                    message: "Select a setup above to view its records and chart. All entries remain available in History.",
+                    symbolName: "line.3.horizontal.decrease.circle"
+                )
+            } else if selectedTab == .records {
+                recordsTab
+            } else {
+                chartsTab
+            }
         }
     }
 
     private var aboutTab: some View {
         VStack(alignment: .leading, spacing: 16) {
+            exerciseGuide
             if let guidance = exercise.guidance {
                 VStack(alignment: .leading, spacing: 14) {
                     Text(guidance.summary)
@@ -225,8 +247,7 @@ struct ExerciseLibraryDetailView: View {
                             .foregroundStyle(Color.liftGold)
                     }
                 }
-                .padding(16)
-                .liftSurface()
+                .padding(.horizontal, 4)
             } else {
                 LiftCard {
                     VStack(alignment: .leading, spacing: 6) {
@@ -270,7 +291,9 @@ struct ExerciseLibraryDetailView: View {
             if entries.isEmpty {
                 LiftEmptyState(
                     title: "No history yet",
-                    message: "Complete this exercise in a workout to see its history here.",
+                    message: showsSetupFilter && setupFilter != .all
+                        ? "No completed sets for this setup. Choose All setups to see other entries."
+                        : "Complete this exercise in a workout to see its history here.",
                     symbolName: "clock"
                 )
                 .padding(.vertical, 20)
@@ -285,13 +308,18 @@ struct ExerciseLibraryDetailView: View {
                                     Text("\(entry.sets.count) working \(entry.sets.count == 1 ? "set" : "sets") • \(entry.workout.name)")
                                         .font(.caption)
                                         .foregroundStyle(Color.liftMuted)
-                                        .lineLimit(2)
+                                        .lineLimit(1)
+                                    if showsSetupFilter {
+                                        Text(setupLabel(for: entry))
+                                            .font(.caption)
+                                            .foregroundStyle(Color.liftMuted)
+                                    }
                                 }
                                 Spacer()
                                 VStack(alignment: .trailing, spacing: 3) {
                                     Text(bestSetText(entry))
                                         .font(.subheadline.weight(.bold).monospacedDigit())
-                                    Text("Best set")
+                                    Text(trackingKind != .weightReps ? (trackingKind.usesDuration ? "Best duration" : "Best reps") : (entry.estimatedOneRepMaxKilograms == nil ? "Highest set volume" : "Best est. 1RM set"))
                                         .font(.caption2)
                                         .foregroundStyle(Color.liftMuted)
                                 }
@@ -317,7 +345,7 @@ struct ExerciseLibraryDetailView: View {
         let exerciseRecords = records
         let entries = history
         return VStack(alignment: .leading, spacing: 12) {
-            Text("Personal records")
+            Text(hasUnknownSetup ? "Recorded highs" : "Personal records")
                 .font(.headline)
             VStack(spacing: 0) {
                 if trackingKind == .weightReps {
@@ -357,17 +385,35 @@ struct ExerciseLibraryDetailView: View {
             }
             .pickerStyle(.segmented)
             }
+            if !history.isEmpty && trackingKind == .weightReps && chartMetric == .estimatedMax {
+                Text("Estimated 1RM uses weighted working sets of 1–10 reps. For higher-rep sessions, choose Volume or Heaviest.")
+                    .font(.caption)
+                    .foregroundStyle(Color.liftMuted)
+                let excluded = periodHistory.filter { ($0.estimatedOneRepMaxKilograms ?? 0) <= 0 }
+                if !excluded.isEmpty {
+                    DisclosureGroup("\(excluded.count) \(excluded.count == 1 ? "session" : "sessions") excluded: no eligible sets") {
+                        ForEach(excluded) { entry in
+                            Text(entry.workout.completedAt, style: .date)
+                        }
+                    }
+                    .font(.caption)
+                }
+            }
             if entries.isEmpty {
                 LiftEmptyState(
-                    title: "Not enough data",
-                    message: trackingKind == .weightReps ? "Complete weighted working sets to build this chart." : "Complete working sets to build this chart.",
+                    title: history.isEmpty ? "No history yet" : "No chart values in this period",
+                    message: history.isEmpty
+                        ? "Complete working sets for this exercise and setup to build a chart."
+                        : (trackingKind == .weightReps && chartMetric == .estimatedMax
+                            ? "No eligible 1–10 rep working sets. Choose Volume or Heaviest, or a longer period."
+                            : "Choose a longer period or complete working sets for this metric."),
                     symbolName: "chart.xyaxis.line"
                 )
                 .padding(.vertical, 20)
             } else {
                 VStack(alignment: .leading, spacing: 12) {
                     if let latest = entries.last, let first = entries.first {
-                        Text("Latest \(chartMetricTitle(chartMetric)): \(chartDisplayValue(latest))")
+                        Text("\(trackingKind == .weightReps && chartMetric == .estimatedMax ? "Latest eligible" : "Latest") \(chartMetricTitle(chartMetric)): \(chartDisplayValue(latest))")
                             .font(.subheadline.weight(.semibold))
                         Text("Includes completed working sets from recovery/deload workouts.")
                             .font(.caption)
@@ -377,11 +423,13 @@ struct ExerciseLibraryDetailView: View {
                             .foregroundStyle(Color.liftMuted)
                     }
                     Chart(entries) { entry in
-                        LineMark(
-                            x: .value("Date", entry.workout.completedAt),
-                            y: .value(chartMetricTitle(chartMetric), chartValue(entry))
-                        )
-                        .foregroundStyle(Color.liftAccentText)
+                        if !hasUnknownSetup {
+                            LineMark(
+                                x: .value("Date", entry.workout.completedAt),
+                                y: .value(chartMetricTitle(chartMetric), chartValue(entry))
+                            )
+                            .foregroundStyle(Color.liftAccentText)
+                        }
                         PointMark(
                             x: .value("Date", entry.workout.completedAt),
                             y: .value(chartMetricTitle(chartMetric), chartValue(entry))
@@ -421,9 +469,13 @@ struct ExerciseLibraryDetailView: View {
     }
 
     private var chartEntries: [ExerciseHistoryEntry] {
+        periodHistory.filter { chartValue($0) > 0 }
+    }
+
+    private var periodHistory: [ExerciseHistoryEntry] {
         let days = ["1M": 30, "3M": 90, "1Y": 365][chartPeriod]
         let cutoff = days.flatMap { Calendar.current.date(byAdding: .day, value: -$0, to: .now) } ?? .distantPast
-        return history.reversed().filter { chartValue($0) > 0 && $0.workout.completedAt >= cutoff }
+        return history.reversed().filter { $0.workout.completedAt >= cutoff }
     }
 
     private var chartMetricOptions: [ExerciseChartMetric] {
@@ -513,6 +565,13 @@ struct ExerciseLibraryDetailView: View {
             }
             .buttonStyle(.plain)
         } else { row }
+    }
+
+    private func setupLabel(for entry: ExerciseHistoryEntry) -> String {
+        let prescriptionIDs = Set(entry.sets.map(\.prescriptionID))
+        let labels = entry.workout.exercises.filter { prescriptionIDs.contains($0.id) }
+            .map { ExerciseHistorySetupFilter.setup($0.machineLoadType).title }
+        return Set(labels).sorted().joined(separator: " • ")
     }
 
     private func bestSetText(_ entry: ExerciseHistoryEntry) -> String {

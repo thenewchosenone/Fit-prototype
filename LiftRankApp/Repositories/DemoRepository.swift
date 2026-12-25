@@ -347,6 +347,7 @@ final class DemoRepository: ObservableObject {
     }
 
     private func restoreWorkoutSnapshotOrImportLegacy() {
+        guard !isUITesting else { return }
         if let snapshot = workoutPersistenceStore.loadSnapshot() {
             isRestoringWorkoutSnapshot = true
             if let restoredProfile = snapshot.currentProfile {

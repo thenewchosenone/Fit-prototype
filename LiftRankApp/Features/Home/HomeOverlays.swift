@@ -15,20 +15,38 @@ struct RecentPRSetContext {
 struct RecentPRDetailView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
-    let lift: LiftSubmission
+    private let initialLift: LiftSubmission
+    @State private var authorizedLift: (key: String, lift: LiftSubmission)?
     @State private var playbackURL: URL?
     @State private var isResolvingPlayback = false
     @State private var setContext: RecentPRSetContext?
     @State private var hasResolvedSetContext = false
+    @State private var playbackAttempt = UUID()
+
+    init(lift: LiftSubmission) { initialLift = lift }
+
+    private var accessKey: String {
+        "\(appState.remotePresentationGeneration).\(appState.competitionStore.playbackAccessGeneration).\(appState.currentProfile.id).\(initialLift.playbackIdentity).\(appState.canPresentRemoteData).\(playbackAttempt)"
+    }
+    private var lift: LiftSubmission { authorizedLift?.lift ?? initialLift }
+    private var currentPlaybackURL: URL? {
+        guard authorizedLift?.key == accessKey,
+              appState.competitionStore.isPlaybackProofCurrent(
+                  lift, viewerID: appState.currentProfile.id,
+                  generation: appState.competitionStore.playbackAccessGeneration
+              ) else { return nil }
+        return playbackURL
+    }
 
     var body: some View {
         NavigationStack {
             AppBackground {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
+                        if authorizedLift?.key == accessKey {
                         attemptHeader
 
-                        if let playbackURL {
+                        if let playbackURL = currentPlaybackURL {
                             VStack(alignment: .leading, spacing: 10) {
                                 Text("PR video")
                                     .font(LiftTypography.cardTitle)
@@ -38,7 +56,7 @@ struct RecentPRDetailView: View {
                             }
                             .padding(14)
                             .liftSurface()
-                        } else if isResolvingPlayback {
+                        } else if !lift.hasUnavailableStatus && isResolvingPlayback {
                             LiftCard {
                                 HStack(spacing: 12) {
                                     ProgressView()
@@ -46,7 +64,8 @@ struct RecentPRDetailView: View {
                                         .font(.subheadline.weight(.semibold))
                                 }
                             }
-                        } else if lift.videoAssetID != nil || lift.localVideoURL != nil || lift.remoteVideoURL != nil {
+                        } else if !lift.hasUnavailableStatus &&
+                                    (lift.videoAssetID != nil || lift.localVideoURL != nil || lift.remoteVideoURL != nil) {
                             LiftEmptyState(
                                 title: "Video unavailable",
                                 message: "The video could not be opened. Try this PR again after reconnecting.",
@@ -58,7 +77,7 @@ struct RecentPRDetailView: View {
 
                         if let setContext {
                             workoutSetCard(setContext)
-                        } else if hasResolvedSetContext && playbackURL == nil && lift.videoAssetID == nil &&
+                        } else if !lift.hasUnavailableStatus && hasResolvedSetContext && playbackURL == nil && lift.videoAssetID == nil &&
                                     lift.localVideoURL == nil && lift.remoteVideoURL == nil {
                             LiftEmptyState(
                                 title: "Workout set unavailable",
@@ -68,6 +87,13 @@ struct RecentPRDetailView: View {
                         }
 
                         attemptDetails
+                        } else if isResolvingPlayback {
+                            ProgressView("Checking lift access…")
+                        } else {
+                            LiftEmptyState(title: "Lift unavailable", message: "This lift can’t be opened.",
+                                           symbolName: "exclamationmark.circle",
+                                           actionTitle: "Retry", action: { playbackAttempt = UUID() })
+                        }
                     }
                     .padding(16)
                     .padding(.bottom, 24)
@@ -81,18 +107,34 @@ struct RecentPRDetailView: View {
                     Button("Close", systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly)
                 }
             }
-            .task(id: lift.id) {
-                let workouts = appState.completedWorkouts
-                let contextTask = Task.detached(priority: .userInitiated) {
-                    Self.resolveSetContext(for: lift, in: workouts)
-                }
-                async let playbackTask = appState.competitionStore.playbackURL(for: lift)
+            .task(id: accessKey) {
+                let key = accessKey
                 isResolvingPlayback = true
-                setContext = await contextTask.value
-                guard !Task.isCancelled else { return }
+                authorizedLift = nil
+                playbackURL = nil
+                setContext = nil
+                hasResolvedSetContext = false
+                defer { if !Task.isCancelled && key == accessKey { isResolvingPlayback = false } }
+                guard appState.canPresentRemoteData, !appState.isBlocked(initialLift.userID) else { return }
+                let current = appState.isDemoMode ? initialLift
+                    : try? await appState.competitionStore.authorizedLiftForPresentation(initialLift)
+                guard !Task.isCancelled, key == accessKey, let current else { return }
+                authorizedLift = (key, current)
+                let workouts = appState.completedWorkouts
+                let viewerID = appState.currentProfile.id
+                let generation = appState.competitionStore.playbackAccessGeneration
+                let contextTask = Task.detached(priority: .userInitiated) {
+                    Self.resolveSetContext(for: current, in: workouts)
+                }
+                async let playbackTask = appState.competitionStore.playbackURL(for: current)
+                let context = await contextTask.value
+                let url = await playbackTask
+                guard !Task.isCancelled, key == accessKey else { return }
+                setContext = context
                 hasResolvedSetContext = true
-                playbackURL = await playbackTask
-                isResolvingPlayback = false
+                if appState.competitionStore.isPlaybackProofCurrent(current, viewerID: viewerID, generation: generation) {
+                    playbackURL = url
+                }
             }
         }
     }
@@ -211,8 +253,10 @@ struct RecentPRDetailView: View {
                 detailRow("Bodyweight", MeasurementFormatting.formatBodyweight(lift.bodyweightAtLift, preferredUnit: appState.currentProfile.preferredUnit))
                 detailRow("Relative strength", RankingFormatting.ratioText(lift.bodyweightMultiple))
             }
-            detailRow("Evidence", lift.resolvedEvidenceStatus.displayName)
-            detailRow("Review status", lift.resolvedModerationStatus.displayName)
+            if !lift.hasUnavailableStatus {
+                detailRow("Evidence", lift.resolvedEvidenceStatus.displayName)
+                detailRow("Review status", lift.resolvedModerationStatus.displayName)
+            }
         }
         .padding(14)
         .liftSurface()
@@ -306,67 +350,80 @@ struct RecentPRDetailView: View {
 struct HomeNotificationCenterView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
+    private var store: NotificationStore { appState.notificationStore }
 
     var body: some View {
-        NavigationStack {
+        let generation = store.readyGeneration
+        return NavigationStack {
             AppBackground {
                 ScrollView {
                     LazyVStack(spacing: 12) {
-                        if appState.notifications.isEmpty {
-                            if appState.isRefreshingNotifications ||
-                                (appState.isAuthenticated && !appState.isDemoMode && !appState.hasLoadedNotifications) {
-                                ProgressView().frame(maxWidth: .infinity).padding(40)
-                            } else if let error = appState.notificationRefreshError {
-                                VStack(spacing: 12) {
-                                    LiftEmptyState(
-                                        title: "Notifications unavailable",
-                                        message: "We couldn’t load your notifications. \(error)"
-                                    )
-                                    Button("Retry") {
-                                        Task { await appState.refreshNotifications() }
-                                    }
-                                    .buttonStyle(LiftCompactProminentButtonStyle())
-                                    .disabled(appState.isRefreshingNotifications)
+                        if let message = store.loadError {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(message)
+                                Button("Retry") { Task { await store.refreshProductionData() } }
+                                    .disabled(store.isRefreshing)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if let message = store.markReadError {
+                            Text(message)
+                                .foregroundStyle(Color.liftRed)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if generation == nil {
+                            if let message = appState.remotePresentationError {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(message)
+                                    Button("Retry account check") { Task { await appState.verifyRemotePresentation() } }
                                 }
-                                .frame(maxWidth: .infinity)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             } else {
-                                emptyState
+                                ProgressView("Checking your account")
                             }
+                        } else if store.isRefreshing && appState.notifications.isEmpty {
+                            ProgressView("Loading notifications")
+                        } else if appState.notifications.isEmpty && store.loadError == nil {
+                            emptyState
                         } else {
-                            if let error = appState.notificationRefreshError {
-                                HStack(alignment: .center, spacing: 12) {
-                                    Text("Couldn’t refresh. Showing previously loaded notifications. \(error)")
-                                        .font(.subheadline)
-                                        .foregroundStyle(Color.liftMuted)
-                                    Spacer(minLength: 0)
-                                    Button("Retry") {
-                                        Task { await appState.refreshNotifications() }
-                                    }
-                                    .font(.subheadline.weight(.bold))
-                                    .disabled(appState.isRefreshingNotifications)
-                                }
-                                .padding(12)
-                                .background(Color.liftSurfaceElevated, in: RoundedRectangle(cornerRadius: 12))
-                            }
                             ForEach(appState.sortedNotifications) { notification in
-                                Button {
-                                    dismiss()
-                                    Task {
-                                        await Task.yield()
-                                        appState.openNotification(notification)
+                                VStack(alignment: .trailing, spacing: 0) {
+                                    Button {
+                                        guard store.currentNotification(id: notification.id, generation: generation) != nil else { return }
+                                        dismiss()
+                                        Task {
+                                            await Task.yield()
+                                            appState.openNotification(id: notification.id, generation: generation)
+                                        }
+                                    } label: {
+                                        notificationRow(notification)
                                     }
-                                } label: {
-                                    notificationRow(notification)
+                                    .buttonStyle(.plain)
+                                    .accessibilityValue(notification.isRead ? "Read" : "Unread")
+                                    .accessibilityHint(accessibilityHint(for: notification))
+                                    if !notification.isRead {
+                                        Button {
+                                            Task { await store.markRead(notification.id, generation: generation) }
+                                        } label: {
+                                            Text("Mark as read")
+                                                .font(.subheadline.weight(.semibold))
+                                                .frame(minHeight: LiftDesign.minimumTouchTarget)
+                                                .padding(.horizontal, 12)
+                                        }
+                                        .accessibilityLabel(notification.kind == "forum_reply" ? "Mark reply as read" : "Mark \(notification.title) as read")
+                                        .disabled(store.isMarkingRead)
+                                    }
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityHint(accessibilityHint(for: notification))
                             }
                         }
                     }
                     .padding(18)
                 }
                 .scrollIndicators(.hidden)
-                .refreshable { await appState.refreshNotifications() }
+                .refreshable {
+                    guard let generation, store.readyGeneration == generation else { return }
+                    await store.refreshProductionData()
+                }
             }
             .navigationTitle("Notifications")
             .navigationBarTitleDisplayMode(.inline)
@@ -377,13 +434,14 @@ struct HomeNotificationCenterView: View {
                 if appState.unreadNotificationCount > 0 {
                     ToolbarItem(placement: .topBarLeading) {
                         Button("Mark all as read") {
-                            appState.markAllNotificationsRead()
+                            Task { await store.markAllRead(generation: generation) }
                         }
+                        .disabled(store.isMarkingRead)
                     }
                 }
             }
         }
-        .task { await appState.refreshNotifications() }
+        .task { await store.refreshProductionData() }
     }
 
     private func notificationRow(_ notification: NotificationItem) -> some View {
@@ -397,7 +455,7 @@ struct HomeNotificationCenterView: View {
 
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
-                    Text(notification.title)
+                    Text(notification.kind == "forum_reply" ? "New reply" : notification.title)
                         .font(.headline)
                         .foregroundStyle(Color.liftText)
                     Spacer()
@@ -407,7 +465,7 @@ struct HomeNotificationCenterView: View {
                             .frame(width: 8, height: 8)
                     }
                 }
-                Text(notification.message)
+                Text(notification.kind == "forum_reply" ? "Open the discussion to check for replies." : notification.message)
                     .font(.subheadline)
                     .foregroundStyle(Color.liftMuted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -433,7 +491,7 @@ struct HomeNotificationCenterView: View {
     private var emptyState: some View {
         LiftEmptyState(
             title: "You’re all caught up",
-            message: "Lift reviews and achievements will appear here.",
+            message: "Replies, lift reviews and achievements will appear here.",
             symbolName: "bell.slash.fill"
         )
     }

@@ -2,15 +2,38 @@ import Foundation
 
 @MainActor
 protocol WorkoutPRLiftSubmitting: AnyObject {
-    func retryWorkoutPRVideo(submissionID: UUID, videoURL: URL) async throws
+    func stagedWorkoutPRVideos() -> [StagedWorkoutPRVideo]
+    func resumeWorkoutPRVideo(submissionID: UUID, candidate: WorkoutPRCandidate, videoURL: URL?) async throws
+    func submitWorkoutPR(
+        candidate: WorkoutPRCandidate,
+        exercise: Exercise,
+        workout: CompletedWorkout,
+        profile: UserProfile,
+        videoURL: URL?
+    ) async -> LiftSubmission?
     func submitWorkoutPR(
         candidate: WorkoutPRCandidate,
         exercise: Exercise,
         workout: CompletedWorkout,
         profile: UserProfile,
         videoURL: URL?,
-        submissionID: UUID
+        reservedSubmissionID: UUID
     ) async -> LiftSubmission?
+}
+
+extension WorkoutPRLiftSubmitting {
+    func stagedWorkoutPRVideos() -> [StagedWorkoutPRVideo] { [] }
+
+    func submitWorkoutPR(
+        candidate: WorkoutPRCandidate,
+        exercise: Exercise,
+        workout: CompletedWorkout,
+        profile: UserProfile,
+        videoURL: URL?,
+        reservedSubmissionID: UUID
+    ) async -> LiftSubmission? {
+        await submitWorkoutPR(candidate: candidate, exercise: exercise, workout: workout, profile: profile, videoURL: videoURL)
+    }
 }
 
 @MainActor
@@ -22,6 +45,7 @@ final class WorkoutPRSubmissionStore {
     private let now: () -> Date
     private let makeID: () -> UUID
     private var cachedUserID: UUID
+    private var accountGeneration = UUID()
 
     init(
         repository: any WorkoutPRSubmissionRepository,
@@ -43,7 +67,32 @@ final class WorkoutPRSubmissionStore {
 
     var pendingSubmissions: [PendingWorkoutPRSubmission] {
         resetAccountScopedQueueIfNeeded()
-        return repository.pendingWorkoutPRSubmissions
+        return pendingSubmissions(including: liftSubmitter.stagedWorkoutPRVideos())
+    }
+
+    private func pendingSubmissions(including staged: [StagedWorkoutPRVideo]) -> [PendingWorkoutPRSubmission] {
+        var pending = repository.pendingWorkoutPRSubmissions
+        for attempt in staged.reversed() {
+            guard let workout = repository.completedWorkouts.first(where: { $0.id == attempt.candidate.completedWorkoutID }),
+                  workout.sets.contains(where: { $0.id == attempt.candidate.setID }),
+                  !pending.contains(where: { sameSet($0.candidate, attempt.candidate) }) else { continue }
+            let complete = attempt.videoWasConfirmed && workout.linkedSubmissionIDs.contains(attempt.liftID)
+            pending.append(PendingWorkoutPRSubmission(
+                id: attempt.liftID, candidate: attempt.candidate, localVideoURL: nil,
+                state: complete ? .submitted : .pending, attemptCount: 1, lastError: nil,
+                submissionID: attempt.liftWasConfirmed ? attempt.liftID : nil, updatedAt: attempt.createdAt,
+                reservedSubmissionID: attempt.liftID
+            ))
+        }
+        return pending.filter { entry in
+            guard entry.canRetry else { return true }
+            return repository.completedWorkouts.first { $0.id == entry.candidate.completedWorkoutID }?
+                .sets.contains { $0.id == entry.candidate.setID && $0.isPrivate != true } == true
+        }
+    }
+
+    private func sameSet(_ lhs: WorkoutPRCandidate, _ rhs: WorkoutPRCandidate) -> Bool {
+        lhs.completedWorkoutID == rhs.completedWorkoutID && lhs.setID == rhs.setID
     }
 
     var preferences: WorkoutPreferences {
@@ -79,7 +128,8 @@ final class WorkoutPRSubmissionStore {
             sets: workout.sets,
             existingLifts: existingLifts,
             completedWorkouts: repository.completedWorkouts,
-            excludingCompletedWorkoutID: workout.id
+            excludingCompletedWorkoutID: workout.id,
+            before: workout.completedAt
         )
     }
 
@@ -89,16 +139,23 @@ final class WorkoutPRSubmissionStore {
         existingLifts: [LiftSubmission],
         selectedSetIDs: Set<UUID>? = nil
     ) async {
+        resetAccountScopedQueueIfNeeded()
+        let ownerID = repository.currentProfile.id
         guard selectedSetIDs != nil || preferences.automaticallySubmitVideoBackedPRs else { return }
+        let generation = accountGeneration
         for candidate in candidates(for: workout, existingLifts: existingLifts) {
+            guard repository.currentProfile.id == ownerID, accountGeneration == generation, !Task.isCancelled else { return }
             if let selectedSetIDs, !selectedSetIDs.contains(candidate.setID) { continue }
             await submit(candidate, workout: workout, videoURL: videoURLsBySetID[candidate.setID])
         }
     }
 
     func retryFailedSubmissions() async {
-        let retryable = pendingSubmissions.filter { $0.state == .failed || $0.state == .pending }
+        let ownerID = repository.currentProfile.id
+        let retryable = pendingSubmissions.filter(\.canRetry)
+        let generation = accountGeneration
         for pending in retryable {
+            guard repository.currentProfile.id == ownerID, accountGeneration == generation, !Task.isCancelled else { return }
             guard let workout = repository.completedWorkouts.first(where: {
                 $0.id == pending.candidate.completedWorkoutID
             }) else { continue }
@@ -115,6 +172,7 @@ final class WorkoutPRSubmissionStore {
     }
 
     func clearAccountScopedMedia() {
+        accountGeneration = UUID()
         repository.pendingWorkoutPRSubmissions.compactMap(\.localVideoURL).forEach { videoStore.remove($0) }
         videoStore.prune(retaining: [], olderThan: .distantFuture)
     }
@@ -124,16 +182,14 @@ final class WorkoutPRSubmissionStore {
         workout: CompletedWorkout,
         videoURL: URL?
     ) async {
+        guard workout.sets.contains(where: { $0.id == candidate.setID && $0.isPrivate != true }) else { return }
         resetAccountScopedQueueIfNeeded()
         let userID = repository.currentProfile.id
-        if pendingSubmissions.contains(where: {
-            $0.candidate.setID == candidate.setID &&
-                ($0.state == .submitted || $0.state == .uploading)
-        }) {
-            return
-        }
-
-        var pending = pendingSubmissions.first(where: { $0.candidate.setID == candidate.setID }) ??
+        let generation = accountGeneration
+        let staged = liftSubmitter.stagedWorkoutPRVideos()
+        let existing = pendingSubmissions(including: staged).first { sameSet($0.candidate, candidate) }
+        if existing?.state == .submitted || existing?.state == .uploading { return }
+        var pending = existing ??
             PendingWorkoutPRSubmission(
                 id: makeID(),
                 candidate: candidate,
@@ -144,34 +200,47 @@ final class WorkoutPRSubmissionStore {
                 submissionID: nil,
                 updatedAt: now()
             )
+        // Older attempts may already have written a lift with an identifier that was
+        // never saved locally. Keep the file and require reconciliation of that lift.
+        if pending.submissionID == nil, pending.reservedSubmissionID == nil {
+            guard pending.attemptCount == 0 else {
+                pending.state = .failed
+                pending.lastError = "The previous lift could not be confirmed. Check your submission history."
+                repository.upsertPendingPRSubmission(pending)
+                repository.persistWorkoutSnapshot()
+                return
+            }
+            pending.reservedSubmissionID = pending.id
+        }
+        let videoURL = pending.localVideoURL ?? (pending.attemptCount == 0 ? videoURL : nil)
+        let expectsVideo = videoURL != nil || staged.contains { $0.liftID == pending.reservedSubmissionID }
         pending.state = .uploading
         pending.localVideoURL = videoURL
         pending.attemptCount += 1
         pending.lastError = nil
         pending.updatedAt = now()
         repository.upsertPendingPRSubmission(pending)
-        repository.persistWorkoutSnapshot()
+        guard repository.persistWorkoutSnapshotReportingError() else {
+            pending.state = .failed
+            pending.lastError = "Could not save this attempt on this device. Try again before submitting."
+            repository.upsertPendingPRSubmission(pending)
+            return
+        }
 
         if let submissionID = pending.submissionID {
-            guard let videoURL else {
-                pending.state = .failed
-                pending.lastError = "Your lift is saved, but the local video is unavailable."
-                pending.updatedAt = now()
-                repository.upsertPendingPRSubmission(pending)
-                repository.persistWorkoutSnapshot()
-                return
-            }
             do {
-                try await liftSubmitter.retryWorkoutPRVideo(submissionID: submissionID, videoURL: videoURL)
-                guard repository.currentProfile.id == userID else { return }
+                try await liftSubmitter.resumeWorkoutPRVideo(submissionID: submissionID, candidate: candidate, videoURL: videoURL)
+                guard isCurrentAttempt(pending, ownerID: userID, generation: generation) else { return }
                 pending.state = .submitted
                 pending.lastError = nil
                 pending.localVideoURL = nil
-                videoStore.remove(videoURL)
+                repository.linkSubmission(submissionID, to: workout.id)
+                if let videoURL { videoStore.remove(videoURL) }
             } catch {
-                guard repository.currentProfile.id == userID else { return }
+                guard isCurrentAttempt(pending, ownerID: userID, generation: generation) else { return }
                 pending.state = .failed
-                pending.lastError = "Your lift is saved, but its video still needs to upload. Try again."
+                pending.lastError = (error as? LiftVideoAttachmentError)?.errorDescription
+                    ?? "Your lift is saved. Check workout sync and set privacy before retrying the video."
             }
             pending.updatedAt = now()
             repository.upsertPendingPRSubmission(pending)
@@ -179,7 +248,8 @@ final class WorkoutPRSubmissionStore {
             return
         }
 
-        guard let rankingExercise = exercise(candidate.rankingExerciseID) else {
+        guard let rankingExercise = exercise(candidate.rankingExerciseID),
+              let reservedSubmissionID = pending.reservedSubmissionID else {
             pending.state = .failed
             pending.lastError = "The exercise is no longer eligible for ranking."
             pending.updatedAt = now()
@@ -193,18 +263,17 @@ final class WorkoutPRSubmissionStore {
             workout: workout,
             profile: repository.currentProfile,
             videoURL: videoURL,
-            submissionID: pending.id
+            reservedSubmissionID: reservedSubmissionID
         )
-        guard repository.currentProfile.id == userID else {
-            resetAccountScopedQueueIfNeeded()
-            return
-        }
-        if let submission {
+        guard isCurrentAttempt(pending, ownerID: userID, generation: generation) else { return }
+        if let submission, submission.userID == userID {
             pending.submissionID = submission.id
             repository.linkSubmission(submission.id, to: workout.id)
-            if videoURL != nil && submission.videoAssetID == nil {
+            if expectsVideo && submission.videoAssetID == nil {
                 pending.state = .failed
-                pending.lastError = "Your lift is saved, but its video still needs to upload. Try again."
+                pending.lastError = submission.hasUnavailableStatus
+                    ? LiftVideoAttachmentError.unconfirmed.errorDescription
+                    : "Your lift is saved, but its video still needs to upload. Try again."
             } else {
                 pending.state = .submitted
                 pending.lastError = nil
@@ -213,11 +282,20 @@ final class WorkoutPRSubmissionStore {
             }
         } else {
             pending.state = .failed
-            pending.lastError = "Upload could not be completed. It will remain available to retry."
+            pending.lastError = "Sharing paused. Check workout sync and set privacy before retrying."
         }
         pending.updatedAt = now()
         repository.upsertPendingPRSubmission(pending)
         repository.persistWorkoutSnapshot()
+    }
+
+    private func isCurrentAttempt(_ attempt: PendingWorkoutPRSubmission, ownerID: UUID, generation: UUID) -> Bool {
+        guard accountGeneration == generation else { return false }
+        resetAccountScopedQueueIfNeeded()
+        return repository.currentProfile.id == ownerID && cachedUserID == ownerID
+            && repository.pendingWorkoutPRSubmissions.contains {
+                $0.id == attempt.id && $0.attemptCount == attempt.attemptCount && $0.state == .uploading
+            }
     }
 
     private func resetAccountScopedQueueIfNeeded() {

@@ -14,7 +14,7 @@ extension TrainingTrackerView {
             }
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(item: $selectedLibraryExercise) { exercise in
-                ExerciseLibraryDetailView(exercise: exercise)
+                ExerciseLibraryDetailView(exercise: exercise, startsOnStrength: !librarySearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .sheet(item: $selectedSessionForAdd) { session in
                 ProgramAddExercisePickerView(session: session)
@@ -22,9 +22,25 @@ extension TrainingTrackerView {
                     .presentationDetents([.large])
             }
             .sheet(item: $selectedBodyweightEntry) { entry in
-                BodyweightEntryEditor(entry: entry) { try await appState.updateBodyweight($0) }
-                    onDelete: { appState.deleteBodyweight($0) }
+                BodyweightEntryEditor(presentation: entry)
                     .presentationDetents([.medium])
+            }
+            .sheet(item: $sessionToRepeat, onDismiss: {
+                if opensWorkoutAfterRepeat {
+                    opensWorkoutAfterRepeat = false
+                    showingActiveWorkout = true
+                }
+            }) { session in
+                if let previous = appState.completedWorkouts.filter({ $0.sourceSessionID == session.id })
+                    .max(by: { $0.completedAt < $1.completedAt }) {
+                    WorkoutRepeatChoiceView(workout: previous, session: session, savedChoiceTitle: "Repeat last workout") { choice in
+                        let started = choice == .plan ? appState.startWorkout(session) : appState.repeatWorkout(previous)
+                        if started {
+                            opensWorkoutAfterRepeat = true
+                            sessionToRepeat = nil
+                        }
+                    }
+                }
             }
             .fullScreenCover(isPresented: $showingActiveWorkout) {
                 WorkoutSessionRunView()
@@ -120,7 +136,7 @@ extension TrainingTrackerView {
             .sheet(isPresented: $showingLibraryFilters) {
                 ExerciseLibraryFilterSheet(
                     applied: $libraryFilters,
-                    exercises: appState.trainingExerciseLibrary,
+                    exercises: appState.trainingExerciseLibrary.filter { MockData.canSelectExercise($0.id) },
                     searchText: librarySearch
                 )
                 .presentationDetents([.large])
@@ -147,7 +163,7 @@ extension TrainingTrackerView {
             }
             .sheet(isPresented: $showingProgressionEditor) {
                 if let settings = selectedProgramSettings,
-                   let template = WorkoutProgramCatalog.template(id: settings.sourceTemplateID) {
+                   let template = WorkoutProgramCatalog.template(id: settings.sourceTemplateID, version: settings.sourceTemplateVersion) {
                     WorkoutProgramProgressionEditorView(settings: settings, template: template)
                         .environmentObject(appState)
                         .presentationDetents([.large])
@@ -163,8 +179,8 @@ extension TrainingTrackerView {
                     .environmentObject(appState)
                     .presentationDetents([.large])
             }
-            .sheet(item: $selectedProgressMuscle) { muscle in
-                MuscleTrainingDetailView(muscle: muscle, referenceDate: selectedProgressMuscleDate)
+            .sheet(item: $selectedProgressMuscle) { selection in
+                MuscleTrainingDetailView(muscle: selection.muscle, referenceDate: selection.weekStart)
                     .environmentObject(appState)
                     .presentationDetents([.large])
             }
@@ -238,23 +254,10 @@ extension TrainingTrackerView {
                 selectedSessionToRun = nil
             }
             .confirmationDialog("A workout is already active", isPresented: $showingWorkoutConflict, titleVisibility: .visible) {
-                Button("Resume workout") {
-                    showingActiveWorkout = true
-                }
-                Button("Discard workout and start new", role: .destructive) {
-                    appState.discardActiveWorkout()
-                    SystemWorkoutRestNotificationScheduler.shared.cancel()
-                    if let pendingSessionToStart {
-                        _ = appState.startWorkout(pendingSessionToStart, historyDate: pendingWorkoutHistoryDate)
-                    } else if pendingFreestyleStart {
-                        _ = appState.startFreestyleWorkoutInstance(historyDate: pendingWorkoutHistoryDate)
-                    }
-                    clearPendingStart()
-                    showingActiveWorkout = true
-                }
-                Button("Cancel") { clearPendingStart() }
+                Button("Resume") { showingActiveWorkout = true }
+                Button("Back", role: .cancel) {}
             } message: {
-                Text(appState.activeWorkout?.name ?? "Finish or discard your current workout before starting another.")
+                Text("You started “\(appState.activeWorkout?.name ?? "Workout")”. Resume it before starting “\(requestedWorkoutName)”, or go back to keep your draft.")
             }
         }
     }
@@ -323,7 +326,7 @@ extension TrainingTrackerView {
     }
 
     private var controls: some View {
-        VStack(spacing: 0) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 if segment == .progress && selectedProgressCategory != .consistency {
                     NativeIconButton(symbolName: "chevron.left", accessibilityLabel: "Back to Progress") {
@@ -331,61 +334,60 @@ extension TrainingTrackerView {
                     }
                     .accessibilityIdentifier("tracker.progress.overview")
                 }
-                Text("Tracker")
-                    .font(LiftTypography.sectionTitle)
-                Spacer(minLength: 0)
-                trackerHeaderActions
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, 6)
-
-            if appState.selectedWorkoutPlan == nil && segment == .today {
-                HStack(spacing: 8) {
-                    Image(systemName: "info.circle.fill")
-                        .foregroundStyle(Color.liftAccentText)
-                    Text("Choose a program to schedule workouts, or start a freestyle workout and add exercises as you go.")
-                        .font(.caption)
-                        .foregroundStyle(Color.liftMuted)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 8)
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("No workout plan selected. Choose a program to schedule workouts, or start a freestyle workout and add exercises as you go.")
+                Text(trackerTitle)
+                    .font(.title2.weight(.bold))
+                    .accessibilityAddTraits(.isHeader)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 8) { trackerHeaderActions }
             }
 
-            if dynamicTypeSize.isAccessibilitySize {
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 0) {
-                    ForEach(TrackerSegment.allCases, id: \.self) { option in
-                        trackerSegmentButton(option, fillsAvailableWidth: true)
-                    }
+            let columns = dynamicTypeSize.isAccessibilitySize ? 2 : TrackerSegment.allCases.count
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: columns), spacing: 0) {
+                ForEach(TrackerSegment.allCases, id: \.self) { option in
+                    trackerSegmentButton(option)
                 }
-                .padding(.horizontal, 12)
-                .overlay(alignment: .bottom) {
-                    Rectangle()
-                        .fill(Color.liftOverlay)
-                        .frame(height: 1)
-                }
-            } else {
-                HStack(spacing: 0) {
-                    ForEach(TrackerSegment.allCases, id: \.self) { option in
-                        trackerSegmentButton(option, fillsAvailableWidth: true)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .overlay(alignment: .bottom) {
-                    Rectangle()
-                        .fill(Color.liftOverlay)
-                        .frame(height: 1)
-                }
+            }
+            .background(alignment: .bottom) {
+                Rectangle()
+                    .fill(Color.liftSeparator)
+                    .frame(height: 1)
             }
         }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
         .background(Color.liftBackground)
+    }
+
+    private var trackerTitle: String {
+        switch segment {
+        case .today: "Today's training"
+        case .plans: "Training programs"
+        case .library: "Exercise library"
+        case .progress: "Progress"
+        }
     }
 
     @ViewBuilder
     private var trackerHeaderActions: some View {
+        if segment == .progress {
+            Menu {
+                ForEach(TrackerProgressCategory.allCases) { category in
+                    Button(category.title) {
+                        if category == .muscle { selectedVolumeWeek = nil }
+                        if category == .body { selectedBodyProgressPeriod = progressOverviewDays == 30 ? "1M" : progressOverviewDays == 90 ? "3M" : "1Y" }
+                        selectedProgressCategory = category
+                    }
+                    .disabled(category == selectedProgressCategory)
+                }
+                Button("Training recap", systemImage: "calendar") { showingTrainingRecap = true }
+            } label: {
+                trackerOptionsButtonLabel
+            }
+            .accessibilityLabel("Progress sections")
+            .accessibilityIdentifier("tracker.progress.sections")
+        }
+
         if segment == .plans {
             Menu {
                 if appState.activeWorkout == nil {
@@ -400,7 +402,7 @@ extension TrainingTrackerView {
                                 ForEach(WorkoutScheduleMode.allCases) { Text($0.rawValue).tag($0) }
                             }
                             if let settings = selectedProgramSettings,
-                               WorkoutProgramCatalog.template(id: settings.sourceTemplateID) != nil {
+                               WorkoutProgramCatalog.template(id: settings.sourceTemplateID, version: settings.sourceTemplateVersion) != nil {
                                 Button("Progression") { showingProgressionEditor = true }
                             }
                         }
@@ -426,17 +428,6 @@ extension TrainingTrackerView {
             }
             .accessibilityLabel("Plan settings")
             .simultaneousGesture(TapGesture().onEnded { isLibrarySearchFocused = false })
-        } else if segment == .today {
-            Button {
-                appState.showingSubmitSheet = true
-            } label: {
-                Label("Submit lift for rankings", systemImage: "dumbbell")
-                    .font(.caption.weight(.semibold))
-                    .frame(minHeight: LiftDesign.minimumTouchTarget)
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(Color.liftAccentText)
-            .accessibilityHint("Separate from private workout logging; choose visibility when submitting.")
         }
 
         if !isEmbeddedInTab {
@@ -448,75 +439,43 @@ extension TrainingTrackerView {
 
     private var trackerOptionsButtonLabel: some View {
         Image(systemName: "ellipsis")
-            .font(LiftTypography.cardTitle)
+            .font(.system(size: 20, weight: .semibold))
             .frame(width: 44, height: 44)
             .background(Color.liftCard)
             .clipShape(Circle())
             .overlay { Circle().stroke(Color.liftOverlay, lineWidth: 1) }
     }
 
-    private func trackerSegmentButton(_ option: TrackerSegment, fillsAvailableWidth: Bool) -> some View {
-        Button {
+    private func trackerSegmentButton(_ option: TrackerSegment) -> some View {
+        let isSelected = segment == option
+        return Button {
             isLibrarySearchFocused = false
             segment = option
             appState.requestedTrackerSegment = option.rawValue
         } label: {
-            VStack(spacing: 8) {
+            VStack(spacing: 0) {
                 Text(option.rawValue)
-                    .font(.subheadline.weight(segment == option ? .bold : .medium))
-                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                    .foregroundStyle(segment == option ? Color.liftText : Color.liftMuted)
-                Rectangle()
-                    .fill(segment == option ? Color.liftBlue : Color.clear)
-                    .frame(height: 2)
-            }
-            .frame(maxWidth: fillsAvailableWidth ? .infinity : nil)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .frame(maxWidth: fillsAvailableWidth ? .infinity : nil, minHeight: 44)
-        .fixedSize(horizontal: !fillsAvailableWidth, vertical: false)
-        .accessibilityIdentifier("tracker.segment.\(option.rawValue.lowercased())")
-        .accessibilityAddTraits(segment == option ? .isSelected : [])
-        .accessibilityShowsLargeContentViewer { Text(option.rawValue) }
-    }
-
-    private func trackerSegmentButton(_ option: TrackerSegment) -> some View {
-        Button {
-            segment = option
-            appState.requestedTrackerSegment = option.rawValue
-        } label: {
-            VStack(spacing: 8) {
-                Text(option.rawValue)
-                    .font(.subheadline.weight(segment == option ? .bold : .medium))
-                    .foregroundStyle(segment == option ? Color.liftText : Color.liftMuted)
+                    .font((dynamicTypeSize.isAccessibilitySize ? Font.caption : .subheadline).weight(isSelected ? .bold : .medium))
                     .lineLimit(1)
-                    .minimumScaleFactor(0.65)
+                    .minimumScaleFactor(0.8)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, minHeight: LiftDesign.minimumTouchTarget - 2)
+                    .foregroundStyle(isSelected ? Color.liftText : Color.liftMuted)
                 Rectangle()
-                    .fill(segment == option ? Color.liftBlue : Color.clear)
+                    .fill(isSelected ? Color.liftControlTint : Color.clear)
                     .frame(height: 2)
+                    .accessibilityHidden(true)
             }
-            .frame(maxWidth: .infinity)
-            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .frame(maxWidth: .infinity, minHeight: 44)
         .accessibilityIdentifier("tracker.segment.\(option.rawValue.lowercased())")
-        .accessibilityAddTraits(segment == option ? .isSelected : [])
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityShowsLargeContentViewer { Text(option.rawValue) }
     }
 
     private var today: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Today's training")
-                        .font(LiftTypography.sectionTitle)
-                }
-                Spacer()
-            }
-
             if let movedWorkoutMessage {
                 LiftCard {
                     VStack(alignment: .leading, spacing: 8) {
@@ -530,6 +489,29 @@ extension TrainingTrackerView {
             }
 
             todayWorkoutStatusSection
+
+            if appState.activeWorkout == nil {
+                Button {
+                    startFreestyleWorkout()
+                } label: {
+                    Label("Start freestyle workout", systemImage: "plus")
+                }
+                .buttonStyle(LiftSecondaryButtonStyle())
+            }
+
+            Button {
+                appState.showingSubmitSheet = true
+            } label: {
+                Label("Submit lift for rankings", systemImage: "dumbbell")
+                    .font(.subheadline.weight(.semibold))
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(minHeight: LiftDesign.minimumTouchTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color.liftAccentText)
+            .accessibilityHint("Choose who can see this submission. Your workout log stays separate.")
 
             if !selectedProgramIsComplete && !appState.selectedProgramCycleHasEnded {
             Button {
@@ -562,19 +544,10 @@ extension TrainingTrackerView {
                 }
                 .padding(12)
                 .frame(minHeight: appState.selectedWorkoutPlan == nil ? 72 : 44)
-                .liftSurface(radius: 12)
+                .liftSurface()
                 .contentShape(Rectangle())
             }
 
-            }
-
-            if appState.activeWorkout == nil {
-                Button {
-                    startFreestyleWorkout()
-                } label: {
-                    Label("Start freestyle workout", systemImage: "plus")
-                }
-                .buttonStyle(LiftSecondaryButtonStyle())
             }
 
             if let insight = visiblePlateauInsights.first {
@@ -764,22 +737,17 @@ extension TrainingTrackerView {
                 } ?? "You finished this week's scheduled sessions. Check back when the next program week begins."
             )
         } else if let nextWorkout = nextScheduledWorkout {
-            LiftCard {
-                VStack(alignment: .leading, spacing: 8) {
-                    Label("Rest day", systemImage: "bed.double.fill")
-                        .font(LiftTypography.cardTitle)
-                    Text("Next up: \(nextWorkout.session.name) · \(LiftTimeFormatter.shortDateNoTime(nextWorkout.date))")
-                        .font(.caption)
-                        .foregroundStyle(Color.liftMuted)
-                    Button {
-                        requestStart(nextWorkout.session)
-                    } label: {
-                        Label("Start next workout today", systemImage: "play.fill")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(LiftSecondaryButtonStyle())
-                }
+            TodayWorkoutLaunchCard(
+                planName: selectedPlanName,
+                week: nextWorkout.week,
+                session: nextWorkout.session,
+                eyebrow: "REST DAY · NEXT PLANNED WORKOUT",
+                actionTitle: "Start next workout today",
+                scheduledDate: nextWorkout.date
+            ) {
+                requestStart(nextWorkout.session)
             }
+            .environmentObject(appState)
         } else {
             VStack(alignment: .leading, spacing: 8) {
                 let next = appState.nextScheduledWorkout()
@@ -822,28 +790,34 @@ extension TrainingTrackerView {
             }
             HStack(spacing: 12) {
                 Button { showingPlanSwitcher = true } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("ACTIVE PLAN").font(.caption2.weight(.bold))
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("Active plan")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.liftAccentText)
                             Text(appState.selectedWorkoutPlan?.name ?? "Freestyle")
-                                .font(.headline)
+                                .font(.title2.weight(.bold))
+                                .foregroundStyle(Color.liftText)
                                 .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                        Spacer()
-                        Label("Change", systemImage: "chevron.down")
-                            .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: "chevron.down")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.liftAccentText)
+                            .accessibilityHidden(true)
                     }
-                    .padding(14)
-                    .homePanelStyle()
+                    .padding(16)
+                    .liftSurface()
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(Color.liftAccentText)
                 .accessibilityIdentifier("tracker.plans.switch")
+                .accessibilityHint("Choose a different workout plan")
                 .disabled(appState.activeWorkout != nil)
-                Button { showingCreatePlan = true } label: {
-                    Image(systemName: "plus").frame(width: 44, height: 44)
+                NativeIconButton(symbolName: "plus", accessibilityLabel: "Create plan", tint: .liftAccentText) {
+                    showingCreatePlan = true
                 }
-                .accessibilityLabel("Create plan")
                 .disabled(appState.activeWorkout != nil)
             }
             if appState.selectedWorkoutPlan != nil && !isProgramLibraryExpanded {
@@ -953,7 +927,7 @@ extension TrainingTrackerView {
                 }
                 .padding(.horizontal, 14)
                 .frame(minHeight: 62)
-                .liftSurface(radius: 12)
+                .liftSurface()
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Workout program library, \(appState.workoutProgramTemplates.count) programs")
@@ -1165,9 +1139,7 @@ extension TrainingTrackerView {
 
     func startFreestyleWorkout(for historyDate: Date? = nil) {
         if appState.activeWorkout != nil {
-            pendingSessionToStart = nil
-            pendingFreestyleStart = true
-            pendingWorkoutHistoryDate = historyDate
+            requestedWorkoutName = "Freestyle Workout"
             showingWorkoutConflict = true
             return
         }
@@ -1177,20 +1149,16 @@ extension TrainingTrackerView {
 
     func requestStart(_ session: WorkoutSession, historyDate: Date? = nil) {
         if appState.activeWorkout != nil {
-            pendingSessionToStart = session
-            pendingFreestyleStart = false
-            pendingWorkoutHistoryDate = historyDate
+            requestedWorkoutName = session.name
             showingWorkoutConflict = true
+            return
+        }
+        if historyDate == nil && appState.completedWorkouts.contains(where: { $0.sourceSessionID == session.id }) {
+            sessionToRepeat = session
             return
         }
         guard appState.startWorkout(session, historyDate: historyDate) else { return }
         showingActiveWorkout = true
-    }
-
-    private func clearPendingStart() {
-        pendingSessionToStart = nil
-        pendingFreestyleStart = false
-        pendingWorkoutHistoryDate = nil
     }
 
     private func applyRequestedSegment() {

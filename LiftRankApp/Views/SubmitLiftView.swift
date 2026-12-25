@@ -45,6 +45,7 @@ private enum SubmitLiftSelector: String, Identifiable {
 struct SubmitLiftView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     private let prefill: LiftSubmissionPrefill?
     @State private var exercise: Exercise
     @State private var weight: Double?
@@ -56,7 +57,7 @@ struct SubmitLiftView: View {
     @State private var gymID: UUID?
     @State private var equipment = EquipmentType.raw
     @State private var caption = ""
-    @State private var visibility = LiftVisibility.publicLift
+    @State private var visibility = LiftVisibility.privateLift
     @State private var confirmsMatchedDumbbells = true
     @State private var pickerItem: PhotosPickerItem?
     @State private var selectedVideoURL: URL?
@@ -68,6 +69,10 @@ struct SubmitLiftView: View {
     @State private var isVideoPickerReady = false
     @State private var showingResult = false
     @State private var submittedLift: LiftSubmission?
+    @State private var pendingVideos: [PendingLiftVideo] = []
+    @State private var recoveryDraftID: UUID?
+    @State private var resumingVideoID: UUID?
+    @State private var recoveryError: String?
     @State private var isSubmitting = false
     @State private var initialDraft: [String]?
     @State private var confirmingDiscard = false
@@ -86,7 +91,7 @@ struct SubmitLiftView: View {
     @State private var activeSelector: SubmitLiftSelector?
     @State private var isRefreshingGyms = false
 
-    init(prefill: LiftSubmissionPrefill? = nil) {
+    init(prefill: LiftSubmissionPrefill? = nil, gymID: UUID? = nil) {
         self.prefill = prefill
         let selectedExercise = prefill.flatMap { prefill in
             MockData.exercises.first { $0.id == prefill.exerciseID }
@@ -97,6 +102,7 @@ struct SubmitLiftView: View {
         _repetitions = State(initialValue: prefill?.repetitions)
         _isActualOneRepMax = State(initialValue: prefill.map { $0.repetitions == 1 } ?? true)
         _performedAt = State(initialValue: prefill?.performedAt ?? .now)
+        _gymID = State(initialValue: gymID)
     }
 
     private var estimate: Double? {
@@ -119,17 +125,6 @@ struct SubmitLiftView: View {
         appState.gyms.first { $0.id == gymID }
     }
 
-    private var gymOptions: [Gym] {
-        let city = appState.currentProfile.city.trimmingCharacters(in: .whitespacesAndNewlines)
-        let state = appState.currentProfile.state.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !city.isEmpty, !state.isEmpty else { return appState.gyms }
-        let localGyms = appState.gyms.filter {
-            $0.city.localizedCaseInsensitiveCompare(city) == .orderedSame &&
-            $0.state.localizedCaseInsensitiveCompare(state) == .orderedSame
-        }
-        return localGyms.isEmpty ? appState.gyms : localGyms
-    }
-
     private var selectedMovement: CompetitiveMovement? { CompetitiveMovement.resolve(exerciseID: exercise.id) }
 
     var body: some View {
@@ -137,7 +132,9 @@ struct SubmitLiftView: View {
             AppBackground {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
+                        if !pendingVideos.isEmpty { pendingVideoCard }
                         liftDetailsCard
+                        if dynamicTypeSize.isAccessibilitySize { audienceCard }
                         if !isActualOneRepMax { estimateCard }
                         trainingContextCard
                         videoCard
@@ -152,15 +149,20 @@ struct SubmitLiftView: View {
                 submitFooter
             }
             .navigationTitle("Submit Lift")
+            .task(id: appState.currentProfile.id) {
+                pendingVideos = appState.competitionStore.pendingLiftVideos
+                recoveryDraftID = nil
+                recoveryError = nil
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { if hasDraftChanges { confirmingDiscard = true } else { dismiss() } }
-                        .disabled(isSubmitting || isPreparingVideo)
+                        .disabled(isSubmitting || isPreparingVideo || resumingVideoID != nil)
                 }
             }
             .sheet(isPresented: $showingResult) {
                 if let result = submittedLift {
-                    LiftSubmissionResultView(lift: result) {
+                    LiftSubmissionResultView(lift: result, hasPendingVideo: pendingVideos.contains { $0.id == result.id }) {
                         showingResult = false
                         submittedLift = nil
                         dismiss()
@@ -177,6 +179,10 @@ struct SubmitLiftView: View {
                     searchPrompt: selector == .exercise ? "Search exercises" : "Search gyms",
                     emptyTitle: selector == .gym && isRefreshingGyms ? "Loading gyms" : "No options found",
                     emptyMessage: selector == .gym ? "Your gym directory will appear here." : "Try another search.",
+                    preferredOptionIDs: selector == .gym
+                        ? LaunchLocationCatalog.localGymOptionIDs(appState.gyms, profile: appState.currentProfile, noneID: "no-gym") : [],
+                    preferredScopeTitle: selector == .gym ? appState.currentProfile.city : nil,
+                    allScopeTitle: "All gyms",
                     emptyActionTitle: selector == .gym && !isRefreshingGyms ? "Reload gyms" : nil,
                     onEmptyAction: selector == .gym ? { Task { await refreshGymOptions() } } : nil,
                     dismissOnSelection: selector != .gym
@@ -217,7 +223,7 @@ struct SubmitLiftView: View {
             .task {
                 await refreshGymOptions()
             }
-            .interactiveDismissDisabled(hasDraftChanges || isSubmitting || isPreparingVideo)
+            .interactiveDismissDisabled(hasDraftChanges || isSubmitting || isPreparingVideo || resumingVideoID != nil)
             .confirmationDialog("Discard lift draft?", isPresented: $confirmingDiscard, titleVisibility: .visible) {
                 Button("Discard draft", role: .destructive) { dismiss() }
                 Button("Keep editing", role: .cancel) {}
@@ -274,6 +280,9 @@ struct SubmitLiftView: View {
                         repetitionsInput
                     }
                 }
+                if dynamicTypeSize.isAccessibilitySize, let weightOrRepsGuidance {
+                    inlineSubmissionGuidance(weightOrRepsGuidance)
+                }
                 Picker("One-rep max type", selection: $isActualOneRepMax) {
                     Text("Actual 1RM").tag(true)
                     Text("Estimated 1RM").tag(false)
@@ -286,6 +295,9 @@ struct SubmitLiftView: View {
                     Text("Enter the weight of one dumbbell. Both dumbbells must match.")
                         .font(.caption)
                         .foregroundStyle(Color.liftMuted)
+                    if dynamicTypeSize.isAccessibilitySize, let dumbbellGuidance {
+                        inlineSubmissionGuidance(dumbbellGuidance)
+                    }
                 }
                 if isActualOneRepMax, let repetitions, repetitions != 1 {
                     Label("An actual 1RM must be exactly one repetition. This set will stay in history but will not rank.", systemImage: "exclamationmark.triangle.fill")
@@ -338,6 +350,9 @@ struct SubmitLiftView: View {
                     activeSelector = .gym
                 }
                 .accessibilityIdentifier("lift.gym")
+                if dynamicTypeSize.isAccessibilitySize, let gymGuidance {
+                    inlineSubmissionGuidance(gymGuidance)
+                }
                 Divider().overlay(Color.liftSeparator)
                 LiftActionRow(title: "Lifting gear", subtitle: equipment.rawValue, symbolName: "dumbbell") {
                     activeSelector = .equipment
@@ -497,8 +512,8 @@ struct SubmitLiftView: View {
                 title: "No gym",
                 subtitle: "Submit without a gym affiliation",
                 symbol: "figure.strengthtraining.traditional"
-            )] + gymOptions.map { gym in
-                let location = [gym.city, gym.state].filter { !$0.isEmpty }.joined(separator: ", ")
+            )] + appState.gyms.map { gym in
+                let location = LaunchLocationCatalog.locationLabel(for: gym)
                 let membership = appState.isGymJoined(gym) ? "Joined" : "Tap to join"
                 return LeaderboardOption(
                     id: gym.id.uuidString,
@@ -620,8 +635,7 @@ struct SubmitLiftView: View {
                     throw CocoaError(.fileReadUnknown)
                 }
                 defer { try? FileManager.default.removeItem(at: pickedVideo.temporaryURL) }
-                let fileExtension = pickedVideo.temporaryURL.pathExtension
-                let url = try await appState.persistWorkoutVideo(from: pickedVideo.temporaryURL, fileExtension: fileExtension)
+                let url = try await appState.persistWorkoutVideo(from: pickedVideo.temporaryURL, fileExtension: pickedVideo.temporaryURL.pathExtension)
                 do {
                     _ = try LiftVideoPolicy.validatedFileSize(of: url)
                     try await LiftVideoPolicy.validateDuration(of: url)
@@ -639,14 +653,8 @@ struct SubmitLiftView: View {
                 await MainActor.run {
                     selectedVideoURL = nil
                     isPreparingVideo = false
-                    if let policyError = error as? LiftVideoPolicyError {
-                        videoError = switch policyError {
-                        case .tooLong: "Videos must be 30 seconds or shorter."
-                        case .invalidOrTooLarge: "Videos must be 500 MB or smaller. Choose a smaller video."
-                        }
-                    } else {
-                        videoError = "That video could not be prepared. Choose it again."
-                    }
+                    videoError = (error as? LiftVideoPolicyError)?.errorDescription
+                        ?? "That video could not be prepared. Choose it again."
                     self.pickerItem = nil
                 }
             }
@@ -721,6 +729,7 @@ struct SubmitLiftView: View {
                         .buttonStyle(.bordered)
                         .disabled(isPreparingVideo)
                         .accessibilityIdentifier("lift.video.select")
+                        .accessibilityHint("Choose a video up to 50 MB and 30 seconds.")
                     } else {
                         Label("Video optional", systemImage: "video")
                             .font(LiftTypography.rowEmphasis)
@@ -732,6 +741,9 @@ struct SubmitLiftView: View {
                     }
                 }
 
+                Text("Up to 50 MB and 30 seconds.")
+                    .font(.caption)
+                    .foregroundStyle(Color.liftMuted)
                 Text("Video-backed means a video is attached. It does not mean the lift has been reviewed.")
                     .font(.caption)
                     .foregroundStyle(Color.liftMuted)
@@ -751,8 +763,10 @@ struct SubmitLiftView: View {
 
                 Divider().overlay(Color.liftSeparator)
 
-                LiftActionRow(title: "Visibility", subtitle: visibility.rawValue, symbolName: visibilitySymbol) {
-                    activeSelector = .visibility
+                if !dynamicTypeSize.isAccessibilitySize {
+                    LiftActionRow(title: "Visibility", subtitle: visibility.rawValue, symbolName: visibilitySymbol) {
+                        activeSelector = .visibility
+                    }
                 }
                 TextField("Add a caption (optional)", text: $caption, axis: .vertical)
                     .lineLimit(2...3)
@@ -760,11 +774,7 @@ struct SubmitLiftView: View {
                     .background(Color.liftField)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                Label(submissionConsequence, systemImage: "info.circle")
-                    .font(.caption)
-                    .foregroundStyle(Color.liftMuted)
-                    .fixedSize(horizontal: false, vertical: true)
-
+                if !dynamicTypeSize.isAccessibilitySize { submissionAudienceNote }
                 if let videoError {
                     Text(videoError)
                         .font(.caption)
@@ -775,27 +785,79 @@ struct SubmitLiftView: View {
         }
     }
 
+    private var audienceCard: some View {
+        LiftCard(padding: 14, radius: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Button {
+                    Haptics.light()
+                    activeSelector = .visibility
+                } label: {
+                    HStack(alignment: .top, spacing: 12) {
+                        Image(systemName: visibilitySymbol)
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(Color.liftAccentText)
+                            .frame(width: 34, height: 34)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Audience").font(.body.weight(.semibold))
+                            Text(visibility.rawValue).font(.subheadline)
+                                .foregroundStyle(Color.liftTextSecondary)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .accessibilityHidden(true)
+                    }
+                    .foregroundStyle(Color.liftTextPrimary)
+                    .padding(.vertical, 10)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("lift.audience")
+                submissionAudienceNote
+            }
+        }
+    }
+
+    private var submissionAudienceNote: some View {
+        Label(submissionConsequence, systemImage: "info.circle")
+            .font(.caption)
+            .foregroundStyle(Color.liftMuted)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func inlineSubmissionGuidance(_ message: String) -> some View {
+        Text(message)
+            .font(.caption)
+            .foregroundStyle(Color.liftMuted)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
     private var submitFooter: some View {
         VStack(spacing: 7) {
-            Button { activeSelector = .visibility } label: {
-                Label("Audience: \(visibility.rawValue)", systemImage: visibilitySymbol).font(.caption.weight(.semibold))
-                    .frame(minHeight: 44)
-            }
-            if let submissionBlockReason {
-                Text(submissionBlockReason)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color.liftMuted)
-                    .multilineTextAlignment(.center)
-                    .accessibilityIdentifier("lift.submitReason")
+            if !dynamicTypeSize.isAccessibilitySize {
+                Button { activeSelector = .visibility } label: {
+                    Label("Audience: \(visibility.rawValue)", systemImage: visibilitySymbol).font(.caption.weight(.semibold))
+                        .frame(minHeight: 44)
+                }
+                if let submissionBlockReason {
+                    Text(submissionBlockReason)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.liftMuted)
+                        .multilineTextAlignment(.center)
+                        .accessibilityIdentifier("lift.submitReason")
+                }
             }
 
             PrimaryButton(
-                title: isSubmitting ? "Submitting..." : "Submit lift",
-                symbolName: isSubmitting ? "hourglass" : "paperplane.fill"
+                title: submitButtonTitle,
+                symbolName: dynamicTypeSize.isAccessibilitySize ? "" : (isSubmitting ? "hourglass" : "paperplane.fill")
             ) {
                 submitLift()
             }
             .accessibilityIdentifier("lift.submit")
+            .accessibilityHint(dynamicTypeSize.isAccessibilitySize ? (submissionBlockReason ?? "") : "")
             .disabled(submitDisabled)
         }
         .padding(.horizontal, LiftDesign.screenHorizontalPadding)
@@ -811,17 +873,87 @@ struct SubmitLiftView: View {
         submissionBlockReason != nil
     }
 
+    private var submitButtonTitle: String {
+        if isSubmitting { return "Submitting..." }
+        if dynamicTypeSize.isAccessibilitySize && isPreparingVideo { return "Preparing video..." }
+        return "Submit lift"
+    }
+
+    private var weightOrRepsGuidance: String? {
+        guard let weight, weight > 0, let repetitions, repetitions > 0 else {
+            return "Enter the weight and reps for this lift."
+        }
+        return nil
+    }
+
+    private var gymGuidance: String? {
+        guard let gymID, !appState.isGymJoined(gymID) else { return nil }
+        return "Choose a joined gym or clear the selection."
+    }
+
+    private var dumbbellGuidance: String? {
+        guard selectedMovement == .dumbbellBenchPress, !confirmsMatchedDumbbells else { return nil }
+        return "Confirm that both dumbbells match."
+    }
+
     private var submissionBlockReason: String? {
         if isSubmitting { return "Submitting your lift..." }
+        if resumingVideoID != nil { return "Resuming your video upload…" }
         if isPreparingVideo { return "Preparing the selected video..." }
-        guard let weight, weight > 0, let repetitions, repetitions > 0 else { return "Enter the weight and reps for this lift." }
-        if let gymID, !appState.isGymJoined(gymID) { return "Choose a joined gym or clear the selection." }
-        if selectedMovement == .dumbbellBenchPress && !confirmsMatchedDumbbells { return "Confirm that both dumbbells match." }
-        return nil
+        if recoveryDraftID != nil { return "Resume your pending lift above." }
+        return weightOrRepsGuidance ?? gymGuidance ?? dumbbellGuidance
+    }
+
+    private var pendingVideoCard: some View {
+        LiftCard(padding: 14, radius: 16) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Pending proof videos").font(.headline)
+                ForEach(pendingVideos) { video in
+                    Button {
+                        resumeVideo(video.id)
+                    } label: {
+                        Label(
+                            resumingVideoID == video.id
+                                ? "Resuming upload…"
+                                : "Resume video from \(video.createdAt.formatted(date: .abbreviated, time: .shortened))",
+                            systemImage: "arrow.clockwise"
+                        )
+                        .frame(minHeight: 44)
+                    }
+                    .disabled(resumingVideoID != nil || isSubmitting || isPreparingVideo)
+                }
+                if let recoveryError {
+                    Text(recoveryError).font(.caption).foregroundStyle(Color.liftRed)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func resumeVideo(_ id: UUID) {
+        let owner = appState.currentProfile.id
+        resumingVideoID = id
+        recoveryError = nil
+        Task {
+            defer { resumingVideoID = nil }
+            do {
+                let receipt = try await appState.competitionStore.resumeLiftVideo(submissionID: id, canInsertUnconfirmedLift: true)
+                guard appState.currentProfile.id == owner else { return }
+                pendingVideos = appState.competitionStore.pendingLiftVideos
+                submittedLift = receipt
+                showingResult = true
+            } catch {
+                guard appState.currentProfile.id == owner else { return }
+                recoveryError = (error as? LiftVideoAttachmentError)?.errorDescription
+                    ?? "The video could not be resumed. Try again."
+            }
+        }
     }
 
     private func submitLift() {
         guard !submitDisabled, let weight, let repetitions else { return }
+        let attemptID = selectedVideoURL.map { _ in UUID() }
+        let ownerID = appState.currentProfile.id
         isSubmitting = true
         Task {
             submittedLift = await appState.submitLift(
@@ -837,11 +969,18 @@ struct SubmitLiftView: View {
                 visibility: visibility,
                 videoURL: selectedVideoURL,
                 caption: caption,
-                requestVerification: selectedVideoURL != nil
+                requestVerification: selectedVideoURL != nil,
+                reservedSubmissionID: attemptID
             )
             isSubmitting = false
+            guard appState.currentProfile.id == ownerID else { return }
+            pendingVideos = appState.competitionStore.pendingLiftVideos
             if submittedLift != nil {
                 showingResult = true
+            } else if let attemptID, pendingVideos.contains(where: { $0.id == attemptID }) {
+                recoveryDraftID = attemptID
+                initialDraft = draftValues
+                submissionError = "The lift could not be confirmed. Resume the same attempt under Pending proof videos."
             } else {
                 submissionError = appState.accountMessage ?? "The lift could not be submitted."
             }
@@ -896,6 +1035,7 @@ struct VideoReviewView: View {
 struct LiftSubmissionResultView: View {
     @EnvironmentObject private var appState: AppState
     let lift: LiftSubmission
+    var hasPendingVideo = false
     let done: () -> Void
 
     var body: some View {
@@ -905,7 +1045,7 @@ struct LiftSubmissionResultView: View {
                 Text("Lift submitted")
                     .font(.title.bold())
                     .accessibilityIdentifier("lift.submissionResult")
-                Text("Your lift is saved to your submission history.")
+                Text("Your lift is saved to your submission history. Audience: \(lift.visibility.rawValue).")
                     .font(.subheadline)
                     .foregroundStyle(Color.liftMuted)
 
@@ -926,6 +1066,12 @@ struct LiftSubmissionResultView: View {
                     tint: .liftAccentText
                 )
                 .accessibilityIdentifier("lift.submissionEvidence")
+
+                if hasPendingVideo {
+                    Text("To finish uploading this video, reopen Submit Lift and select the pending video.")
+                        .font(.subheadline)
+                        .foregroundStyle(Color.liftMuted)
+                }
 
                 Button("Done", action: done)
                     .buttonStyle(.borderedProminent)
