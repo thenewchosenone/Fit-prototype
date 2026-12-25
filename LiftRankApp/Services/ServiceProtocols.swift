@@ -519,6 +519,18 @@ protocol NotificationService {
 @MainActor
 protocol WorkoutSyncService {
     func publicWorkoutSummaries(for userID: UUID) async throws -> [PublicWorkoutSummary]
+    func ownWorkoutShares(workoutIDs: [UUID], ownerID: UUID) async throws -> [UUID: WorkoutShareBaseline]
+    func setWorkoutSharing(
+        audience: WorkoutShareAudience, title: String, detail: String, baseline: WorkoutShareBaseline, ownerID: UUID
+    ) async throws -> WorkoutShareBaseline
+    func profileSharedWorkouts(
+        ownerID: UUID, viewerID: UUID, before: SharedWorkoutCursor?, limit: Int, workoutID: UUID?, publicPreview: Bool
+    ) async throws -> SharedWorkoutPage
+    func profileCompletedLifts(
+        ownerID: UUID, viewerID: UUID, before: CompletedLiftCursor?, publicPreview: Bool
+    ) async throws -> CompletedLiftPage
+    func setCompletedLiftPrivacy(_ isPrivate: Bool, baseline: CompletedLiftRecord, ownerID: UUID) async throws -> Bool
+    func setPublishCompletedLifts(_ enabled: Bool, baseline: CompletedLiftPage, ownerID: UUID) async throws -> Bool
     func plans(ownerID: UUID) async throws -> [WorkoutPlanDocument]
     func savePlan(_ document: WorkoutPlanDocument, expectedRevision: Int) async throws -> WorkoutSyncResult
     func deletePlan(id: UUID, ownerID: UUID) async throws -> Bool
@@ -629,6 +641,30 @@ extension MediaUploadService {
 }
 extension WorkoutSyncService {
     func publicWorkoutSummaries(for userID: UUID) async throws -> [PublicWorkoutSummary] { throw LiftRankServiceError.configurationMissing }
+    func ownWorkoutShares(workoutIDs: [UUID], ownerID: UUID) async throws -> [UUID: WorkoutShareBaseline] {
+        throw LiftRankServiceError.configurationMissing
+    }
+    func setWorkoutSharing(
+        audience: WorkoutShareAudience, title: String, detail: String, baseline: WorkoutShareBaseline, ownerID: UUID
+    ) async throws -> WorkoutShareBaseline {
+        throw LiftRankServiceError.configurationMissing
+    }
+    func profileSharedWorkouts(
+        ownerID: UUID, viewerID: UUID, before: SharedWorkoutCursor?, limit: Int, workoutID: UUID?, publicPreview: Bool
+    ) async throws -> SharedWorkoutPage {
+        throw LiftRankServiceError.configurationMissing
+    }
+    func profileCompletedLifts(
+        ownerID: UUID, viewerID: UUID, before: CompletedLiftCursor?, publicPreview: Bool
+    ) async throws -> CompletedLiftPage {
+        throw LiftRankServiceError.configurationMissing
+    }
+    func setCompletedLiftPrivacy(_ isPrivate: Bool, baseline: CompletedLiftRecord, ownerID: UUID) async throws -> Bool {
+        throw LiftRankServiceError.configurationMissing
+    }
+    func setPublishCompletedLifts(_ enabled: Bool, baseline: CompletedLiftPage, ownerID: UUID) async throws -> Bool {
+        throw LiftRankServiceError.configurationMissing
+    }
     func completedWorkoutDeletionIDs(ownerID: UUID) async throws -> Set<UUID> { throw LiftRankServiceError.configurationMissing }
     func deleteDuplicatePlan(_ document: WorkoutPlanDocument) async throws -> Bool { throw LiftRankServiceError.configurationMissing }
     func deleteCompletedWorkout(id: UUID, ownerID: UUID) async throws { throw LiftRankServiceError.configurationMissing }

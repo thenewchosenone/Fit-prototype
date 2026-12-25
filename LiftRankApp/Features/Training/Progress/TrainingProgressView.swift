@@ -1174,7 +1174,7 @@ extension TrainingTrackerView {
     private var exerciseTrendOptions: [TrainingExerciseCatalogItem] {
         let recorded = Set(appState.trainingHistoryWorkouts.flatMap { $0.exercises.map(\.exerciseID) })
         return appState.trainingExerciseLibrary.filter {
-            (MockData.canSelectExercise($0.id) || recorded.contains($0.id)) &&
+            (!MockData.isRetiredExercise($0.id) || recorded.contains($0.id)) &&
             [.weightReps, .bodyweightReps, .repsOnly].contains(ExerciseTrackingKind($0.trackingType))
         }.sorted { $0.name < $1.name }
     }
@@ -1730,11 +1730,15 @@ struct ProgressExercisePickerSheet: View {
     var title = "Choose exercise"
     var preferredIDs: Set<String> = []
     var goalIDs: Set<String> = []
+    var usesPlanCatalog = false
     var onCancel: () -> Void = {}
     let onSelect: (String) -> Void
     @State private var searchText = ""
 
     private var filteredOptions: [TrainingExerciseCatalogItem] {
+        if usesPlanCatalog, !MockData.updatedTrainingWritesEnabled {
+            return ExerciseCatalogSearch.searchPicker(exercises: options, query: searchText, picker: .plan).map(\.exercise)
+        }
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else {
             return options.sorted {

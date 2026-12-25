@@ -39,6 +39,17 @@ assert_contains "$TEMP_ROOT/migration-check.output" '202610190001'
 assert_contains "$TEMP_ROOT/migration-check.output" '202610190001_alpha.sql'
 assert_contains "$TEMP_ROOT/migration-check.output" '202610190001_collision.sql'
 
+timestamp_fixture="$TEMP_ROOT/timestamped-migrations"
+mkdir -p "$timestamp_fixture"
+touch "$timestamp_fixture/20261110184012_a.sql" "$timestamp_fixture/20261110184013_b.sql"
+"$ROOT/scripts/check_migration_versions.sh" "$timestamp_fixture" >/dev/null
+touch "$timestamp_fixture/20261110184012_collision.sql"
+if "$ROOT/scripts/check_migration_versions.sh" "$timestamp_fixture" >"$TEMP_ROOT/timestamp-check.output" 2>&1; then
+  printf 'Migration version check accepted duplicate timestamps.\n' >&2
+  exit 1
+fi
+assert_contains "$TEMP_ROOT/timestamp-check.output" '20261110184012_collision.sql'
+
 run_gate() {
   local run_id="$1"
   local path="$2"

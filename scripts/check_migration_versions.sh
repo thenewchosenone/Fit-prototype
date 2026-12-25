@@ -15,7 +15,7 @@ duplicates="$({
     [[ -f "$migration" ]] || continue
     filename="${migration##*/}"
     version="${filename%%_*}"
-    if [[ "$version" =~ ^[0-9]{12}$ ]]; then
+    if [[ "$version" =~ ^[0-9]{12}([0-9]{2})?$ ]]; then
       printf '%s\n' "$version"
     fi
   done

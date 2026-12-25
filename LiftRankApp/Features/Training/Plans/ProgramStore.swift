@@ -776,7 +776,8 @@ final class ProgramStore {
                     reps: exercise.defaultReps,
                     restSeconds: exercise.defaultRestSeconds,
                     order: nextOrder + offset,
-                    notes: ""
+                    notes: "",
+                    muscleProfile: exercise.resolvedMuscleProfile
                 )
             )
         }
@@ -803,7 +804,8 @@ final class ProgramStore {
                 reps: cleanReps.isEmpty ? "8-12" : cleanReps,
                 restSeconds: restSeconds,
                 order: (prescriptions(session: session).map(\.order).max() ?? -1) + 1,
-                notes: ""
+                notes: "",
+                muscleProfile: exercise.resolvedMuscleProfile
             )
         )
     }
@@ -880,7 +882,8 @@ final class ProgramStore {
     func updatePrescription(
         _ edited: WorkoutExercisePrescription,
         scope: WorkoutPrescriptionEditScope,
-        excludingSessionIDs: Set<UUID>
+        excludingSessionIDs: Set<UUID>,
+        availableCustomExerciseIDs: Set<String> = []
     ) -> Int {
         guard let sourceSession = repository.workoutSessions.first(where: { $0.id == edited.sessionID }),
               let sourceWeek = repository.workoutWeeks.first(where: { $0.id == sourceSession.weekID }),
@@ -918,7 +921,7 @@ final class ProgramStore {
                 prescription.targetLoadKilograms = edited.targetLoadKilograms
                 let existingSubstitutions = Set(prescription.substitutionExerciseIDs ?? [])
                 prescription.substitutionExerciseIDs = edited.substitutionExerciseIDs?.filter {
-                    existingSubstitutions.contains($0) || MockData.canSelectExercise($0)
+                    existingSubstitutions.contains($0) || MockData.canSelectExercise($0) || availableCustomExerciseIDs.contains($0)
                 }
                 repository.updateWorkoutPrescription(prescription)
                 updatedCount += 1

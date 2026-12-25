@@ -136,7 +136,7 @@ extension TrainingTrackerView {
             .sheet(isPresented: $showingLibraryFilters) {
                 ExerciseLibraryFilterSheet(
                     applied: $libraryFilters,
-                    exercises: appState.trainingExerciseLibrary.filter { MockData.canSelectExercise($0.id) },
+                    exercises: appState.trainingExerciseLibrary.filter { !MockData.isRetiredExercise($0.id) },
                     searchText: librarySearch
                 )
                 .presentationDetents([.large])

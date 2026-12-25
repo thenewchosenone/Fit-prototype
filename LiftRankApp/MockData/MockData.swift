@@ -50,6 +50,10 @@ enum MockData {
     private static let retiredIDs = Set(catalog.retired.map(\.id))
     private static let originalIDs = Set(originalTrainingExercises.map(\.id))
 
+    static func isRetiredExercise(_ id: String) -> Bool {
+        retiredIDs.contains(id)
+    }
+
     static func isOriginalExercise(_ id: String) -> Bool {
         originalIDs.contains(id)
     }
@@ -59,10 +63,46 @@ enum MockData {
     }
 
     static func canSelectExercise(_ id: String) -> Bool {
-        !retiredIDs.contains(id) && canWriteExercise(id)
+        pickerExercisesByID[id] != nil
     }
 
     static let selectableTrainingExercises = trainingExerciseLibrary.filter { !retiredIDs.contains($0.id) }
+
+    static let trainingPickerExercises: [TrainingExerciseCatalogItem] = {
+        if updatedTrainingWritesEnabled { return selectableTrainingExercises }
+        struct WebsiteTrainingCatalog: Decodable {
+            let exercises: [ExerciseCatalog.Row]
+        }
+        let url = Bundle.main.bundleURL.appendingPathComponent("ExerciseGuides/training-exercises-build54.json")
+        let rows: [ExerciseCatalog.Row]
+        do {
+            rows = try JSONDecoder().decode(WebsiteTrainingCatalog.self, from: Data(contentsOf: url)).exercises
+        } catch {
+            preconditionFailure("Invalid website Training exercise catalog: \(error)")
+        }
+        let discoveryByID = Dictionary(uniqueKeysWithValues: trainingExerciseLibrary.map { ($0.id, $0) })
+        return rows.map { row in
+            guard var exercise = discoveryByID[row.id] else {
+                preconditionFailure("Missing website Training exercise \(row.id) in the bundled catalog")
+            }
+            exercise.name = row.name
+            exercise.bodyPart = row.bodyPart
+            exercise.equipment = row.equipment
+            exercise.trackingType = row.trackingType
+            exercise.defaultSets = row.defaultSets
+            exercise.defaultReps = row.defaultReps
+            exercise.defaultRestSeconds = row.defaultRestSeconds
+            exercise.muscleProfile = row.muscleProfile
+            exercise.searchAliases = row.searchAliases
+            return exercise
+        }
+    }()
+
+    private static let pickerExercisesByID = Dictionary(uniqueKeysWithValues: trainingPickerExercises.map { ($0.id, $0) })
+
+    static func pickerExercise(id: String) -> TrainingExerciseCatalogItem? {
+        pickerExercisesByID[id]
+    }
 
     static let trainingExerciseLibrary: [TrainingExerciseCatalogItem] = {
         // Existing IDs retain native competition mappings, movement patterns and search aliases.

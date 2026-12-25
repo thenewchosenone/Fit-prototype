@@ -4411,15 +4411,15 @@ final class RankingCalculatorTests: XCTestCase {
     }
 
     @MainActor
-    func testWorkoutSummaryUsesCompletedSetLogs() {
+    func testWorkoutSummaryUsesCompletedSetLogs() throws {
         let appState = makePlannedAppState()
         guard let week = appState.selectedPlanWeeks.first else {
             XCTFail("Expected selected week")
             return
         }
         let session = appState.addSession(to: week, day: "Saturday", name: "Test Workout")
-        let exercise = TrainingExerciseCatalogItem(id: "test_press", name: "Test Press", bodyPart: "Chest", workoutCategory: "Push", defaultSets: 2, defaultReps: "5", symbolName: "dumbbell.fill", equipment: "Barbell")
-        appState.addExercises([exercise], to: session)
+        let exercise = try XCTUnwrap(MockData.trainingPickerExercises.first { $0.trackingType == "Weight + Reps" })
+        appState.addExercise(exercise, to: session, sets: 2, reps: "5", restSeconds: 120)
         guard let prescription = appState.prescriptions(for: session).first else {
             XCTFail("Expected prescription")
             return

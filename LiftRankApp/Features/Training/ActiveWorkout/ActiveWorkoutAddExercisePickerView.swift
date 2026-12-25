@@ -17,13 +17,14 @@ struct ActiveWorkoutAddExercisePickerView: View {
     }
 
     private var equipmentFilters: [String] {
-        ["All"] + Array(Set(appState.trainingExerciseLibrary.filter { MockData.canSelectExercise($0.id) }.map(\.equipmentGroup))).sorted()
+        ["All"] + Array(Set(appState.exerciseLibraryStore.pickerExercises.map(\.equipmentGroup))).sorted()
     }
 
     private var results: [ExerciseSearchResult] {
-        appState.searchExercises(query: searchText)
-            .filter { selectedBodyPart == "All" || matchesBodyPart($0.exercise, filter: selectedBodyPart) }
-            .filter { selectedEquipment == "All" || $0.exercise.equipmentGroup == selectedEquipment }
+        let options = appState.exerciseLibraryStore.pickerExercises
+            .filter { selectedBodyPart == "All" || matchesBodyPart($0, filter: selectedBodyPart) }
+            .filter { selectedEquipment == "All" || $0.equipmentGroup == selectedEquipment }
+        return ExerciseCatalogSearch.searchPicker(exercises: options, query: searchText, picker: .workout)
     }
 
     var body: some View {
@@ -120,7 +121,7 @@ struct ActiveWorkoutAddExercisePickerView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(selectedIDs.isEmpty ? "Add" : "Add \(selectedIDs.count)") {
-                        let selected = selectedIDs.compactMap { id in appState.trainingExerciseLibrary.first { $0.id == id } }
+                        let selected = selectedIDs.compactMap { appState.exerciseLibraryStore.exerciseForSelection(id: $0) }
                         appState.addExercisesToActiveWorkout(selected)
                         dismiss()
                     }

@@ -188,7 +188,7 @@ struct PrescriptionTrackView: View {
                                !substitutionIDs.isEmpty {
                                 DisclosureGroup("Specific substitutions") {
                                     ForEach(Array(substitutionIDs.prefix(2).enumerated()), id: \.element) { index, exerciseID in
-                                        if MockData.canSelectExercise(exerciseID), let substitute = appState.trainingExerciseLibrary.first(where: { $0.id == exerciseID }) {
+                                        if let substitute = appState.exerciseLibraryStore.exerciseForSelection(id: exerciseID) {
                                             Button {
                                                 if activeLogs.contains(where: {
                                                     !$0.isComplete && ($0.weight != nil || $0.reps != nil || $0.rpe != nil)

@@ -16,7 +16,7 @@ struct ExerciseLibraryFilterSheet: View {
         _draft = State(initialValue: applied.wrappedValue)
     }
 
-    private var equipmentOptions: [String] { Set(exercises.filter { MockData.canSelectExercise($0.id) }.map(\.equipmentGroup)).sorted() }
+    private var equipmentOptions: [String] { Set(exercises.map(\.equipmentGroup)).sorted() }
     private var trackingOptions: [String] { Set(exercises.map(\.trackingType)).sorted() }
     private var resultCount: Int {
         appState.exerciseLibraryPresentation(query: searchText, filters: draft).results.count
@@ -440,7 +440,7 @@ struct ProgramAddExercisePickerView: View {
     private let bodyPartFilters = ["All", "Chest", "Back", "Shoulders", "Arms", "Legs", "Glutes", "Core"]
 
     private var equipmentFilters: [String] {
-        ["All"] + Array(Set(appState.trainingExerciseLibrary.filter { MockData.canSelectExercise($0.id) }.map(\.equipmentGroup))).sorted()
+        ["All"] + Array(Set(appState.exerciseLibraryStore.pickerExercises.map(\.equipmentGroup))).sorted()
     }
 
     private var existingExerciseIDs: Set<String> {
@@ -449,20 +449,22 @@ struct ProgramAddExercisePickerView: View {
 
     private var filteredExercises: [ExerciseSearchResult] {
         let currentExistingExerciseIDs = existingExerciseIDs
-        return appState.searchExercises(query: searchText)
-            .filter { selectedBodyPart == "All" || matchesBodyPart($0.exercise, filter: selectedBodyPart) }
-            .filter { selectedEquipment == "All" || $0.exercise.equipmentGroup == selectedEquipment }
-            .sorted { lhs, rhs in
-                let lhsExists = currentExistingExerciseIDs.contains(lhs.exercise.id)
-                let rhsExists = currentExistingExerciseIDs.contains(rhs.exercise.id)
-                if lhsExists != rhsExists { return !lhsExists }
-                if lhs.score == rhs.score { return lhs.exercise.name < rhs.exercise.name }
-                return lhs.score > rhs.score
-            }
+        let options = appState.exerciseLibraryStore.pickerExercises
+            .filter { selectedBodyPart == "All" || matchesBodyPart($0, filter: selectedBodyPart) }
+            .filter { selectedEquipment == "All" || $0.equipmentGroup == selectedEquipment }
+        let results = ExerciseCatalogSearch.searchPicker(exercises: options, query: searchText, picker: .plan)
+        guard MockData.updatedTrainingWritesEnabled else { return results }
+        return results.sorted { lhs, rhs in
+            let lhsExists = currentExistingExerciseIDs.contains(lhs.exercise.id)
+            let rhsExists = currentExistingExerciseIDs.contains(rhs.exercise.id)
+            if lhsExists != rhsExists { return !lhsExists }
+            if lhs.score == rhs.score { return lhs.exercise.name < rhs.exercise.name }
+            return lhs.score > rhs.score
+        }
     }
 
     private var selectedExercises: [TrainingExerciseCatalogItem] {
-        selectedExerciseOrder.compactMap { id in appState.trainingExerciseLibrary.first { $0.id == id } }
+        selectedExerciseOrder.compactMap { appState.exerciseLibraryStore.exerciseForSelection(id: $0) }
     }
 
     var body: some View {

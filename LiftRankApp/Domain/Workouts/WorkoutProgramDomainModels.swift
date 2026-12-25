@@ -688,6 +688,157 @@ struct CompletedWorkoutSnapshot: Identifiable, Codable, Hashable {
     var isSeededDemoData: Bool = false
 }
 
+enum WorkoutShareAudience: String, Codable, CaseIterable, Identifiable {
+    case `private`, `public`, friends, gym
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .private: "Private"
+        case .public: "Public"
+        case .friends: "Friends"
+        case .gym: "Gym members"
+        }
+    }
+}
+
+struct WorkoutShareBaseline: Equatable {
+    struct Record: Equatable {
+        let id: UUID
+        let audience: WorkoutShareAudience
+        let title: String
+        let detail: String
+        // Retain the server's timestamp precision for the next compare-and-set.
+        let removedAt: String?
+    }
+
+    let ownerID: UUID
+    let workoutID: UUID
+    let record: Record?
+
+    var audience: WorkoutShareAudience {
+        guard let record, record.removedAt == nil else { return .private }
+        return record.audience
+    }
+}
+
+enum WorkoutSharingError: LocalizedError, Equatable {
+    case conflict
+    case confirmationUnavailable
+    case invalidResponse
+
+    var errorDescription: String? {
+        switch self {
+        case .conflict: "Workout sharing changed on another device. Reload to review the saved choice."
+        case .confirmationUnavailable: "Workout sharing could not be confirmed. Reload before editing again."
+        case .invalidResponse: "Workout sharing could not be read. Reload before editing."
+        }
+    }
+}
+
+struct SharedWorkoutCursor: Equatable {
+    let ownerID: UUID
+    let viewerID: UUID
+    let publicPreview: Bool
+    let completedAt: String
+    let workoutID: UUID
+}
+
+struct SharedWorkoutPage: Equatable {
+    let workouts: [SharedWorkout]
+    let nextCursor: SharedWorkoutCursor?
+}
+
+struct SharedWorkout: Identifiable, Equatable {
+    struct Exercise: Decodable, Identifiable, Equatable {
+        let id: UUID
+        let exerciseID: String
+        let exerciseName: String
+        let bodyPart: String?
+        let equipment: String?
+        let trackingType: String?
+        let order: Int?
+        let machineLoadType: MachineLoadType?
+    }
+
+    struct SetRecord: Decodable, Identifiable, Equatable {
+        let id: UUID
+        let prescriptionID: UUID
+        let setNumber: Int
+        let weight: Double?
+        let reps: Int
+        let rpe: Double?
+        let isWarmup: Bool
+        let recordedUnit: UnitSystem
+
+        private enum CodingKeys: String, CodingKey {
+            case id, prescriptionID, setNumber, weight, reps, rpe, isWarmup, recordedUnit, isComplete
+        }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            guard try fields.decode(Bool.self, forKey: .isComplete) else { throw WorkoutSharingError.invalidResponse }
+            id = try fields.decode(UUID.self, forKey: .id)
+            prescriptionID = try fields.decode(UUID.self, forKey: .prescriptionID)
+            setNumber = try fields.decode(Int.self, forKey: .setNumber)
+            weight = try fields.decode(Double?.self, forKey: .weight)
+            reps = try fields.decode(Int.self, forKey: .reps)
+            rpe = try fields.decode(Double?.self, forKey: .rpe)
+            isWarmup = try fields.decode(Bool.self, forKey: .isWarmup)
+            recordedUnit = try fields.decode(UnitSystem.self, forKey: .recordedUnit)
+        }
+    }
+
+    let id: UUID
+    let ownerID: UUID
+    let shareID: UUID
+    let title: String
+    let detail: String
+    let audience: WorkoutShareAudience
+    let completedAt: Date
+    let duration: TimeInterval
+    let unit: UnitSystem
+    let exercises: [Exercise]
+    let sets: [SetRecord]
+}
+
+struct CompletedLiftCursor: Equatable {
+    let ownerID: UUID
+    let viewerID: UUID
+    let publicPreview: Bool
+    let completedAt: String
+    let workoutID: UUID
+    let setID: UUID
+}
+
+struct CompletedLiftPage: Equatable {
+    let ownerID: UUID
+    let canEditPrivacy: Bool
+    let records: [CompletedLiftRecord]
+    let publicByDefault: Bool
+    let nextCursor: CompletedLiftCursor?
+}
+
+struct CompletedLiftRecord: Identifiable, Equatable {
+    let ownerID: UUID
+    let workoutID: UUID
+    let setID: UUID
+    let completedAt: Date
+    let exerciseName: String
+    let trackingType: String
+    let setNumber: Int
+    let weightKilograms: Double?
+    let reps: Int?
+    let seconds: Int?
+    let isWarmup: Bool
+    let isPrivate: Bool
+    let canEditPrivacy: Bool
+    let pageBefore: CompletedLiftCursor?
+
+    var id: String { "\(workoutID.uuidString):\(setID.uuidString)" }
+}
+
 struct PublicWorkoutSummary: Identifiable, Codable, Equatable {
     var id: UUID
     var name: String

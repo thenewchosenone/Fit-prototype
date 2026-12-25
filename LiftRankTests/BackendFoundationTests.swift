@@ -1417,8 +1417,10 @@ final class BackendFoundationTests: XCTestCase {
         XCTAssertEqual(prepared.contentType, "video/mp4")
 
         let sourceAsset = AVURLAsset(url: prepared.fileURL)
-        XCTAssertGreaterThan(sourceAsset.duration.seconds, 0)
-        XCTAssertFalse(sourceAsset.tracks(withMediaType: AVMediaType.video).isEmpty)
+        let duration = try await sourceAsset.load(.duration).seconds
+        let tracks = try await sourceAsset.loadTracks(withMediaType: .video)
+        XCTAssertGreaterThan(duration, 0)
+        XCTAssertFalse(tracks.isEmpty)
 
         let draft = ForumPostDraft(
             id: UUID(), communityID: try XCTUnwrap(videoPost.communityID), kind: "Discussion",
@@ -1433,8 +1435,17 @@ final class BackendFoundationTests: XCTestCase {
 
         try FileManager.default.removeItem(at: prepared.fileURL)
         let uploadedAsset = AVURLAsset(url: uploadedURL)
-        XCTAssertGreaterThan(uploadedAsset.duration.seconds, 0)
-        XCTAssertFalse(uploadedAsset.tracks(withMediaType: AVMediaType.video).isEmpty)
+        let uploadedDuration = try await uploadedAsset.load(.duration).seconds
+        let uploadedTracks = try await uploadedAsset.loadTracks(withMediaType: .video)
+        let playable = try await uploadedAsset.load(.isPlayable)
+        XCTAssertEqual(uploadedDuration, duration, accuracy: 0.1)
+        XCTAssertFalse(uploadedTracks.isEmpty)
+        XCTAssertTrue(playable)
+        let generator = AVAssetImageGenerator(asset: uploadedAsset)
+        generator.maximumSize = CGSize(width: 320, height: 320)
+        let frame = try await generator.image(at: CMTime(seconds: uploadedDuration / 2, preferredTimescale: 600))
+        XCTAssertGreaterThan(frame.image.width, 0)
+        XCTAssertGreaterThan(frame.image.height, 0)
         try await service.deletePost(postID: created.id)
     }
 

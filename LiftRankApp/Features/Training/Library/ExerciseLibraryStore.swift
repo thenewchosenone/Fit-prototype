@@ -175,6 +175,14 @@ final class ExerciseLibraryStore {
 
     var customExercisesRevision: Int { repository.customTrainingExercisesRevision }
 
+    var pickerExercises: [TrainingExerciseCatalogItem] {
+        MockData.trainingPickerExercises + customExercises
+    }
+
+    func exerciseForSelection(id: String) -> TrainingExerciseCatalogItem? {
+        MockData.pickerExercise(id: id) ?? customExercises.first { $0.id == id }
+    }
+
     var exercises: [TrainingExerciseCatalogItem] {
         resetAccountScopedExercisesIfNeeded()
         let revision = repository.customTrainingExercisesRevision
@@ -209,8 +217,8 @@ final class ExerciseLibraryStore {
         if cachedSearchSignature == signature, let cachedSearchResults {
             return cachedSearchResults
         }
-        let selectable = exercises.filter { MockData.canSelectExercise($0.id) }
-        let results = ExerciseCatalogSearch.search(exercises: selectable, query: query)
+        let discoverable = exercises.filter { !MockData.isRetiredExercise($0.id) }
+        let results = ExerciseCatalogSearch.search(exercises: discoverable, query: query)
             .filter { !excludingIDs.contains($0.exercise.id) }
             .filter { filters?.matches($0.exercise) ?? true }
         cachedSearchSignature = signature
@@ -241,6 +249,7 @@ final class ExerciseLibraryStore {
         equipmentFilter: Set<String> = [],
         limit: Int = 8
     ) -> [ExerciseSubstitutionRecommendation] {
+        resetAccountScopedExercisesIfNeeded()
         let signature = SubstitutionSignature(
             exerciseID: exercise.id,
             equipmentFilter: equipmentFilter.sorted(),
@@ -251,8 +260,8 @@ final class ExerciseLibraryStore {
             return cached
         }
 
-        let recommendations: [ExerciseSubstitutionRecommendation] = exercises
-            .filter { $0.id != exercise.id && MockData.canSelectExercise($0.id) }
+        let recommendations: [ExerciseSubstitutionRecommendation] = pickerExercises
+            .filter { $0.id != exercise.id }
             .filter { equipmentFilter.isEmpty || equipmentFilter.contains($0.equipmentGroup) }
             .compactMap { candidate in
                 let primaryOverlap = overlapScore(

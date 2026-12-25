@@ -27,7 +27,10 @@ struct ForumPickedFile: Transferable {
 }
 
 enum ForumMediaPreparation {
+    private static let videoByteLimit = 50 * 1_024 * 1_024
+
     static func prepare(_ source: URL, kind: ForumAttachment.Kind) async throws -> ForumMediaDraft {
+        try Task.checkCancellation()
         let destination = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString.lowercased())
             .appendingPathExtension(kind == .photo ? "jpg" : "mp4")
@@ -48,32 +51,99 @@ enum ForumMediaPreparation {
             } else {
                 let asset = AVURLAsset(url: source)
                 let duration = try await asset.load(.duration).seconds
+                let tracks = try await asset.load(.tracks)
                 guard duration.isFinite, duration > 0, duration <= 120,
-                      !(try await asset.loadTracks(withMediaType: .video)).isEmpty else {
+                      tracks.contains(where: { $0.mediaType == .video }) else {
                     throw LiftRankServiceError.invalidInput("Choose a video up to 2 minutes long.")
                 }
-                guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPreset1280x720) else {
-                    throw LiftRankServiceError.invalidInput("This video could not be prepared. Choose another video.")
-                }
-                exporter.outputURL = destination
-                exporter.outputFileType = .mp4
-                exporter.metadata = []
-                exporter.shouldOptimizeForNetworkUse = true
-                await withCheckedContinuation { continuation in
-                    exporter.exportAsynchronously { continuation.resume() }
-                }
-                guard exporter.status == .completed else {
-                    throw exporter.error ?? CocoaError(.fileWriteUnknown)
+                // Compatible MP4s only need a clean container export. Re-encoding those clips
+                // adds processing time and can stall when a hardware encoder is unavailable.
+                let remux = try await canRemux(source: source, tracks: tracks)
+                let presets = remux ? [AVAssetExportPresetPassthrough, AVAssetExportPreset1280x720] : [AVAssetExportPreset1280x720]
+                for preset in presets {
+                    try Task.checkCancellation()
+                    let passthrough = preset == AVAssetExportPresetPassthrough
+                    guard let exporter = AVAssetExportSession(asset: asset, presetName: preset),
+                          exporter.supportedFileTypes.contains(.mp4) else {
+                        if passthrough { continue }
+                        throw LiftRankServiceError.invalidInput("This video could not be prepared. Choose another video.")
+                    }
+                    exporter.outputURL = destination
+                    exporter.outputFileType = .mp4
+                    exporter.metadata = []
+                    exporter.metadataItemFilter = .forSharing()
+                    exporter.shouldOptimizeForNetworkUse = true
+                    do {
+                        try await exportVideo(exporter, to: destination)
+                        if !passthrough { break }
+                        let bytes = try destination.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                        if (1...videoByteLimit).contains(bytes) { break }
+                    } catch {
+                        guard passthrough, exporter.status == .failed, !(error is LiftRankServiceError),
+                              !Task.isCancelled else { throw error }
+                    }
+                    try? FileManager.default.removeItem(at: destination)
                 }
             }
             let size = try destination.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-            guard size > 0, size <= (kind == .photo ? 10 : 50) * 1_024 * 1_024 else {
+            guard size > 0, size <= (kind == .photo ? 10 * 1_024 * 1_024 : videoByteLimit) else {
                 throw LiftRankServiceError.invalidInput("Choose a photo under 10 MB or a video under 50 MB.")
             }
             return ForumMediaDraft(kind: kind, fileURL: destination)
         } catch {
             try? FileManager.default.removeItem(at: destination)
             throw error
+        }
+    }
+
+    private static func canRemux(source: URL, tracks: [AVAssetTrack]) async throws -> Bool {
+        guard source.pathExtension.lowercased() == "mp4",
+              let size = try source.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              (1...videoByteLimit).contains(size) else { return false }
+        for track in tracks {
+            let codec: FourCharCode
+            switch track.mediaType {
+            case .video: codec = kCMVideoCodecType_H264
+            case .audio: codec = kAudioFormatMPEG4AAC
+            default: return false
+            }
+            let formats = try await track.load(.formatDescriptions)
+            guard !formats.isEmpty,
+                  formats.allSatisfy({ CMFormatDescriptionGetMediaSubType($0) == codec }) else { return false }
+        }
+        return true
+    }
+
+    private static func exportVideo(_ exporter: AVAssetExportSession, to destination: URL) async throws {
+        try Task.checkCancellation()
+        let (events, completion) = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        let timeout = Task {
+            do { try await Task.sleep(for: .seconds(60)) }
+            catch { return }
+            completion.yield(false)
+            completion.finish()
+        }
+        defer {
+            timeout.cancel()
+            completion.finish()
+        }
+
+        exporter.exportAsynchronously {
+            // An encoder can finish after cancellation. Discard any late output.
+            if case .enqueued = completion.yield(true) {} else {
+                try? FileManager.default.removeItem(at: destination)
+            }
+            completion.finish()
+        }
+        var outcomes = events.makeAsyncIterator()
+        guard await outcomes.next() == true else {
+            exporter.cancelExport()
+            try Task.checkCancellation()
+            throw LiftRankServiceError.invalidInput("Video preparation took too long. Try again or choose a shorter video.")
+        }
+        try Task.checkCancellation()
+        guard exporter.status == .completed else {
+            throw exporter.error ?? CocoaError(.fileWriteUnknown)
         }
     }
 }

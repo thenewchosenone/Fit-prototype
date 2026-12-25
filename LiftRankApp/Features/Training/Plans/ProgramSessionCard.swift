@@ -313,7 +313,8 @@ struct ProgramSessionCard: View {
             WorkoutPrescriptionEditorView(
                 prescription: prescription,
                 preferredUnit: appState.currentProfile.preferredUnit,
-                availableExercises: Array(catalogByID.values)
+                availableExercises: Array(catalogByID.values),
+                selectableExercises: appState.exerciseLibraryStore.pickerExercises
             ) { updated, scope in
                 appState.updateWorkoutPrescription(updated, scope: scope)
             }
@@ -396,6 +397,7 @@ private struct WorkoutPrescriptionEditorView: View {
     let prescription: WorkoutExercisePrescription
     let preferredUnit: UnitSystem
     let availableExercises: [TrainingExerciseCatalogItem]
+    let selectableExercises: [TrainingExerciseCatalogItem]
     let onSave: (WorkoutExercisePrescription, WorkoutPrescriptionEditScope) -> Int
     @State private var setsText: String
     @State private var reps: String
@@ -422,11 +424,13 @@ private struct WorkoutPrescriptionEditorView: View {
         prescription: WorkoutExercisePrescription,
         preferredUnit: UnitSystem,
         availableExercises: [TrainingExerciseCatalogItem],
+        selectableExercises: [TrainingExerciseCatalogItem],
         onSave: @escaping (WorkoutExercisePrescription, WorkoutPrescriptionEditScope) -> Int
     ) {
         self.prescription = prescription
         self.preferredUnit = preferredUnit
         self.availableExercises = availableExercises
+        self.selectableExercises = selectableExercises
         self.onSave = onSave
         _setsText = State(initialValue: String(prescription.sets))
         _reps = State(initialValue: prescription.reps)
@@ -467,14 +471,15 @@ private struct WorkoutPrescriptionEditorView: View {
                             .keyboardType(.decimalPad)
                         Button("Add equipment substitution") { showingSubstitutionPicker = true }
                             .sheet(isPresented: $showingSubstitutionPicker) {
-                                let options = availableExercises.filter {
-                                    $0.id != prescription.exerciseID && !substitutionIDs.contains($0.id) && MockData.canSelectExercise($0.id)
+                                let options = selectableExercises.filter {
+                                    $0.id != prescription.exerciseID && !substitutionIDs.contains($0.id)
                                 }
                                 ProgressExercisePickerSheet(
                                     options: options,
                                     selectedID: nil,
                                     title: "Choose substitution",
-                                    preferredIDs: Set(options.filter { $0.bodyPart == prescription.bodyPart && $0.equipment != prescription.equipment }.map(\.id))
+                                    preferredIDs: Set(options.filter { $0.bodyPart == prescription.bodyPart && $0.equipment != prescription.equipment }.map(\.id)),
+                                    usesPlanCatalog: true
                                 ) { substitutionIDs.append($0) }
                             }
                         ForEach(substitutionIDs, id: \.self) { exerciseID in

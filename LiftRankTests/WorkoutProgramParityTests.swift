@@ -185,7 +185,7 @@ final class WorkoutProgramParityTests: XCTestCase {
                         let substitutions = prescription.substitutionExerciseIDs ?? []
                         XCTAssertTrue(WorkoutProgramCatalog.isLegacyPrescriptionExercise(prescription.exerciseID))
                         XCTAssertTrue(substitutions.allSatisfy(WorkoutProgramCatalog.isLegacyPrescriptionExercise))
-                        if !MockData.canSelectExercise(prescription.exerciseID) { hasRetiredExercise = true }
+                        if MockData.isRetiredExercise(prescription.exerciseID) { hasRetiredExercise = true }
                         let fields = [
                             template.id, method.rawValue, String(week), String(session.order), String(prescription.order),
                             prescription.exerciseID, String(prescription.sets), prescription.reps,
@@ -200,6 +200,75 @@ final class WorkoutProgramParityTests: XCTestCase {
             let data = Data(lines.sorted().joined(separator: "\n").utf8)
             XCTAssertEqual(SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(), expectedDigest, unit.rawValue)
         }
+    }
+
+    @MainActor
+    func testReleaseExercisePickersMatchWebsiteTrainingCatalog() throws {
+        try XCTSkipIf(MockData.updatedTrainingWritesEnabled, "Run with Release or LR_LEGACY_CATALOG.")
+        let exercises = MockData.trainingPickerExercises
+        XCTAssertEqual(exercises.count, 566)
+        XCTAssertEqual(Set(exercises.map(\.id)).count, 566)
+        let expectedExerciseDigest = "533590614e1b27f3a5f3236fca1bf0a443c0e5608fe570b61fd210e8ff8d3fe6"
+        let lines = exercises.map { exercise in
+            let muscles = exercise.resolvedMuscleProfile
+            let fields = [
+                exercise.id, exercise.name, exercise.bodyPart, exercise.equipment, exercise.trackingType,
+                String(exercise.defaultSets), exercise.defaultReps, String(exercise.defaultRestSeconds),
+                muscles.orientation.rawValue, muscles.primary.map(\.rawValue).joined(separator: ","),
+                muscles.secondary.map(\.rawValue).joined(separator: ","), exercise.searchAliases.joined(separator: "|")
+            ]
+            return fields.joined(separator: "|")
+        }
+        let digest = SHA256.hash(data: Data(lines.joined(separator: "\n").utf8))
+        XCTAssertEqual(digest.map { String(format: "%02x", $0) }.joined(), expectedExerciseDigest)
+        XCTAssertEqual(ExerciseCatalogSearch.searchPicker(exercises: exercises, query: "", picker: .plan).map(\.id), exercises.map(\.id))
+        XCTAssertEqual(ExerciseCatalogSearch.searchPicker(exercises: exercises, query: "bench press", picker: .workout).map(\.id), [
+            "dumbbell_alternating_bench_press", "barbell_bench_press", "bb_decline_bench", "barbell_incline_bench_press",
+            "barbell_close_grip_bench_press", "bb_close_grip_bench", "barbell_decline_bench_press", "dumbbell_decline_bench_press"
+        ])
+        XCTAssertEqual(ExerciseCatalogSearch.searchPicker(exercises: exercises, query: "pulldown wide cable", picker: .plan).map(\.id), [
+            "cable_wide_grip_pulldown"
+        ])
+
+        let repository = DemoRepository(workoutPersistenceStore: InMemoryWorkoutPersistenceStore())
+        let app = AppState(repository: repository, serviceContainer: .demo(repository: repository))
+        let library = app.exerciseLibraryStore
+        let discoveryOnly = try XCTUnwrap(library.exercises.first { $0.id == "repdb_one_arm_seated_cable_row" })
+        XCTAssertEqual(library.search(query: "").count, 708)
+        XCTAssertNil(library.exerciseForSelection(id: discoveryOnly.id))
+        XCTAssertNil(library.exerciseForSelection(id: "unknown_exercise"))
+        XCTAssertNil(library.exerciseForSelection(id: "custom_unknown"))
+        let websiteExercise = try XCTUnwrap(library.exerciseForSelection(id: "cable_wide_grip_pulldown"))
+        XCTAssertTrue(MockData.isRetiredExercise(websiteExercise.id))
+        let custom = try XCTUnwrap(library.createCustomExercise(
+            name: "My pulldown", bodyPart: "Back", equipment: "Cable", trackingType: "Weight + Reps"
+        ))
+        XCTAssertEqual(library.exerciseForSelection(id: custom.id), custom)
+
+        let plan = try XCTUnwrap(app.programStore.createPlan(name: "Picker compatibility"))
+        let phase = try XCTUnwrap(repository.workoutPhases.first { $0.planID == plan.id })
+        let week = repository.addWorkoutWeek(planID: plan.id, phaseID: phase.id, title: "Test week")
+        let session = repository.addWorkoutSession(weekID: week.id, day: "Monday", name: "Pulldowns")
+        app.addExercises([discoveryOnly, websiteExercise, custom], to: session)
+        let savedPrescriptions = app.prescriptions(for: session)
+        XCTAssertEqual(savedPrescriptions.map(\.exerciseID), [websiteExercise.id, custom.id])
+        let saved = try XCTUnwrap(savedPrescriptions.first)
+        XCTAssertEqual(saved.sets, websiteExercise.defaultSets)
+        XCTAssertEqual(saved.reps, websiteExercise.defaultReps)
+        XCTAssertEqual(saved.restSeconds, websiteExercise.defaultRestSeconds)
+        XCTAssertEqual(saved.muscleProfile, websiteExercise.resolvedMuscleProfile)
+        var edited = saved
+        edited.substitutionExerciseIDs = [discoveryOnly.id]
+        repository.updateWorkoutPrescription(edited)
+        edited.substitutionExerciseIDs?.append(contentsOf: [custom.id, "unknown_exercise"])
+        XCTAssertEqual(app.updateWorkoutPrescription(edited, scope: .thisWorkout), 1)
+        XCTAssertEqual(app.prescriptions(for: session).first?.substitutionExerciseIDs, [discoveryOnly.id, custom.id])
+
+        _ = try XCTUnwrap(repository.startFreestyleWorkout(gymID: nil, bodyweight: nil, unit: .kilograms))
+        app.addExercisesToActiveWorkout([discoveryOnly])
+        XCTAssertEqual(app.activeWorkout?.exercises.count, 0)
+        app.addExercisesToActiveWorkout([websiteExercise, custom])
+        XCTAssertEqual(app.activeWorkout?.exercises.map(\.exerciseID), [websiteExercise.id, custom.id])
     }
 
     @MainActor

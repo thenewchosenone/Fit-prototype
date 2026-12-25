@@ -128,8 +128,9 @@ extension AppState {
     }
 
     func addExercisesToActiveWorkout(_ exercises: [TrainingExerciseCatalogItem]) {
-        guard exercises.allSatisfy({ MockData.canSelectExercise($0.id) }) else { return }
-        activeWorkoutStore.addExercises(exercises)
+        let selected = exercises.compactMap { exerciseLibraryStore.exerciseForSelection(id: $0.id) }
+        guard !selected.isEmpty, selected.count == exercises.count else { return }
+        activeWorkoutStore.addExercises(selected)
         Haptics.success()
     }
 
@@ -327,14 +328,6 @@ extension AppState {
         repository.reset()
     }
 
-    func searchExercises(
-        query: String,
-        filters: ExerciseLibraryFilterSelection? = nil,
-        excludingIDs: Set<String> = []
-    ) -> [ExerciseSearchResult] {
-        exerciseLibraryStore.search(query: query, filters: filters, excludingIDs: excludingIDs)
-    }
-
     func exerciseLibraryPresentation(
         query: String,
         filters: ExerciseLibraryFilterSelection? = nil
@@ -381,8 +374,8 @@ extension AppState {
         _ exercise: WorkoutExerciseSnapshot,
         with substitute: TrainingExerciseCatalogItem
     ) -> WorkoutExerciseSnapshot? {
-        guard MockData.canSelectExercise(substitute.id) else { return nil }
-        let updated = activeWorkoutStore.substituteExercise(exercise, with: substitute)
+        guard let selected = exerciseLibraryStore.exerciseForSelection(id: substitute.id) else { return nil }
+        let updated = activeWorkoutStore.substituteExercise(exercise, with: selected)
         if updated != nil { Haptics.success() }
         return updated
     }

@@ -176,7 +176,42 @@ struct ExerciseSubstitutionRecommendation: Identifiable, Hashable {
     let reasons: [String]
 }
 
+enum TrainingExercisePicker {
+    case workout
+    case plan
+}
+
 enum ExerciseCatalogSearch {
+    static func searchPicker(
+        exercises: [TrainingExerciseCatalogItem],
+        query: String,
+        picker: TrainingExercisePicker
+    ) -> [ExerciseSearchResult] {
+        guard !MockData.updatedTrainingWritesEnabled else { return search(exercises: exercises, query: query) }
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let matches: [TrainingExerciseCatalogItem]
+        if needle.isEmpty {
+            matches = exercises
+        } else {
+            switch picker {
+            case .workout:
+                guard needle.utf16.count >= 2 else { return [] }
+                matches = Array(exercises.lazy.filter { exercise in
+                    ([exercise.name, exercise.equipment] + exercise.searchAliases)
+                        .joined(separator: " ").lowercased().contains(needle)
+                }.prefix(8))
+            case .plan:
+                let words = needle.split(whereSeparator: \.isWhitespace)
+                matches = exercises.filter { exercise in
+                    let text = ([exercise.name, exercise.bodyPart, exercise.equipment] + exercise.searchAliases)
+                        .joined(separator: " ").lowercased()
+                    return words.allSatisfy { text.contains($0) }
+                }
+            }
+        }
+        return matches.map { ExerciseSearchResult(exercise: $0, score: 0, kind: .secondaryPartial, matchedAlias: nil) }
+    }
+
     static func search(
         exercises: [TrainingExerciseCatalogItem],
         query: String

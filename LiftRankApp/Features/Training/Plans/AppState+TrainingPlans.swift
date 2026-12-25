@@ -219,7 +219,7 @@ extension AppState {
 
     func addExercises(_ exercises: [TrainingExerciseCatalogItem], to session: WorkoutSession) {
         guard activeWorkout == nil else { return }
-        let selectable = exercises.filter { MockData.canSelectExercise($0.id) }
+        let selectable = exercises.compactMap { exerciseLibraryStore.exerciseForSelection(id: $0.id) }
         guard !selectable.isEmpty else { return }
         programStore.addExercises(selectable, to: session)
         Task { await synchronizeWorkoutPlans() }
@@ -227,9 +227,9 @@ extension AppState {
     }
 
     func addExercise(_ exercise: TrainingExerciseCatalogItem, to session: WorkoutSession, sets: Int, reps: String, restSeconds: Int) {
-        guard activeWorkout == nil, MockData.canSelectExercise(exercise.id) else { return }
+        guard activeWorkout == nil, let selected = exerciseLibraryStore.exerciseForSelection(id: exercise.id) else { return }
         _ = programStore.addExercise(
-            exercise,
+            selected,
             to: session,
             sets: sets,
             reps: reps,
@@ -262,6 +262,7 @@ extension AppState {
         with exercise: TrainingExerciseCatalogItem
     ) -> Int {
         guard activeWorkout == nil,
+              let selected = exerciseLibraryStore.exerciseForSelection(id: exercise.id),
               let planWeek = weeks(for: selectedWorkoutPlanID).first(where: { $0.id == session.weekID }) else { return 0 }
         let completedSessionIDs = Set(completedWorkouts.compactMap(\.sourceSessionID))
         let eligibleSessionIDs = Set(weeks(for: planWeek.planID).flatMap(sessions(for:)).filter { candidate in
@@ -275,7 +276,7 @@ extension AppState {
         let count = programStore.replaceExercise(
             in: planWeek.planID,
             matching: prescription.exerciseID,
-            with: exercise,
+            with: selected,
             eligibleSessionIDs: eligibleSessionIDs
         )
         if count > 0 {
@@ -833,7 +834,8 @@ extension AppState {
         let updatedCount = programStore.updatePrescription(
             prescription,
             scope: scope,
-            excludingSessionIDs: protectedWorkoutSessionIDs
+            excludingSessionIDs: protectedWorkoutSessionIDs,
+            availableCustomExerciseIDs: Set(exerciseLibraryStore.customExercises.map(\.id))
         )
         guard updatedCount > 0 else {
             Haptics.warning()

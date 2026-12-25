@@ -181,12 +181,13 @@ extension ProfileView {
                                 compact: true
                             )
                         }
-                        if !isMeTab && (isCurrentUser || !liftPresentation.lifts.isEmpty) {
+                        let canReadShares = !isCurrentUser && appState.canPresentRemoteData && !appState.isDemoMode
+                        if !isMeTab && (isCurrentUser || !liftPresentation.lifts.isEmpty || canReadShares) {
                             ProfileSectionNavigation(
                                 selection: $selectedProfileSection,
                                 sections: isCurrentUser
                                     ? [.overview, .submissions, .prVideos, .history, .training]
-                                    : [.overview, .submissions, .prVideos, .achievements]
+                                    : (canReadShares ? [.overview, .submissions, .prVideos, .history, .achievements] : [.overview, .submissions, .prVideos, .achievements])
                             )
                         }
                         if selectedProfileSection == .overview, !isCurrentUser, (!isOwnerPublicPreview || appState.authenticatedPrivacy.sharesWorkoutStatsPublicly), let sharedWorkoutStats {
@@ -225,11 +226,11 @@ extension ProfileView {
                             ProgressView("Loading training…")
                                 .frame(maxWidth: .infinity)
                         }
-                        if !isCurrentUser && !isLoadingProfileData && liftPresentation.lifts.isEmpty && sharedWorkoutStats == nil && profileLoadError == nil {
+                        if selectedProfileSection == .overview && !isCurrentUser && !isLoadingProfileData && liftPresentation.lifts.isEmpty && sharedWorkoutStats == nil && profileLoadError == nil {
                             let statsArePrivate = isOwnerPublicPreview
                                 && (appState.authenticatedPrivacy.workoutStatsAudience ?? .privateProfile) == .privateProfile
                             LiftEmptyState(
-                                title: statsArePrivate ? "Workout stats are private" : "No training shared",
+                                title: statsArePrivate ? "Workout stats are private" : "No lifts or stats shared",
                                 message: statsArePrivate
                                     ? "Your workout counts and latest workout date are hidden from visitors."
                                     : "No lifts or workout stats are shared with visitors.",
@@ -238,7 +239,7 @@ extension ProfileView {
                             )
                             .accessibilityIdentifier("profile.noPublicData")
                         }
-                        if isCurrentUser || !liftPresentation.lifts.isEmpty {
+                        if isCurrentUser || !liftPresentation.lifts.isEmpty || (canReadShares && selectedProfileSection == .history) {
                         Group {
                             switch selectedProfileSection {
                             case .overview:
@@ -264,7 +265,21 @@ extension ProfileView {
                                 recentSubmissions(profileLifts: liftPresentation.lifts)
 
                             case .history:
+                                if appState.canPresentRemoteData && !appState.isDemoMode {
+                                    ProfileCompletedLifts(
+                                        ownerID: profileTargetID, viewerID: appState.currentProfile.id,
+                                        generation: appState.remotePresentationGeneration, publicPreview: isOwnerPublicPreview
+                                    )
+                                    .id("\(profileTargetID).\(appState.currentProfile.id).\(appState.remotePresentationGeneration).lifts")
+                                }
                                 if isCurrentUser { trainingHistory }
+                                else if canReadShares {
+                                    SharedProfileWorkouts(
+                                        ownerID: profileTargetID, viewerID: appState.currentProfile.id,
+                                        generation: appState.remotePresentationGeneration, publicPreview: isOwnerPublicPreview
+                                    )
+                                    .id("\(profileTargetID).\(appState.currentProfile.id).\(appState.remotePresentationGeneration)")
+                                }
                             case .timeline:
                                 if isCurrentUser { profileTimeline }
                             }
@@ -552,6 +567,242 @@ extension ProfileView {
             submissionDeletionError = error
         } else {
             await refreshVisibleProfileLifts()
+        }
+    }
+}
+
+private struct SharedProfileWorkouts: View {
+    @EnvironmentObject private var appState: AppState
+    let ownerID: UUID
+    let viewerID: UUID
+    let generation: UUID
+    let publicPreview: Bool
+    @State private var rows: [SharedWorkout] = []
+    @State private var cursor: SharedWorkoutCursor?
+    @State private var loading = false
+    @State private var failed = false
+    @State private var selected: SharedWorkout?
+
+    private var current: Bool {
+        appState.canPresentRemoteData && !appState.isDemoMode && appState.currentProfile.id == viewerID
+            && appState.remotePresentationGeneration == generation && !appState.isBlocked(ownerID)
+            && (ownerID == viewerID) == publicPreview
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Shared workouts").font(.headline)
+                Spacer()
+                Button("Refresh") { Task { await load() } }.disabled(loading)
+            }
+            if failed {
+                Text("Couldn’t confirm shared workouts. Refresh to try again.")
+            } else if rows.isEmpty && !loading {
+                Text("No workouts shared with this audience.").foregroundStyle(Color.liftMuted)
+            }
+            ForEach(rows) { workout in
+                Button { Task { await load(workoutID: workout.id) } } label: {
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(workout.title).font(.subheadline.bold())
+                            Text("\(workout.completedAt.formatted(date: .abbreviated, time: .shortened)) · \(workout.audience.label)")
+                                .font(.caption).foregroundStyle(Color.liftMuted)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                    }.frame(minHeight: 44).contentShape(Rectangle())
+                }.disabled(loading)
+            }
+            if loading { ProgressView() }
+            if let cursor {
+                Button("Load older workouts") { Task { await load(before: cursor) } }.disabled(loading)
+            }
+        }
+        .padding(14).liftSurface()
+        .task { await load() }
+        .sheet(item: $selected) { workout in
+            NavigationStack {
+                List {
+                    if current {
+                        Section {
+                            Text(workout.completedAt.formatted())
+                            Text("\((workout.duration / 60).formatted(.number.precision(.fractionLength(0)))) min · \(workout.audience.label)")
+                            if !workout.detail.isEmpty { Text(workout.detail) }
+                        }
+                        ForEach(workout.exercises) { exercise in
+                            Section(exercise.exerciseName) {
+                                ForEach(workout.sets.filter { $0.prescriptionID == exercise.id }) { set in
+                                    Text(setDescription(set, exercise: exercise))
+                                }
+                            }
+                        }
+                    }
+                }
+                .navigationTitle(current ? workout.title : "Workout")
+                .toolbar { Button("Done") { selected = nil } }
+            }
+        }
+    }
+
+    private func setDescription(_ set: SharedWorkout.SetRecord, exercise: SharedWorkout.Exercise) -> String {
+        let timed = ExerciseTrackingKind(exercise.trackingType ?? "").usesDuration
+        var parts = ["\(set.isWarmup ? "Warmup" : "Set") \(set.setNumber)"]
+        if let weight = set.weight { parts.append("\(weight.formatted()) \(set.recordedUnit.shortLabel)") }
+        parts.append("\(set.reps) \(timed ? "sec" : "reps")")
+        if let rpe = set.rpe { parts.append("RPE \(rpe.formatted())") }
+        return parts.joined(separator: " · ")
+    }
+
+    private func load(before: SharedWorkoutCursor? = nil, workoutID: UUID? = nil) async {
+        guard current, !loading else { return }
+        loading = true
+        defer { loading = false }
+        if before == nil && workoutID == nil { rows = []; cursor = nil }
+        failed = false
+        do {
+            let page = try await appState.serviceContainer.workoutSync.profileSharedWorkouts(
+                ownerID: ownerID, viewerID: viewerID, before: before, limit: workoutID == nil ? 10 : 1,
+                workoutID: workoutID, publicPreview: publicPreview
+            )
+            guard current, !Task.isCancelled else { return }
+            if let workoutID {
+                guard let fresh = page.workouts.first, fresh.id == workoutID else { throw WorkoutSharingError.invalidResponse }
+                selected = fresh
+                rows = rows.map { $0.id == workoutID ? fresh : $0 }
+            } else {
+                guard Set(rows.map(\.id)).isDisjoint(with: page.workouts.map(\.id)) else { throw WorkoutSharingError.invalidResponse }
+                rows += page.workouts
+                cursor = page.nextCursor
+            }
+        } catch {
+            rows = []
+            cursor = nil
+            selected = nil
+            failed = true
+        }
+    }
+}
+
+private struct ProfileCompletedLifts: View {
+    @EnvironmentObject private var appState: AppState
+    let ownerID: UUID
+    let viewerID: UUID
+    let generation: UUID
+    let publicPreview: Bool
+    @State private var page: CompletedLiftPage?
+    @State private var rows: [CompletedLiftRecord] = []
+    @State private var expanded = false
+    @State private var loading = false
+    @State private var failed = false
+    @State private var confirmPublishing = false
+    @State private var confirmation: CompletedLiftRecord?
+
+    private var current: Bool {
+        appState.canPresentRemoteData && !appState.isDemoMode && appState.currentProfile.id == viewerID
+            && appState.remotePresentationGeneration == generation && !appState.isBlocked(ownerID)
+    }
+
+    var body: some View {
+        DisclosureGroup("Completed lifts", isExpanded: $expanded) {
+            VStack(alignment: .leading, spacing: 14) {
+                if failed {
+                    Text("Couldn’t confirm lift privacy. Refresh before making another change.")
+                } else if let page {
+                    if page.canEditPrivacy {
+                        Text("Profile publishing is \(page.publicByDefault ? "on" : "off"). Private sets are hidden from visitors, including in shared workouts. Sharing a workout is a separate choice.")
+                        Button(page.publicByDefault ? "Stop publishing completed lifts" : "Publish completed lifts…") {
+                            confirmPublishing = true
+                        }
+                        .confirmationDialog("Change completed lift visibility?", isPresented: $confirmPublishing, titleVisibility: .visible) {
+                            Button(page.publicByDefault ? "Stop publishing" : "Publish nonprivate lifts") {
+                                Task { await update(page: page, record: nil) }
+                            }
+                        } message: {
+                            Text("Applies to past and future completed lifts on your profile. Separately shared workouts and submitted lifts keep their own audiences.")
+                        }
+                    }
+                    if rows.isEmpty { Text("No completed lifts to show.").foregroundStyle(Color.liftMuted) }
+                    ForEach(rows) { row in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(row.exerciseName).font(.subheadline.bold())
+                            Text(summary(row)).font(.caption)
+                            if row.canEditPrivacy {
+                                Button(row.isPrivate ? "Remove private setting…" : "Make set private") {
+                                    confirmation = row
+                                }
+                            }
+                        }
+                    }
+                    if let next = page.nextCursor {
+                        Button("Load older sets") { Task { await load(before: next) } }
+                    }
+                }
+                if loading { ProgressView() }
+                else { Button("Refresh completed lifts") { Task { await load() } } }
+            }
+            .font(.subheadline).disabled(loading).padding(.top, 8)
+        }
+        .padding(14).liftSurface()
+        .task(id: expanded) { if expanded { await load() } }
+        .confirmationDialog("Change set privacy?", isPresented: Binding(
+            get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }
+        ), titleVisibility: .visible, presenting: confirmation) { row in
+            Button(row.isPrivate ? "Remove private setting" : "Make set private") {
+                if let page { Task { await update(page: page, record: row) } }
+            }
+        } message: { row in
+            Text(row.isPrivate ? "This set may become visible on your profile or in a shared workout." : "Hide this set from completed lift lists and shared workout details. Separate lift submissions are unaffected.")
+        }
+    }
+
+    private func summary(_ row: CompletedLiftRecord) -> String {
+        var parts = [row.completedAt.formatted(date: .abbreviated, time: .omitted), "\(row.isWarmup ? "Warmup" : "Set") \(row.setNumber)"]
+        if let kg = row.weightKilograms {
+            parts.append(MeasurementFormatting.formatDisplayedWeight(kg, unit: appState.currentProfile.preferredUnit))
+        }
+        if let seconds = row.seconds { parts.append("\(seconds) sec") }
+        if let reps = row.reps { parts.append("\(reps) reps") }
+        return parts.joined(separator: " · ")
+    }
+
+    private func load(before: CompletedLiftCursor? = nil) async {
+        guard current, !loading else { return }
+        loading = true
+        defer { loading = false }
+        if before == nil { rows = []; page = nil }
+        do {
+            let result = try await appState.serviceContainer.workoutSync.profileCompletedLifts(
+                ownerID: ownerID, viewerID: viewerID, before: before, publicPreview: publicPreview
+            )
+            guard current, !Task.isCancelled else { return }
+            guard (page == nil || page?.publicByDefault == result.publicByDefault),
+                  Set(rows.map(\.id)).isDisjoint(with: result.records.map(\.id)) else { throw WorkoutSharingError.invalidResponse }
+            rows += result.records
+            page = result
+            failed = false
+        } catch {
+            rows = []
+            page = nil
+            failed = true
+        }
+    }
+
+    private func update(page: CompletedLiftPage, record: CompletedLiftRecord?) async {
+        guard current, viewerID == ownerID, !publicPreview, page.canEditPrivacy, !loading, !failed else { return }
+        loading = true
+        do {
+            let service = appState.serviceContainer.workoutSync
+            if let record {
+                _ = try await service.setCompletedLiftPrivacy(!record.isPrivate, baseline: record, ownerID: ownerID)
+            } else {
+                _ = try await service.setPublishCompletedLifts(!page.publicByDefault, baseline: page, ownerID: ownerID)
+            }
+            loading = false
+            await load()
+        } catch {
+            loading = false
+            failed = true
         }
     }
 }

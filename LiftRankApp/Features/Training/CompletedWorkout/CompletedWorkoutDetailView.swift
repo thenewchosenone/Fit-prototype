@@ -44,6 +44,14 @@ struct CompletedWorkoutDetailView: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
                             workoutOverview(displayedWorkout)
+                            if appState.canPresentRemoteData && !appState.isDemoMode,
+                               appState.completedWorkouts.contains(where: { $0.id == displayedWorkout.id }) {
+                                WorkoutSharingEditor(
+                                    workoutID: displayedWorkout.id, name: displayedWorkout.name,
+                                    ownerID: appState.currentProfile.id, generation: appState.remotePresentationGeneration
+                                )
+                                .id("\(displayedWorkout.id).\(appState.currentProfile.id).\(appState.remotePresentationGeneration)")
+                            }
                             PrimaryButton(title: "Repeat workout", symbolName: "arrow.clockwise") {
                                 showingRepeatChoice = true
                             }
@@ -824,6 +832,114 @@ struct WorkoutRepeatChoiceView: View {
             .navigationTitle("How do you want to start?")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+        }
+    }
+}
+
+private struct WorkoutSharingEditor: View {
+    @EnvironmentObject private var appState: AppState
+    let workoutID: UUID
+    let name: String
+    let ownerID: UUID
+    let generation: UUID
+    @State private var baseline: WorkoutShareBaseline?
+    @State private var selection: WorkoutShareAudience?
+    @State private var title = ""
+    @State private var detail = ""
+    @State private var message = ""
+    @State private var busy = false
+    @State private var needsReload = true
+    @State private var editing = false
+
+    private var current: Bool {
+        appState.canPresentRemoteData && !appState.isDemoMode && appState.currentProfile.id == ownerID
+            && appState.remotePresentationGeneration == generation
+            && appState.completedWorkouts.contains { $0.id == workoutID }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            DisclosureGroup("Workout sharing", isExpanded: $editing) {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let baseline {
+                        Text("Last confirmed audience · \(baseline.audience.label)").font(.subheadline.bold())
+                        Text("Shares exercises, completed sets, loads, duration and effort as they sync. Private sets, notes and plan details stay hidden.")
+                        Picker("Share with", selection: $selection) {
+                            Text("Choose audience").tag(WorkoutShareAudience?.none)
+                            ForEach(WorkoutShareAudience.allCases) { audience in
+                                Text(audience.label).tag(Optional(audience))
+                            }
+                        }.pickerStyle(.menu)
+                        if selection == .private {
+                            Text("Stop sharing this workout and keep it in your history.")
+                        } else {
+                            if selection == .public {
+                                Text("Anyone who can view your public profile may see this workout, including signed-out visitors.")
+                            } else {
+                                Text("Your profile visibility also applies.")
+                            }
+                            TextField("Shared title", text: $title)
+                            TextField("Description (optional)", text: $detail, axis: .vertical).lineLimit(2...5)
+                            if title.count > 120 || detail.count > 1000 {
+                                Text("Use up to 120 characters for the title and 1,000 for the description.")
+                            }
+                        }
+                        Button("Confirm sharing choice") { Task { await save() } }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(needsReload || selection == nil || (selection == .private
+                                ? baseline.audience == .private
+                                : title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || title.count > 120 || detail.count > 1000))
+                    }
+                    if busy { ProgressView() }
+                    if !message.isEmpty { Text(message) }
+                    if needsReload && !busy {
+                        Button("Reload saved audience") { Task { await load() } }
+                    }
+                }.textFieldStyle(.roundedBorder).font(.subheadline).disabled(busy).padding(.top, 8)
+            }
+        }
+        .padding(14).liftSurface()
+        .task(id: editing) { if editing && baseline == nil { await load() } }
+    }
+
+    private func load() async {
+        guard current, !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let rows = try await appState.serviceContainer.workoutSync.ownWorkoutShares(workoutIDs: [workoutID], ownerID: ownerID)
+            guard current, !Task.isCancelled else { return }
+            guard let saved = rows[workoutID] else { throw WorkoutSharingError.invalidResponse }
+            if baseline == nil {
+                selection = saved.audience == .private ? nil : saved.audience
+                title = saved.record?.title ?? (name.isEmpty ? "Completed workout" : name)
+                detail = saved.record?.detail ?? ""
+                message = ""
+            } else {
+                message = "Your draft is retained. Review the saved audience before confirming."
+            }
+            baseline = saved
+            needsReload = false
+        } catch {
+            needsReload = true
+            message = "Sharing unavailable. Check workout sync and reload."
+        }
+    }
+
+    private func save() async {
+        guard current, !busy, !needsReload, let baseline, let selection else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let result = try await appState.serviceContainer.workoutSync.setWorkoutSharing(
+                audience: selection, title: title, detail: detail, baseline: baseline, ownerID: ownerID
+            )
+            guard current else { return }
+            self.baseline = result
+            message = "Saved · \(result.audience.label)"
+        } catch {
+            needsReload = true
+            message = (error as? WorkoutSharingError)?.localizedDescription ?? "Sharing could not be confirmed. Reload to check the saved choice."
         }
     }
 }
